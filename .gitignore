@@ -2,3 +2,4 @@ bin/
 cover.out
 .claude/settings.local.json
 examples/praxis-core-consumer/.generated/
+local/
