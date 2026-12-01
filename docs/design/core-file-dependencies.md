@@ -1,0 +1,467 @@
+# External file dependencies for Core API filters
+
+Status: Draft.
+
+Related work: [Core filter file dependencies #93](https://github.com/praxis-proxy/gateway-controller/issues/93).
+
+## Overview
+
+Core API users need to supply configuration files, credentials and TLS material
+to Praxis filters without editing controller-managed Deployments.
+
+This proposal adds named file references to filter and Policy configuration.
+The Core controller resolves each reference, renders its filesystem path and
+creates the matching read-only mount. `praxis://files/<reference-name>` identifies
+a declared reference; `praxis://files` identifies the filter chain's shared file
+root.
+
+The [Prometheus Operator's fixed mount convention](https://github.com/prometheus-operator/prometheus-operator/blob/main/pkg/prometheus/common.go)
+is the reference for controller-owned placement. This proposal also lets the
+controller resolve references while rendering native Praxis configuration.
+
+See [Existing filter examples](example-mappings.md) for mappings of the filters
+listed in issue #93.
+
+## Use cases
+
+- **Configuration files:** mount a routing-overlay ConfigMap and set
+  `intelligent_route.overlay_file` to its path. Render a referenced Policy as
+  a file and set the native policy filter's `config_path`.
+- **Credentials:** supply a metering token, provider API key or service-account
+  credential from a Secret.
+- **Credentials selected at request time:** start `credential_inject` with an
+  empty credential table and a directory root. `intelligent_route` supplies the
+  selected credential's namespace, Secret name and key. Core projects the
+  declared Secrets in the layout the credential filter expects. A route
+  reference alone does not authorize adding another Secret to the projection.
+  See the [projected credential example](https://github.com/praxis-proxy/ai/blob/main/examples/configs/intelligent-route-projected-credentials.yaml).
+- **TLS material:** supply CA bundles, client certificates and private keys
+  through ConfigMaps or Secrets.
+- **AI Gateway generation:** let the AI Gateway layer declare file references
+  through Core, including references inside generated Policy documents.
+- **Updates and cleanup:** rotate credentials, update configuration and remove
+  dependencies through the API. Report missing dependencies, preserve user-owned
+  sources and distinguish files being projected from the runtime applying them.
+
+## Proposal
+
+### Constraints
+
+- **Read-only mounts:** Secret and ConfigMap files use mode `0644`, matching the
+  current controller default. This version has no per-reference permission
+  settings.
+- **Secret handling:** Secret values must not appear in generated ConfigMaps,
+  status, events or logs.
+- **Local reference names:** names in a filter's `files` list must be unique
+  within that filter configuration. Names in `Policy.spec.files` must be unique
+  within that Policy. Different configurations may reuse names; lookup is local
+  to the declaring configuration.
+- **Shared roots within a chain:** filters in one chain share its projected
+  sources. Different chains have separate roots. This separates layouts and
+  reference resolution, but filters run in the same process and can access
+  other mounted paths.
+- **Resource-local sources:** Secrets and ConfigMaps must be in the namespace
+  of the resource declaring the reference. Inline Proxy references use the
+  Proxy's namespace; Policy references use the Policy's namespace.
+- **Cross-namespace Policy use:** a Proxy may reference a Policy in another
+  namespace and consume its declared dependencies. Proxy authors are trusted
+  with this access. This version requires no Policy-side grant or back-reference.
+
+For example, a Proxy in `gateway-system` using a Policy in `team-alpha` resolves
+that Policy's Secrets and ConfigMaps in `team-alpha`. The Policy cannot select
+sources outside its own namespace.
+
+### File references and paths
+
+The examples below use proposed Core API fields.
+
+```yaml
+inlineFilter:
+  type: external_metering
+  files:
+    - name: metering-auth
+      secretRef:
+        name: metering-provider
+        key: token
+  config:
+    internal_auth_token:
+      file: "praxis://files/metering-auth"
+```
+
+Each entry in `files` selects exactly one source through `secretRef` or
+`configMapRef`. Both require `name` and accept an optional `key`:
+
+- With `key`, project that data entry as a file.
+- Without `key`, mount all current and future keys in the source as a directory.
+  Do not enumerate its current keys in the Pod specification.
+
+The entry's own `name` is the file reference name. It does not rename the source
+object or its keys on disk.
+
+Reference names and chain names must be valid
+[DNS-1123 labels](https://github.com/kubernetes/apimachinery/blob/master/pkg/util/validation/validation.go#L146),
+enforced by the CRD schema. Chain names become
+filesystem components; reference names are lookup aliases. 
+
+| Reference | Resolves to |
+| --- | --- |
+| `praxis://files/<reference-name>` | The selected file, or the source directory if `key` is omitted. |
+| `praxis://files` | The consuming chain's file root. |
+
+These are the only supported URI forms. Unknown names, extra path segments,
+trailing slashes, query strings and fragments are errors. 
+
+Construct paths from the validated chain name and original source identity.
+Source object names and keys retain their Kubernetes constraints. Before
+publishing configuration, verify that generated paths remain beneath the
+consuming chain's intended `files` or `policies` directory. Reject an unsafe
+path rather than cleaning it into a different path.
+
+The controller replaces complete string values in native filter configuration
+and the parsed `Policy.spec.document`. It does not interpolate references within
+larger strings. Stored Policy documents retain their URIs; only rendered copies
+contain resolved paths.
+
+Secret and ConfigMap contents remain unchanged, including in cross-namespace
+copies. The controller does not parse or rewrite reference-looking source data.
+
+Within a chain, references to the same source share one projection: key-specific
+references project the union of their keys, and if any reference omits `key`, the
+whole source is projected once. Either way, each named reference still resolves to
+its own selected file or source directory.
+
+#### Reference an individual file
+
+A ConfigMap reference uses the same structure:
+
+```yaml
+inlineFilter:
+  type: intelligent_route
+  files:
+    - name: routing-overlay
+      configMapRef:
+        name: routing-overlay
+        key: overlay.json
+  config:
+    overlay_file: "praxis://files/routing-overlay"
+```
+
+Secret and ConfigMap files use this layout:
+
+```text
+/var/run/praxis/filter-chains/<chain-name>/files/<namespace>/<source-name>/<key>
+```
+
+For chain `inference` and a source in `grid-demo`, the metering example resolves to
+`/var/run/praxis/filter-chains/inference/files/grid-demo/metering-provider/token`.
+
+The namespace, source name and key all come from the original source, and
+references to the same source are combined. Different sources that would occupy
+the same directory are rejected — including a same-name Secret and ConfigMap in
+one namespace under the same chain root.
+
+#### Reference the chain's file root
+
+A filter that locates files at request time can use the root directly:
+
+```yaml
+inlineFilter:
+  type: credential_inject
+  files:
+    - name: granite-credentials
+      secretRef:
+        name: granite-provider
+  config:
+    credentials: []
+    projected_credential_mount_base: "praxis://files"
+```
+
+In chain `inference`, `praxis://files` resolves to
+`/var/run/praxis/filter-chains/inference/files`. Omitting `key` projects every
+entry in `granite-provider`:
+
+```text
+files/
+└── grid-demo/
+    └── granite-provider/
+        ├── one
+        └── two
+```
+
+This matches the runtime's `<root>/<namespace>/<secret-name>/<key>` lookup.
+The namespace identifies the original source and preserves the required layout;
+it does not allow a reference to select a source outside its declaring resource's
+namespace.
+
+#### Reference files from a Policy
+
+A Policy declares references in `spec.files` and uses their URIs in
+`spec.document`:
+
+```yaml
+apiVersion: praxis.io/v1alpha1
+kind: Policy
+metadata:
+  name: gateway-auth
+  namespace: security
+spec:
+  files:
+    - name: api-keys
+      secretRef:
+        name: consumer-keys
+        key: keys.yaml
+
+  document: |
+    engine_settings:
+      dispatch: policy
+
+    plugins:
+      - name: api-key-auth
+        kind: identity/api-key
+        hooks: [identity.resolve]
+        on_error: fail
+        config:
+          credential:
+            kind: header
+            name: X-API-Key
+          provider:
+            kind: file
+            path: "praxis://files/api-keys"
+            refresh_secs: 5
+            max_staleness_secs: 30
+
+    global:
+      authentication: [api-key-auth]
+      authorization:
+        pre_invocation:
+          - "require(authenticated)"
+      assertions:
+        request:
+          strip: [X-API-Key]
+```
+
+The controller parses the document and resolves references against that Policy's
+`spec.files`. In chain `inference`, the provider path becomes
+`/var/run/praxis/filter-chains/inference/files/security/consumer-keys/keys.yaml`.
+The source Secret is in `security`, even if the Proxy is in another namespace.
+
+The stored document retains its URIs. Each consuming chain gets a rendered copy
+with its own resolved paths. Repeated uses of the same Policy within a chain
+share that copy.
+
+Generated Policy files use a separate directory:
+
+```text
+/var/run/praxis/filter-chains/<chain-name>/policies/<policy-namespace>/<policy-name>.yaml
+```
+
+For this example, the native policy filter's `config_path` is
+`/var/run/praxis/filter-chains/inference/policies/security/gateway-auth.yaml`.
+
+### Deliver sources across namespaces
+
+Kubernetes volumes can only reference Secrets and ConfigMaps in the Pod's
+namespace, so for a Policy source in another namespace the controller creates a
+copy in the Proxy's namespace. Secrets remain Secrets, ConfigMaps remain
+ConfigMaps, and sources already in the Proxy's namespace are mounted directly.
+
+Each copy is owned by the Proxy that consumes it. When several chains need the
+same source, the controller merges their requirements into one copy, synchronizes
+its data and keeps whole-source behaviour if any reference omits `key`. Copy names
+are stable, built from the source kind, namespace, name and consuming Proxy. A
+user-owned object already at that name is never adopted or overwritten.
+
+Mounted paths retain the original source identity, regardless of the copy's
+name. A data update passes through copy synchronization, Kubernetes projection
+and the consumer's reload mechanism. Adding keys to a whole-source copy does
+not change the Pod template.
+
+Copies remain as long as the desired Deployment or existing workloads need them.
+Deleting the Proxy cleans up its copies, and confirmed source deletion removes
+them too, even while references remain. The lifecycle below covers updates and
+cleanup in detail.
+
+### Status and runtime application
+
+Use the existing status contract:
+
+- `ResolvedRefs` reports whether required sources and selected keys resolve.
+- `Programmed` and `publishedRevision` report successful publication of the
+  desired configuration and workload resources, including required copies.
+- `Ready` reports desired workload readiness. `servingReplicas` counts ready
+  replicas reported by the Deployment.
+
+None confirms that current file contents reached every Pod or were applied by
+Praxis. Source contents can change without changing the Proxy's generation.
+The controller reports dependency and publication failures it observes; this
+version provides no runtime acknowledgement of file updates.
+
+The controller resolves references and manages mounts independently of filter
+type. Source-content changes alone do not trigger a rollout. Filters control
+when they reread files; applying an update may require a configuration reload
+or Pod restart.
+
+### File updates and removal
+
+Content changes and mount changes follow different flows. These flows apply to
+both source types and to their managed copies.
+
+#### 1. Create a Proxy
+
+1. Resolve every required source and selected key.
+2. Prepare managed copies, native configuration and rendered Policy files.
+3. Create the Deployment with matching configuration and mounts.
+
+If a dependency is missing, report it and retry when it becomes available.
+Withhold Deployment creation until all required dependencies resolve.
+
+**Reason:** a new Pod needs its files before Praxis starts. Supplying a missing
+dependency should be enough to resume deployment without another Proxy edit.
+
+#### 2. Update an existing source's contents
+
+1. Keep the same source identity, paths and mount definitions.
+2. Synchronize any cross-namespace copy, including confirmed key removals.
+3. Kubernetes updates the directory projection asynchronously.
+4. The consumer reads or reloads the contents through its supported mechanism.
+
+Adding or removing keys in a whole-source mount is a content update. The
+directory reference remains valid; the consumer handles requests for missing
+files. If an explicitly selected key disappears, report an unresolved
+dependency. Existing Pods may retain older projected data.
+
+**Reason:** rotating a credential, or adding a key to a whole-source mount, needs
+no volume change. Projection and runtime application are separate steps. A
+filter that caches file contents may need a configuration reload or Pod restart
+before changed contents take effect.
+
+#### 3. Edit configuration without changing mounts
+
+1. Resolve and validate the desired references.
+2. If a source or selected key is missing, report it and retain the last
+   published configuration and Pod template.
+3. Otherwise, update the current native configuration and rendered Policy files
+   for Praxis to reload.
+
+Policy document edits use this flow when their file requirements fit the
+existing mounts. Mounted source data remain live while an invalid edit is
+pending.
+
+**Reason:** compatible edits can hot reload. An unresolved edit must not
+partially replace a working configuration.
+
+#### 4. Add, replace or change mounts
+
+Use this flow when the rendered volume or mount definitions change: adding a
+source, changing projected keys or paths, or switching between selected-key and
+whole-source projection. References already satisfied by existing mounts do not
+require it.
+
+A configuration revision contains the generated native configuration and
+rendered Policy files for a mount layout.
+
+1. Resolve the desired sources and prepare copies. If a dependency is
+   unresolved, retain the previous configuration and mounts.
+2. Prepare a new configuration revision. Leave the previous revision unchanged.
+3. Update the Pod template to reference the new revision and required mounts.
+4. Kubernetes replaces Pods through its normal Deployment rollout. Old Pods
+   keep the previous generated configuration; new Pods receive the new
+   configuration and mounts together.
+5. Observe the rollout and retain objects still needed by the desired Deployment
+   or existing workloads.
+
+The startup command and container paths stay the same. For example,
+`proxy-config-r1` and `proxy-config-r2` both expose
+`/etc/praxis/config/config.yaml` in their respective Pods. Revisions group
+generated configuration with mounts; Secret and ConfigMap source values remain
+live.
+
+If the rollout fails, report failure on the Proxy and keep reconciling the same
+desired revision. Preserve objects still needed by workloads. This version has
+no automatic rollback. Kubernetes owns Deployment status; availability depends
+on rollout strategy and readiness checks.
+
+**Reason:** updating a shared ConfigMap could make an old Pod reload paths
+that only replacement Pods mount. Separate revisions keep each Pod's generated
+configuration consistent with its mounts.
+
+#### 5. Remove a reference from a Proxy or Policy
+
+1. Validate the edit. If configuration still uses the removed reference name,
+   report an error and retain the previous configuration.
+2. Combine the remaining requirements within each chain. Keep projections
+   needed by other references.
+3. Apply the configuration update or rollout flow, as appropriate.
+4. Remove generated configuration and copies only when no desired Deployment
+   or existing workload needs them. Preserve user-owned sources.
+
+**Reason:** removing a reference must not delete its source or break old Pods
+that still need its files during a rollout.
+
+#### 6. Delete a referenced source
+
+1. Confirm source deletion and report the unresolved dependency on each
+   consuming Proxy.
+2. Delete its managed copies, even while references remain. Report temporary API
+   read failures without deleting copies.
+3. Keep the required reference in the desired mount plan. Do not hide the error
+   by removing it, and do not force a Proxy shutdown or restart.
+4. Keep reconciling. If the source returns, recreate the required copy and resume
+   synchronization without another Proxy edit.
+
+Report the original source kind, namespace and name, but never its contents.
+Existing Pods may retain mounted data, while new Pods cannot start if a required
+volume source is unavailable. If a credential file is missing, `credential_inject`
+returns HTTP 503 for affected requests rather than crashing.
+
+**Reason:** this version reports dependency loss and lets Kubernetes and the
+consumer determine its runtime effect. Copy deletion follows the original
+source's lifecycle; it does not guarantee immediate credential revocation.
+
+### Configuration revision reuse and cleanup
+
+Only mount-layout changes create a new configuration revision. Names are
+deterministic for that layout, so retries reuse objects. Compatible
+configuration edits hot reload through the current revision.
+
+The controller uses normal Deployment reconciliation, with no revision queue,
+serialized user edits or automatic rollback.
+
+Retain generated configuration needed by the desired Deployment or existing
+workloads, including Pods and ReplicaSets that need it to create Pods. Delete
+unused controller-owned revisions and copies. A completed rollout normally
+releases the old revision, but an abandoned revision can be collected during
+another rollout if nothing needs it.
+
+**Reason:** versioning prevents the configuration-versus-mount race; reuse and
+cleanup prevent an indefinite history of unused objects. Revisions still needed
+by workloads remain, so there is no fixed two-ConfigMap limit.
+
+References: [Deployment rollout behaviour](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#updating-a-deployment),
+[versioned configuration during rollouts](https://kubernetes.io/docs/tutorials/configuration/updating-configuration-via-a-configmap/#update-configuration-via-an-immutable-configmap-that-is-mounted-as-a-volume)
+and [Secret volume updates](https://kubernetes.io/docs/concepts/configuration/secret/#using-secrets-as-files-from-a-pod).
+
+## Acceptance criteria
+
+Unit tests, envtest integration tests and e2e tests must collectively validate
+the six numbered scenarios in [File updates and removal](#file-updates-and-removal),
+including their defined failure, recovery and cleanup behaviour. E2E tests must
+verify file consumption and the stated update and rollout behaviour in a running
+Proxy.
+
+Detailed test cases, fixtures and test implementation belong in the individual
+task breakdowns.
+
+## Future considerations
+
+Projected Kubernetes service-account tokens could be another source type when
+a concrete consumer requires them. They are outside this version's scope; the
+confirmed dependencies use Secrets, ConfigMaps or generated documents.
+
+Policy-owner grants or back-references could restrict which Proxies or namespaces
+may consume a Policy and its dependencies. This is beyond this version's trust
+in Proxy authors.
+
+Filter metadata identifying file-valued fields could enable validation to reject
+hard-coded paths. This would extend the discovery work proposed in
+[Praxis #1594](https://github.com/praxis-proxy/praxis/issues/1594).
