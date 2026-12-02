@@ -1,0 +1,251 @@
+# M1 Steel Thread — Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Resolve same-namespace `praxis://files/...` references on inline filters and Policies into deterministic per-chain paths, mount the backing Secrets/ConfigMaps read-only, publish+mount rendered Policy documents, and report `ResolvedRefs` — with a label-informer that re-resolves late sources.
+
+**Architecture:** Additive API fields (`files`). Pure URI/path/projection functions in a new `filerefs.go`. `renderFilterEntry` rewrites URI string values and emits a per-chain projection plan carried on `renderedConfig`; reconcile threads the plan into `buildVolumes`. Rendered Policy documents are published to a ConfigMap and mounted. A label-selected Secret/ConfigMap informer maps source events back to referencing Proxies/Policies.
+
+**Tech Stack:** Go, controller-runtime, kubebuilder CRDs + CEL, envtest, kind e2e.
+
+**Spec:** [docs/design/core-file-dependencies.md](../design/core-file-dependencies.md), [docs/design/example-mappings.md](../design/example-mappings.md). Breakdown: [core-file-references-plan.md](core-file-references-plan.md).
+
+## Global Constraints
+
+- ≤750 lines production code per PR (tests/docs/generated excluded).
+- Conventional commits; `git commit -s`; **no AI co-author/signoff**.
+- `make generate manifests verify` on any API change; commit generated output.
+- Secret values never in generated ConfigMaps, status, events or logs.
+- Same-namespace sources only in M1 (cross-namespace is M2).
+
+## Review Focus
+
+- **Secret leakage** — unresolved/invalid refs report kind/ns/name/key only → Task 1C, 1E tests.
+- **Path traversal / collision** — crafted names, same-name Secret+ConfigMap under one chain root, escape above root → rejected → Task 1B tests.
+- **Missing key vs missing source** — distinct messages; selected-key-gone = unresolved, whole-source tolerates → Task 1C, 1E tests.
+- **Cross-namespace Policy in M1** — rejected/unresolved, not half-wired → Task 1D-ii test.
+- **DNS-1123 / reserved keys** — invalid reference names and `files`/URI colliding with controller-owned native keys rejected at admission → Task 1A tests.
+
+---
+
+## Task 1A — API types, CEL validation, CRD generation
+
+**Files:**
+- Modify: `api/proxy/v1alpha1/common_types.go` (add `PraxisFileReference`, `PraxisFileSourceRef`)
+- Modify: `api/proxy/v1alpha1/filterchain_types.go` (`PraxisInlineFilter.Files`)
+- Modify: `api/proxy/v1alpha1/policy_types.go` (`PolicySpec.Files`)
+- Generated: `zz_generated.deepcopy.go`, `config/crd/bases/*`, `config/rbac/*`
+- Test: `test/integration/...` (CRD/CEL envtest, alongside existing schema tests)
+
+**Interfaces — Produces:**
+```go
+// Exactly one of SecretRef/ConfigMapRef set.
+type PraxisFileReference struct {
+    Name         string               // DNS-1123 label, unique within its files list
+    SecretRef    *PraxisFileSourceRef `json:"secretRef,omitempty"`
+    ConfigMapRef *PraxisFileSourceRef `json:"configMapRef,omitempty"`
+}
+// Key nil => whole source projected as a directory.
+type PraxisFileSourceRef struct {
+    Name string  // required, MinLength=1
+    Key  *string `json:"key,omitempty"`
+}
+```
+`Files []PraxisFileReference` added to `PraxisInlineFilter` and `PolicySpec` (both `+optional`).
+
+- [ ] **Step 1 — Write failing envtest cases** in the CRD validation suite:
+  - `accepts files with secretRef and a key`
+  - `accepts files with configMapRef and no key` (whole source)
+  - `rejects a files entry setting both secretRef and configMapRef`
+  - `rejects a files entry setting neither`
+  - `rejects duplicate reference names within one files list`
+  - `rejects a reference name that is not a DNS-1123 label` (e.g. `Bad_Name`)
+  Each applies a `Proxy`/`Policy` and asserts the apiserver error (or success).
+
+- [ ] **Step 2 — Run, verify fail** (`Files` field unknown / no CEL): `make test-integration` for the suite. Expected: FAIL.
+
+- [ ] **Step 3 — Add the types + markers.** `PraxisFileReference`: CEL `has(self.secretRef) != has(self.configMapRef)` (message "exactly one of secretRef or configMapRef must be set"); `name` `Pattern=^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, `MaxLength=63`. On `PraxisInlineFilter` and `PolicySpec`: CEL uniqueness `self.files.all(f1, self.files.exists_one(f2, f2.name == f1.name))`. Add field docs (become `kubectl explain`).
+
+- [ ] **Step 4 — Generate:** `make generate manifests verify`. Expected: clean, generated files updated.
+
+- [ ] **Step 5 — Run, verify pass:** `make test-integration`. Expected: PASS.
+
+- [ ] **Step 6 — Commit:** `feat(api): add file references to inline filters and policies`
+
+---
+
+## Task 1B — URI parsing, path rendering, projection planning (pure)
+
+**Files:**
+- Create: `internal/controller/filerefs.go`
+- Test: `internal/controller/filerefs_test.go`
+
+**Interfaces — Consumes:** `PraxisFileReference` (1A). **Produces:**
+```go
+const filterChainsRoot = "/var/run/praxis/filter-chains"
+func chainFilesRoot(chain string) string     // <root>/<chain>/files
+func chainPoliciesRoot(chain string) string  // <root>/<chain>/policies
+
+// parseFileURI reports whether value is a praxis://files URI, the referenced
+// name ("" for the bare root), and whether it is the chain-root form.
+func parseFileURI(value string) (name string, isRoot, ok bool)
+
+// filePath builds <filesRoot>/<ns>/<source>[/<key>] and errors if the result
+// escapes the chain files root.
+func filePath(chain, namespace, source string, key *string) (string, error)
+
+type sourceKind string // "Secret" | "ConfigMap"
+type sourceProjection struct {
+    Chain       string
+    Kind        sourceKind
+    Namespace   string
+    Source      string
+    Keys        []string // selected keys (sorted, de-duped); empty => whole source
+    WholeSource bool
+}
+// planProjections merges a chain's references into one projection per source:
+// union of keys, WholeSource if any reference omits key; errors on a same-name
+// Secret and ConfigMap colliding under one chain root.
+func planProjections(chain string, refs []PraxisFileReference) ([]sourceProjection, error)
+```
+
+- [ ] **Step 1 — Write failing table tests:**
+  - `parseFileURI`: `praxis://files/metering-auth` → (`metering-auth`,false,true); `praxis://files` → (``,true,true); rejects (`ok=false`) extra segments, trailing slash, query, fragment, non-`files` host, empty name.
+  - `filePath`: builds the metering example path exactly; errors on a source name containing `..` or `/` that escapes the root.
+  - `planProjections`: two refs to one Secret (keys `a`,`b`) → one projection, Keys `[a b]`; one keyed + one whole → WholeSource true; same-name Secret and ConfigMap → error.
+
+- [ ] **Step 2 — Run, verify fail:** `go test ./internal/controller/ -run TestFileRefs -v`. Expected: FAIL (undefined).
+
+- [ ] **Step 3 — Implement** `filerefs.go`. Path safety: build from validated parts, then verify `strings.HasPrefix(cleaned, root+"/")`; reject rather than clean.
+
+- [ ] **Step 4 — Run, verify pass:** same command. Expected: PASS.
+
+- [ ] **Step 5 — Commit:** `feat(controller): add praxis://files resolution and projection planning`
+
+---
+
+## Task 1C — Inline-filter steel thread (end-to-end)
+
+**Files:**
+- Modify: `internal/controller/proxy_config.go` (`renderFilterEntry` signature gains `chain string`; resolve inline `Files`, rewrite URI values in decoded config; append to `rendered.Projections`)
+- Modify: `internal/controller/proxy_controller.go` (`buildVolumes`, `buildPodTemplate`, `reconcileDeployment` thread the projection plan; `resolveReferences` reports inline file refs)
+- Modify: `internal/controller/proxy_config.go` (`renderedConfig.Projections []sourceProjection`)
+- Test: `internal/controller/proxy_config_test.go`, `proxy_controller_test.go`, `test/e2e/...`
+
+**Interfaces — Consumes:** 1B functions/types. **Produces:**
+```go
+// on renderedConfig:
+Projections []sourceProjection
+// rewrite a complete string value equal to a praxis://files URI, in place,
+// walking maps/slices; non-URI strings untouched.
+func rewriteFileURIs(config map[string]any, chain string, resolve func(name string) (string, error)) error
+// buildVolumes now also emits per-projection volumes/mounts.
+func buildVolumes(proxy *Proxy, projections []sourceProjection) ([]corev1.Volume, []corev1.VolumeMount)
+```
+
+- [ ] **Step 1 — Write failing unit tests:**
+  - `rewriteFileURIs` replaces `overlay_file: praxis://files/routing-overlay` with the resolved ConfigMap path; leaves a non-URI string and a `praxis://files` root value handled per rule (root → filesRoot).
+  - `renderFilterEntry` with an inline filter + `files` (secretRef, key) produces config whose value is the resolved path and records one `sourceProjection`.
+  - `buildVolumes` emits a read-only mount (mode 0644) at `chainFilesRoot/<ns>/<source>`; keyed ref uses volume `items`; whole-source mounts the directory.
+  - deterministic, DNS-1123 volume names ≤63 chars, stable across reconciles.
+
+- [ ] **Step 2 — Run, verify fail:** `go test ./internal/controller/ -run 'TestRenderFilterEntry|TestBuildVolumes|TestRewrite' -v`. Expected: FAIL.
+
+- [ ] **Step 3 — Implement** render rewrite + projection recording + volume building. Thread `projections` through `reconcileDeployment → buildPodTemplate → buildVolumes`. Keep explicit API-server defaults (defaultMode) so an unchanged reconcile does not churn the Deployment (see `TestReconcileProxy_UnchangedReconcileSkipsDeploymentUpdate`).
+
+- [ ] **Step 4 — Write failing envtest** for `resolveReferences`: proxy with inline `files` → `ResolvedRefs=false` with distinct "source not found" vs "source lacks key"; becomes true once the Secret/ConfigMap exists with the key.
+
+- [ ] **Step 5 — Run unit + integration, verify pass.**
+
+- [ ] **Step 6 — Write failing e2e** (`test/e2e`): apply a Secret + a Proxy whose inline filter references it; assert the resolved path appears in the mounted config and the file is readable in the Praxis container.
+
+- [ ] **Step 7 — Run e2e, verify pass:** `make test-e2e` (kind). Expected: PASS.
+
+- [ ] **Step 8 — Commit:** `feat(controller): mount and resolve inline filter file references`
+  *If diff >750 LOC, split: (8a) render rewrite + projection, (8b) volumes + status + e2e.*
+
+---
+
+## Task 1D-i — Publish and mount rendered Policy documents
+
+Closes the gap where `PolicyDocuments` are rendered then discarded.
+
+**Files:**
+- Modify: `internal/controller/proxy_config.go` (`policyConfigPath` → per-chain `chainPoliciesRoot(chain)/<ns>/<name>.yaml`; pass chain into `renderFilterEntry`)
+- Modify: `internal/controller/proxy_controller.go` (reconcile a ConfigMap holding the rendered documents; mount at `chainPoliciesRoot` per chain)
+- Test: `proxy_config_test.go`, `proxy_controller_test.go`, `test/e2e/...`
+
+**Interfaces — Consumes:** `renderedConfig.PolicyDocuments` (keyed by per-chain path), 1B roots.
+
+- [ ] **Step 1 — Write failing tests:**
+  - `policyConfigPath` returns the per-chain path; the same Policy in two chains yields two distinct paths (one rendered copy each).
+  - reconcile publishes a documents ConfigMap containing each rendered document at its path-derived key and mounts it so the `config_path` file exists.
+
+- [ ] **Step 2 — Run, verify fail.**
+
+- [ ] **Step 3 — Implement** publication + mount. Reuse the `ensureControlledBy` + `CreateOrUpdate` pattern; proxy-owned.
+
+- [ ] **Step 4 — Write failing e2e:** a Proxy referencing a Policy renders a readable policy file at `config_path`.
+
+- [ ] **Step 5 — Run unit/integration/e2e, verify pass.**
+
+- [ ] **Step 6 — Commit:** `feat(controller): publish and mount rendered policy documents`
+
+---
+
+## Task 1D-ii — `Policy.spec.files` + document rewrite
+
+**Files:**
+- Modify: `internal/controller/proxy_config.go` (parse `policy.Spec.Document` YAML, rewrite `praxis://files/<name>` against `policy.Spec.Files`, record projections; same-ns guard)
+- Test: `proxy_config_test.go`, envtest, `test/e2e/...`
+
+**Interfaces — Consumes:** `rewriteFileURIs` (1C), `planProjections` (1B), 1D-i publication.
+
+- [ ] **Step 1 — Write failing tests:**
+  - document with `path: praxis://files/api-keys` is rewritten to the resolved per-chain path in the rendered copy; the **stored** `spec.document` is unchanged.
+  - the Policy's Secret/ConfigMap sources are added to the chain projection.
+  - **cross-namespace Policy is rejected/unresolved in M1** (Policy namespace ≠ Proxy namespace → `ResolvedRefs=false` with a clear message), guarding against half-wiring.
+  - repeated use of the same Policy within a chain shares one rendered copy.
+
+- [ ] **Step 2 — Run, verify fail.**
+
+- [ ] **Step 3 — Implement** document parse+rewrite and same-ns guard.
+
+- [ ] **Step 4 — Write failing e2e:** Policy with `spec.files` consumed via a Proxy; policy-referenced file mounted and readable, document path resolved.
+
+- [ ] **Step 5 — Run unit/integration/e2e, verify pass.**
+
+- [ ] **Step 6 — Commit:** `feat(controller): resolve Policy.spec.files in rendered documents`
+
+---
+
+## Task 1E — Label-informer watch + late-source retry
+
+**Files:**
+- Modify: manager/cache setup (`cmd/main.go` or wherever `ctrl.Options`/cache is built)
+- Modify: `internal/controller/proxy_controller.go` (`SetupWithManager` watches + mapping handlers; label referenced sources during reconcile)
+- Test: `proxy_controller_test.go` (envtest)
+
+**Interfaces — Consumes:** reconcile's resolved source set (1C, 1D).
+
+- [ ] **Step 1 — Write failing envtest:**
+  - create a Proxy referencing a **missing** Secret → `ResolvedRefs=false`; then create the Secret → reconcile resolves (`ResolvedRefs=true`) **without editing the Proxy**.
+  - a ConfigMap data change enqueues the referencing Proxy.
+  - a status-only Proxy write does not fan out (ties into #20 predicate).
+
+- [ ] **Step 2 — Run, verify fail.**
+
+- [ ] **Step 3 — Implement:** cache `ByObject` Secret label selector + `DisableFor` Secrets (direct reads in reconcile), per [#93 comment](https://github.com/praxis-proxy/gateway-controller/issues/93). Label referenced Secrets/ConfigMaps on reconcile. `Watches` with a handler mapping source → referencing Proxies/Policies. Requeue to rediscover later-labelled sources.
+
+- [ ] **Step 4 — Run, verify pass.**
+
+- [ ] **Step 5 — Commit:** `feat(controller): watch labelled file sources and retry late references`
+
+---
+
+## Self-review notes
+
+- **Coverage:** 1A types/validation; 1B resolution; 1C inline mount+status+e2e; 1D-i policy publication (gap close); 1D-ii policy files; 1E watch/retry. All M1 spec sections map to a task.
+- **Type consistency:** `sourceProjection`, `parseFileURI`, `planProjections`, `rewriteFileURIs`, `buildVolumes(proxy, projections)` used consistently 1B→1C→1D.
+- **Deferred (not M1):** cross-namespace copies, config revisions, filter reload, reference-removal rollout (M2/M3).
+- **LOC watch:** 1C is the largest; split plan noted at Step 8.
