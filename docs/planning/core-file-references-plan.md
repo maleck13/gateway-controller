@@ -21,7 +21,7 @@ rendered Policy document, projects the sources into the pod, and reports
 ## Global Constraints
 
 - **≤750 lines of production code per PR** (tests/docs/generated excluded). Primary driver of PR count.
-- Conventional commits; `git commit -s`; **no AI co-author / signoff**.
+- Conventional commits; human-authored and cryptographically signed (`git commit -s`; signing is enforced by the author's git config, not a `-S` flag); **no AI authorship, co-author, or sign-off**.
 - New capabilities require unit + envtest; runtime behaviour requires e2e.
 - Run `make generate manifests verify` on any API change; commit generated code.
 - Secret values must never appear in generated ConfigMaps, status, events or logs.
@@ -30,14 +30,24 @@ rendered Policy document, projects the sources into the pod, and reports
 
 | Milestone | Scope | Explicitly out |
 | --- | --- | --- |
-| **M1 — Steel thread** | Same-namespace Secret/ConfigMap refs on inline filters **and** Policies; URI resolution + path rendering; read-only mounts; config + Policy-document rewrite; **policy-document publication** (closes current gap); label-informer watch + `ResolvedRefs` retry. Includes with-key and whole-source (`praxis://files` root). | Cross-namespace copies (M2); config revisions + filter reload (M3) |
-| **M2 — Cross-namespace** | Managed Secret/ConfigMap copies into the Proxy's namespace; copy sync/cleanup lifecycle; cross-namespace Policy consumption; cross-namespace label-informer + uncached fallback. | Config revisions + reload (M3) |
-| **M3 — Revisions & reload** | Immutable versioned config revisions (`r1`/`r2`); mount-layout-change rollout flow; compatible-edit hot reload; revision/copy GC. | — |
+| **M1 — Steel thread** | Same-namespace Secret/ConfigMap refs on inline filters **and** Policies; URI resolution + path rendering; read-only mounts; config + Policy-document rewrite; **policy-document publication** (closes current gap); **mount-layout-keyed config revision isolation** (prevents the hot-reload race, see below); label-informer watch + `ResolvedRefs` retry. Includes with-key and whole-source (`praxis://files` root). | Cross-namespace copies (M2); revision GC/reuse semantics + reload refinements (M3) |
+| **M2 — Cross-namespace** | Managed Secret/ConfigMap copies into the Proxy's namespace; copy sync/cleanup lifecycle; cross-namespace Policy consumption; cross-namespace label-informer + uncached fallback. | Revision GC/reuse + reload refinements (M3) |
+| **M3 — Revisions & reload** | Revision GC/reuse semantics (collect abandoned revisions, deterministic reuse); reload refinements building on the M1 isolation base. | — |
 
-**Coupling note:** reload and config revisions ship together in M3. The revision
-machinery exists to prevent the shared-ConfigMap reload race; with nothing
-reloading in M1/M2, that race cannot occur, so both defer safely. In M1/M2, new
-mounts reach pods through the existing pod-template-change → rollout path.
+**Coupling note (corrected).** Filter-config hot reload **already exists**:
+`computeStartupRevision` excludes `FilterChains`, so a filter-config edit updates
+the shared ConfigMap in place and all running pods hot-reload it without a
+rollout (`TestReconcileProxy_RolloutTriggers`). Today that is safe because
+hot-reloadable config is self-contained — it never references a pod-local mount.
+File references break that invariant: a hot-reloadable config edit can now also
+require a new mount, so an in-place update would make old pods reload config
+referencing files only new pods mount. Therefore mount-layout-keyed config
+revision isolation must land in **M1, before the first mounting PR** — it is not
+deferrable. The ConfigMap name is keyed on the **mount layout** (not full config
+content): mount-compatible edits keep the name → in-place hot reload (preserves
+today's behaviour); mount-changing edits get a fresh ConfigMap + rollout with the
+old one untouched. M3 keeps only the broader GC/reuse semantics and reload
+refinements that build on this base.
 
 ## Cross-cutting decisions (apply to all milestones)
 
@@ -62,10 +72,11 @@ mounts reach pods through the existing pod-template-change → rollout path.
 
 Each gets a test in the PR that owns the code, listed most-likely-to-bite first:
 
-- **Secret leakage** — a missing/invalid Secret ref must surface in status/events/logs with kind/ns/name/key only, never contents. (Owner: M1 1c/1d resolution + status tests.)
+- **Secret leakage** — a missing/invalid Secret ref must surface in status/events/logs with kind/ns/name/key only, never contents. (Owner: M1 1d/1e resolution + status tests.)
 - **Path traversal / collision** — crafted source names, a same-name Secret and ConfigMap under one chain root, or a reference escaping the root must be rejected, not silently merged/cleaned. (Owner: M1 1b path-safety tests.)
-- **Missing key vs missing source** — distinct `ResolvedRefs` messages; an explicitly selected key that disappears is unresolved, a whole-source mount tolerates it. (Owner: M1 1c + M1 1e.)
-- **Cross-namespace boundary in M1** — a Policy referenced from another namespace must be rejected/unresolved in M1, not silently half-work. (Owner: M1 1d validation test.)
+- **Missing key vs missing source** — distinct `ResolvedRefs` messages; an explicitly selected key that disappears is unresolved, a whole-source mount tolerates it. (Owner: M1 1d + M1 1f.)
+- **Cross-namespace boundary in M1** — a cross-namespace Policy that declares `spec.files` must be rejected/unresolved in M1 (its files need M2 copies); a cross-namespace Policy **without** files must keep rendering as it does today (`resolvePolicy`/`TestRenderProxyConfig_PolicyRef`). (Owner: M1 1e validation test.)
+- **Hot-reload mount race** — a mount-changing edit must not update the shared ConfigMap in place; old pods must keep config consistent with their mounts. (Owner: M1 1c isolation tests.)
 - **DNS-1123 / reserved keys** — invalid reference or chain names, and `files`/URI colliding with controller-owned native keys, rejected at admission. (Owner: M1 1a CEL tests.)
 
 ---
@@ -74,8 +85,9 @@ Each gets a test in the PR that owns the code, listed most-likely-to-bite first:
 
 Target: a Proxy with an inline filter, and a Policy with `spec.files`, each
 referencing a same-namespace Secret/ConfigMap, produce correct native config and
-mounted files in a running Praxis pod. Watch labelled sources; retry late ones.
-No reload, no revisions, no cross-namespace.
+mounted files in a running Praxis pod — with mount-changing edits isolated from
+the existing hot-reload path. Watch labelled sources; retry late ones. No
+cross-namespace.
 
 ### PR 1a — API types, CEL validation, CRD generation
 
@@ -91,26 +103,33 @@ No reload, no revisions, no cross-namespace.
 - **Acceptance:** table-driven unit tests for every URI form, path output, traversal/collision rejection. No k8s client.
 - **Deps:** 1a (types). **Boundary:** pure functions; not wired into reconcile.
 
-### PR 1c — Inline-filter steel thread, end-to-end
+### PR 1c — Mount-layout-keyed config revision isolation
 
-- **Files:** `internal/controller/proxy_config.go` (`renderFilterEntry` — resolve inline `Files`, rewrite URI values in decoded config, record projection), `internal/controller/proxy_controller.go` (`buildVolumes` — emit per-chain Secret/ConfigMap volumes+mounts; `resolveReferences` — report inline file refs), e2e test.
-- **Scope:** same-namespace `secretRef`/`configMapRef`, with-key and whole-source; mount read-only mode 0644 under the chain `files` root; `ResolvedRefs` for missing source/key.
-- **Acceptance:** unit — config rewrite + volume building; envtest — `ResolvedRefs` true/false paths; **e2e** — proxy + same-ns secret → resolved path present and file readable in the Praxis container.
-- **Deps:** 1a, 1b. **Boundary:** no Policy, no cross-ns, no reload. *May split config-rewrite vs volume-building if >750.*
+- **Files:** `internal/controller/proxy_controller.go` (`configMapName` → keyed on mount layout; `reconcileConfigMap`; `reconcileDeployment` references the layout revision; orphan cleanup), `internal/controller/helpers.go`/`filerefs.go` (compute the mount-layout key, independent of config content).
+- **Scope:** behaviour-preserving refactor that lands *before* any file mount. The config ConfigMap name incorporates a hash of the pod's **mount layout** (today: config volume + per-listener TLS). Mount-compatible config edits keep the name → in-place update → hot reload unchanged. Mount-changing edits (currently a TLS-listener change) get a fresh ConfigMap + rollout, old ConfigMap untouched; prune orphaned controller-owned config revisions. No file projections yet — 1d feeds file mounts into the same layout key and gets isolation for free.
+- **Acceptance:** unit/envtest — config-only edit does **not** change the ConfigMap name and does not roll (preserves `TestReconcileProxy_RolloutTriggers`); a mount-layout change produces a new ConfigMap name + rollout and cleans up the old one. Existing hot-reload tests still pass.
+- **Deps:** 1a. **Boundary:** mechanism only; file volumes added in 1d.
 
-### PR 1d — Policy-document publication + `Policy.spec.files` + document rewrite
+### PR 1d — Inline-filter steel thread, end-to-end
 
-- **Files:** `internal/controller/proxy_controller.go` (publish `rendered.PolicyDocuments` to a ConfigMap and mount at the per-chain `policies` path — closes the never-implemented gap), `internal/controller/proxy_config.go` (`policyConfigPath` → per-chain; parse `spec.document`, resolve `praxis://files/<name>` against `Policy.spec.files`, rewrite rendered copy, leave stored doc unchanged), e2e.
-- **Scope:** Policy must be same-namespace as the Proxy in M1 (cross-ns consumption → M2) — reject/unresolve otherwise. Policy `files` sources resolved in the Policy's namespace. Repeated Policy use within a chain shares one rendered copy.
-- **Acceptance:** unit — document rewrite, stored-doc unchanged; envtest — same-ns resolve, cross-ns Policy rejected; **e2e** — Policy with `spec.files` consumed via a Proxy, policy file mounted and readable.
-- **Deps:** 1b, 1c (shared projection/mount). **Boundary:** same-ns only. *Likely two PRs: (i) policy-doc publication+mount, (ii) `spec.files` rewrite.*
+- **Files:** `internal/controller/proxy_config.go` (`renderFilterEntry` — resolve inline `Files`, rewrite URI values in decoded config, record projection), `internal/controller/proxy_controller.go` (`buildVolumes` — emit per-chain Secret/ConfigMap volumes+mounts, feeding the 1c mount-layout key; `resolveReferences` — report inline file refs), e2e test.
+- **Scope:** same-namespace `secretRef`/`configMapRef`, with-key and whole-source; mount read-only mode 0644 under the chain `files` root; `ResolvedRefs` for missing source/key. Adding/removing a file mount flows through 1c isolation (new revision + rollout, old pods consistent).
+- **Acceptance:** unit — config rewrite + volume building; envtest — `ResolvedRefs` true/false paths; mount-adding edit creates a new config revision + rollout (no old-pod poisoning); **e2e** — proxy + same-ns secret → resolved path present and file readable in the Praxis container.
+- **Deps:** 1a, 1b, 1c. **Boundary:** no Policy, no cross-ns. *May split config-rewrite vs volume-building if >750.*
 
-### PR 1e — Label-informer watch + late-source retry
+### PR 1e — Policy-document publication + `Policy.spec.files` + document rewrite
+
+- **Files:** `internal/controller/proxy_controller.go` (publish `rendered.PolicyDocuments` to a ConfigMap and mount at the per-chain `policies` path — closes the never-implemented gap; the policy mount feeds the 1c layout key), `internal/controller/proxy_config.go` (`policyConfigPath` → per-chain; parse `spec.document`, resolve `praxis://files/<name>` against `Policy.spec.files`, rewrite rendered copy, leave stored doc unchanged), e2e.
+- **Scope:** the M1 restriction applies **only to a Policy that declares `spec.files`**: if such a Policy is consumed from another namespace, its files can't be mounted in M1 (copies are M2) → report unresolved. A cross-namespace Policy **without** `files` keeps rendering exactly as today — M1 must not regress it. A same-namespace Policy's `files` resolve in its own namespace. `ResolvedRefs` reports missing Policy source/key, same as inline. Repeated Policy use within a chain shares one rendered copy.
+- **Acceptance:** unit — document rewrite, stored-doc unchanged; envtest — same-ns Policy files resolve; a files-declaring cross-ns Policy reports unresolved **while a no-files cross-ns Policy still renders** (`TestRenderProxyConfig_PolicyRef` stays green); missing Policy source/key → `ResolvedRefs=false`; **e2e** — Policy with `spec.files` consumed via a Proxy, policy file mounted and readable.
+- **Deps:** 1b, 1c, 1d (shared projection/mount + isolation). **Boundary:** same-ns **file sources** only; existing cross-ns Policy references without files are untouched. *Likely two PRs: (i) policy-doc publication+mount, (ii) `spec.files` rewrite.*
+
+### PR 1f — Label-informer watch + late-source retry
 
 - **Files:** manager cache setup (`cmd/` / manager wiring), `internal/controller/proxy_controller.go` (`SetupWithManager` watches + mapping handlers; label referenced sources during reconcile).
 - **Scope:** Secret informer `ByObject` with label selector + `DisableFor` Secrets (direct reads during reconcile), per [#93 comment](https://github.com/praxis-proxy/gateway-controller/issues/93#issuecomment); ConfigMap watch; map source events → referencing Proxies/Policies; requeue/discovery so a later-created, later-labelled source resolves without a Proxy edit.
 - **Acceptance:** envtest — create a Proxy with a missing source (`ResolvedRefs=false`), then create the source and assert reconcile resolves without editing the Proxy; assert status-only writes don't fan out.
-- **Deps:** 1c, 1d. **Boundary:** same-ns sources only (cross-ns watch → M2). Note: in M1 a content change to an *already-mounted* source does not reach running pods (reload is M3); watch value here is status accuracy + initial availability.
+- **Deps:** 1d, 1e. **Boundary:** same-ns sources only (cross-ns watch → M2). Note: for a normal (non-subPath) Secret/ConfigMap volume, Kubernetes *does* eventually update the mounted file content on an already-mounted source; what M1 does **not** provide is the filter *applying* that change (reload refinements are M3). Watch value here is status accuracy + initial availability + re-render on source change.
 
 ---
 
@@ -133,22 +152,20 @@ Extend label-informer across namespaces; uncached lookups for refs absent from t
 
 ---
 
-## Milestone 3 — Config revisions & reload
+## Milestone 3 — Revision GC/reuse & reload refinements
 
-Target: content/mount changes reach running pods safely; the config-vs-mount
-race is eliminated; unused objects are collected.
+The core revision-isolation mechanism (mount-layout-keyed ConfigMap, new
+revision + rollout on mount change) ships in **M1 PR 1c**. M3 builds on that
+base with the broader lifecycle and reload work the steel thread does not need.
 
-### PR 3a — Immutable versioned config revisions
-Deterministic revision names per mount layout; versioned ConfigMap(s) (`proxy-config-r1`/`-r2`) exposing a stable in-pod path; pod template references the current revision. Acceptance: envtest revision creation + stable path.
+### PR 3a — Revision reuse & garbage collection
+Deterministic revision names so retries reuse objects; delete controller-owned revisions no longer needed by any desired Deployment, ReplicaSet or Pod; collect abandoned revisions during a later rollout. Acceptance: envtest GC + reuse (beyond the basic orphan prune added in 1c).
 
-### PR 3b — Mount-layout-change rollout (design flow #4)
-New layout → new revision + pod-template update → Deployment rollout; old pods keep old revision+mounts; retain objects still needed by workloads; report rollout failure, no auto-rollback. Acceptance: envtest + e2e rollout with new mount.
+### PR 3b — Compatible-edit hot reload refinements (design flow #3)
+Formalize that mount-compatible edits update the current revision in place for Praxis to reload, and that an unresolved edit retains the last-published config rather than partially replacing it; wire reload for any filter needing it. Acceptance: e2e — rotate a credential / edit config, assert the running filter picks it up.
 
-### PR 3c — Compatible-edit hot reload (design flow #3)
-Edits that fit existing mounts update the current revision in place for Praxis to reload; unresolved edits retain last-published config. Wire reload for filters that support it. Acceptance: e2e — rotate a credential / edit config, assert running filter picks it up.
-
-### PR 3d — Revision & copy garbage collection
-Reuse deterministic objects on retry; delete controller-owned revisions/copies no longer needed by any desired Deployment, ReplicaSet or Pod; collect abandoned revisions during a later rollout. Acceptance: envtest GC + reuse.
+### PR 3c — Copy revision interactions (with M2)
+Ensure cross-namespace copies participate correctly in revision retention/GC. Acceptance: envtest copy+revision retention across a rollout.
 
 ---
 
@@ -156,7 +173,7 @@ Reuse deterministic objects on retry; delete controller-owned revisions/copies n
 
 The 11 filters in [example-mappings.md](../design/example-mappings.md) are
 covered by generic resolution. Only two need attention, both inside existing
-PRs: `credential_inject` whole-source directory (M1 1c/1e) and `gcp_adc`'s
+PRs: `credential_inject` whole-source directory (M1 1d/1f) and `gcp_adc`'s
 `GOOGLE_APPLICATION_CREDENTIALS` env-var form (explicitly unsupported — document
 `key_file` only). The rest are docs + e2e fixtures.
 

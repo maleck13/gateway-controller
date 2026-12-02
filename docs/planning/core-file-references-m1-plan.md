@@ -4,7 +4,7 @@
 
 **Goal:** Resolve same-namespace `praxis://files/...` references on inline filters and Policies into deterministic per-chain paths, mount the backing Secrets/ConfigMaps read-only, publish+mount rendered Policy documents, and report `ResolvedRefs` — with a label-informer that re-resolves late sources.
 
-**Architecture:** Additive API fields (`files`). Pure URI/path/projection functions in a new `filerefs.go`. `renderFilterEntry` rewrites URI string values and emits a per-chain projection plan carried on `renderedConfig`; reconcile threads the plan into `buildVolumes`. Rendered Policy documents are published to a ConfigMap and mounted. A label-selected Secret/ConfigMap informer maps source events back to referencing Proxies/Policies.
+**Architecture:** Additive API fields (`files`). Pure URI/path/projection functions in a new `filerefs.go`. `renderFilterEntry` rewrites URI string values and emits a per-chain projection plan carried on `renderedConfig`; reconcile threads the plan into `buildVolumes`. Rendered Policy documents are published to a ConfigMap and mounted. Because filter config already hot-reloads in place (`computeStartupRevision` excludes `FilterChains`), the config ConfigMap is **keyed on the mount layout** so a mount-changing edit gets a fresh ConfigMap + rollout instead of poisoning old pods mid-rollout; mount-compatible edits still hot-reload. A label-selected Secret/ConfigMap informer maps source events back to referencing Proxies/Policies.
 
 **Tech Stack:** Go, controller-runtime, kubebuilder CRDs + CEL, envtest, kind e2e.
 
@@ -13,17 +13,18 @@
 ## Global Constraints
 
 - ≤750 lines production code per PR (tests/docs/generated excluded).
-- Conventional commits; `git commit -s`; **no AI co-author/signoff**.
+- Conventional commits; human-authored and cryptographically signed (`git commit -s`; signing is enforced by the author's git config, not a `-S` flag); **no AI authorship, co-author, or sign-off**.
 - `make generate manifests verify` on any API change; commit generated output.
 - Secret values never in generated ConfigMaps, status, events or logs.
 - Same-namespace sources only in M1 (cross-namespace is M2).
 
 ## Review Focus
 
-- **Secret leakage** — unresolved/invalid refs report kind/ns/name/key only → Task 1C, 1E tests.
+- **Secret leakage** — unresolved/invalid refs report kind/ns/name/key only → Task 1D, 1F tests.
 - **Path traversal / collision** — crafted names, same-name Secret+ConfigMap under one chain root, escape above root → rejected → Task 1B tests.
-- **Missing key vs missing source** — distinct messages; selected-key-gone = unresolved, whole-source tolerates → Task 1C, 1E tests.
-- **Cross-namespace Policy in M1** — rejected/unresolved, not half-wired → Task 1D-ii test.
+- **Missing key vs missing source** — distinct messages; selected-key-gone = unresolved, whole-source tolerates → Task 1D, 1F tests.
+- **Cross-namespace Policy in M1** — a cross-ns Policy *declaring `spec.files`* is unresolved (files need M2 copies); a cross-ns Policy *without* files keeps rendering as today, not regressed → Task 1E-ii test.
+- **Hot-reload mount race** — a mount-changing edit must not update the shared ConfigMap in place; old pods keep config consistent with their mounts → Task 1C tests.
 - **DNS-1123 / reserved keys** — invalid reference names and `files`/URI colliding with controller-owned native keys rejected at admission → Task 1A tests.
 
 ---
@@ -64,7 +65,9 @@ type PraxisFileSourceRef struct {
 
 - [ ] **Step 2 — Run, verify fail** (`Files` field unknown / no CEL): `make test-integration` for the suite. Expected: FAIL.
 
-- [ ] **Step 3 — Add the types + markers.** `PraxisFileReference`: CEL `has(self.secretRef) != has(self.configMapRef)` (message "exactly one of secretRef or configMapRef must be set"); `name` `Pattern=^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, `MaxLength=63`. On `PraxisInlineFilter` and `PolicySpec`: CEL uniqueness `self.files.all(f1, self.files.exists_one(f2, f2.name == f1.name))`. Add field docs (become `kubectl explain`).
+- [ ] **Step 3 — Add the types + markers.** `PraxisFileReference`: CEL `has(self.secretRef) != has(self.configMapRef)` (message "exactly one of secretRef or configMapRef must be set"); `name` `Pattern=^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, `MaxLength=63`. For name uniqueness, mark `Files` `+listType=map` / `+listMapKey=name` (native, mirrors the existing `Listeners` pattern — a CEL uniqueness rule exceeds the apiserver CEL cost budget when nested under the unbounded `filterChains[]`/`filters[]` arrays). Add field docs (become `kubectl explain`).
+
+  **DONE** — shipped in `9f632c3` using `listType=map`/`listMapKey=name`.
 
 - [ ] **Step 4 — Generate:** `make generate manifests verify`. Expected: clean, generated files updated.
 
@@ -84,7 +87,7 @@ type PraxisFileSourceRef struct {
 ```go
 const filterChainsRoot = "/var/run/praxis/filter-chains"
 func chainFilesRoot(chain string) string     // <root>/<chain>/files
-func chainPoliciesRoot(chain string) string  // <root>/<chain>/policies
+// NOTE: chainPoliciesRoot is NOT in 1B (it was unused here); it is added in Task 1E-i.
 
 // parseFileURI reports whether value is a praxis://files URI, the referenced
 // name ("" for the bare root), and whether it is the chain-root form.
@@ -105,9 +108,12 @@ type sourceProjection struct {
 }
 // planProjections merges a chain's references into one projection per source:
 // union of keys, WholeSource if any reference omits key; errors on a same-name
-// Secret and ConfigMap colliding under one chain root.
-func planProjections(chain string, refs []PraxisFileReference) ([]sourceProjection, error)
+// Secret and ConfigMap colliding under one chain root. namespace is the resolving
+// (same-)namespace applied to every projection (PraxisFileSourceRef carries none).
+func planProjections(chain, namespace string, refs []proxyv1alpha1.PraxisFileReference) ([]sourceProjection, error)
 ```
+
+**DONE** — shipped on `gh-issue-93-phase-1` (`filerefs.go`). `chainPoliciesRoot` deferred to 1E-i; `planProjections` takes `namespace`.
 
 - [ ] **Step 1 — Write failing table tests:**
   - `parseFileURI`: `praxis://files/metering-auth` → (`metering-auth`,false,true); `praxis://files` → (``,true,true); rejects (`ok=false`) extra segments, trailing slash, query, fragment, non-`files` host, empty name.
@@ -124,15 +130,56 @@ func planProjections(chain string, refs []PraxisFileReference) ([]sourceProjecti
 
 ---
 
-## Task 1C — Inline-filter steel thread (end-to-end)
+## Task 1C — Mount-layout-keyed config revision isolation
+
+Behaviour-preserving refactor that lands **before** any file mount. Filter config
+hot-reloads in place today (`computeStartupRevision` excludes `FilterChains`;
+`TestReconcileProxy_RolloutTriggers` asserts "filter configuration reloads without
+a rollout"). That is safe only because today's hot-reloadable config references no
+pod-local mount. File references (1D/1E) break that, so the config ConfigMap name
+must be keyed on the **mount layout**: mount-compatible edits keep the name →
+in-place hot reload; mount-changing edits get a fresh ConfigMap + rollout with the
+old ConfigMap untouched.
+
+**Files:**
+- Modify: `internal/controller/proxy_controller.go` (`configMapName` → incorporates a mount-layout hash; `reconcileConfigMap`; `reconcileDeployment`/`buildPodTemplate` reference the layout-keyed name; prune orphaned controller-owned config ConfigMaps)
+- Modify: `internal/controller/helpers.go` or `filerefs.go` (`mountLayoutRevision` — stable hash of the pod mount layout, independent of config content)
+- Test: `proxy_controller_test.go`, `proxy_hot_reload_test.go`
+
+**Interfaces — Consumes:** `sourceProjection` (1B, empty in this task — fed by 1D/1E). **Produces:**
+```go
+// mountLayoutRevision hashes the pod's mount layout (config volume + per-listener
+// TLS today; file projections once 1D/1E feed them in), independent of config content.
+func mountLayoutRevision(volumes []corev1.Volume, mounts []corev1.VolumeMount) string
+// configMapName becomes layout-keyed; a stable base when the layout is the default
+// (no file mounts) so existing Proxies keep their current ConfigMap name.
+func configMapName(proxy *proxyv1alpha1.Proxy, layoutRev string) string
+```
+
+- [ ] **Step 1 — Write failing tests:**
+  - a config-only edit (filter config change, same mounts) does **not** change the ConfigMap name and does **not** roll pods (preserves `TestReconcileProxy_RolloutTriggers`).
+  - a mount-layout change (today: adding a TLS listener) produces a **new** ConfigMap name, a rollout, and prunes the previous controller-owned config ConfigMap once unused.
+  - a Proxy with no file refs keeps the existing `<proxy>-config` name (no migration churn).
+
+- [ ] **Step 2 — Run, verify fail:** `go test ./internal/controller/ -run 'Rollout|ConfigRevision|MountLayout' -v`.
+
+- [ ] **Step 3 — Implement** the layout hash + layout-keyed ConfigMap name + orphan prune. Keep explicit API-server defaults so unchanged reconciles don't churn the Deployment.
+
+- [ ] **Step 4 — Run unit/integration, verify pass.** Existing hot-reload tests still green.
+
+- [ ] **Step 5 — Commit:** `feat(controller): key config ConfigMap on mount layout for revision isolation`
+
+---
+
+## Task 1D — Inline-filter steel thread (end-to-end)
 
 **Files:**
 - Modify: `internal/controller/proxy_config.go` (`renderFilterEntry` signature gains `chain string`; resolve inline `Files`, rewrite URI values in decoded config; append to `rendered.Projections`)
-- Modify: `internal/controller/proxy_controller.go` (`buildVolumes`, `buildPodTemplate`, `reconcileDeployment` thread the projection plan; `resolveReferences` reports inline file refs)
+- Modify: `internal/controller/proxy_controller.go` (`buildVolumes`, `buildPodTemplate`, `reconcileDeployment` thread the projection plan into volumes **and** the 1C mount-layout key; `resolveReferences` reports inline file refs)
 - Modify: `internal/controller/proxy_config.go` (`renderedConfig.Projections []sourceProjection`)
 - Test: `internal/controller/proxy_config_test.go`, `proxy_controller_test.go`, `test/e2e/...`
 
-**Interfaces — Consumes:** 1B functions/types. **Produces:**
+**Interfaces — Consumes:** 1B functions/types, 1C `mountLayoutRevision`/`configMapName`. **Produces:**
 ```go
 // on renderedConfig:
 Projections []sourceProjection
@@ -153,7 +200,7 @@ func buildVolumes(proxy *Proxy, projections []sourceProjection) ([]corev1.Volume
 
 - [ ] **Step 3 — Implement** render rewrite + projection recording + volume building. Thread `projections` through `reconcileDeployment → buildPodTemplate → buildVolumes`. Keep explicit API-server defaults (defaultMode) so an unchanged reconcile does not churn the Deployment (see `TestReconcileProxy_UnchangedReconcileSkipsDeploymentUpdate`).
 
-- [ ] **Step 4 — Write failing envtest** for `resolveReferences`: proxy with inline `files` → `ResolvedRefs=false` with distinct "source not found" vs "source lacks key"; becomes true once the Secret/ConfigMap exists with the key.
+- [ ] **Step 4 — Write failing envtest** for `resolveReferences` and isolation: proxy with inline `files` → `ResolvedRefs=false` with distinct "source not found" vs "source lacks key"; becomes true once the Secret/ConfigMap exists with the key. Adding a file ref to a running proxy → a **new** layout-keyed ConfigMap + rollout (old ConfigMap untouched), via 1C.
 
 - [ ] **Step 5 — Run unit + integration, verify pass.**
 
@@ -166,16 +213,17 @@ func buildVolumes(proxy *Proxy, projections []sourceProjection) ([]corev1.Volume
 
 ---
 
-## Task 1D-i — Publish and mount rendered Policy documents
+## Task 1E-i — Publish and mount rendered Policy documents
 
 Closes the gap where `PolicyDocuments` are rendered then discarded.
 
 **Files:**
+- Add: `chainPoliciesRoot(chain string) string` in `filerefs.go` (deferred from 1B; `<filterChainsRoot>/<chain>/policies`)
 - Modify: `internal/controller/proxy_config.go` (`policyConfigPath` → per-chain `chainPoliciesRoot(chain)/<ns>/<name>.yaml`; pass chain into `renderFilterEntry`)
-- Modify: `internal/controller/proxy_controller.go` (reconcile a ConfigMap holding the rendered documents; mount at `chainPoliciesRoot` per chain)
+- Modify: `internal/controller/proxy_controller.go` (reconcile a ConfigMap holding the rendered documents; mount at `chainPoliciesRoot` per chain — this mount feeds the 1C layout key)
 - Test: `proxy_config_test.go`, `proxy_controller_test.go`, `test/e2e/...`
 
-**Interfaces — Consumes:** `renderedConfig.PolicyDocuments` (keyed by per-chain path), 1B roots.
+**Interfaces — Consumes:** `renderedConfig.PolicyDocuments` (keyed by per-chain path), `chainFilesRoot` (1B), 1C layout keying.
 
 - [ ] **Step 1 — Write failing tests:**
   - `policyConfigPath` returns the per-chain path; the same Policy in two chains yields two distinct paths (one rendered copy each).
@@ -193,23 +241,25 @@ Closes the gap where `PolicyDocuments` are rendered then discarded.
 
 ---
 
-## Task 1D-ii — `Policy.spec.files` + document rewrite
+## Task 1E-ii — `Policy.spec.files` + document rewrite
 
 **Files:**
 - Modify: `internal/controller/proxy_config.go` (parse `policy.Spec.Document` YAML, rewrite `praxis://files/<name>` against `policy.Spec.Files`, record projections; same-ns guard)
 - Test: `proxy_config_test.go`, envtest, `test/e2e/...`
 
-**Interfaces — Consumes:** `rewriteFileURIs` (1C), `planProjections` (1B), 1D-i publication.
+**Interfaces — Consumes:** `rewriteFileURIs` (1D), `planProjections` (1B), 1E-i publication.
 
 - [ ] **Step 1 — Write failing tests:**
   - document with `path: praxis://files/api-keys` is rewritten to the resolved per-chain path in the rendered copy; the **stored** `spec.document` is unchanged.
   - the Policy's Secret/ConfigMap sources are added to the chain projection.
-  - **cross-namespace Policy is rejected/unresolved in M1** (Policy namespace ≠ Proxy namespace → `ResolvedRefs=false` with a clear message), guarding against half-wiring.
+  - **a cross-namespace Policy that declares `spec.files` is unresolved in M1** (its files need M2 copies → `ResolvedRefs=false` with a clear message naming the Policy ns/name).
+  - **a cross-namespace Policy WITHOUT `spec.files` still renders as today** — `TestRenderProxyConfig_PolicyRef` stays green; M1 must not regress existing cross-ns Policy references (`resolvePolicy` resolves by `refNamespace`).
+  - **`ResolvedRefs` for Policy files:** a missing Policy `spec.files` source and a missing selected key each report `ResolvedRefs=false` (parity with inline 1D).
   - repeated use of the same Policy within a chain shares one rendered copy.
 
 - [ ] **Step 2 — Run, verify fail.**
 
-- [ ] **Step 3 — Implement** document parse+rewrite and same-ns guard.
+- [ ] **Step 3 — Implement** document parse+rewrite; gate only on *files-declaring* cross-ns Policies (leave no-files cross-ns resolution untouched); extend `resolveReferences` to Policy `spec.files` sources/keys.
 
 - [ ] **Step 4 — Write failing e2e:** Policy with `spec.files` consumed via a Proxy; policy-referenced file mounted and readable, document path resolved.
 
@@ -219,14 +269,14 @@ Closes the gap where `PolicyDocuments` are rendered then discarded.
 
 ---
 
-## Task 1E — Label-informer watch + late-source retry
+## Task 1F — Label-informer watch + late-source retry
 
 **Files:**
 - Modify: manager/cache setup (`cmd/main.go` or wherever `ctrl.Options`/cache is built)
 - Modify: `internal/controller/proxy_controller.go` (`SetupWithManager` watches + mapping handlers; label referenced sources during reconcile)
 - Test: `proxy_controller_test.go` (envtest)
 
-**Interfaces — Consumes:** reconcile's resolved source set (1C, 1D).
+**Interfaces — Consumes:** reconcile's resolved source set (1D inline, 1E policy).
 
 - [ ] **Step 1 — Write failing envtest:**
   - create a Proxy referencing a **missing** Secret → `ResolvedRefs=false`; then create the Secret → reconcile resolves (`ResolvedRefs=true`) **without editing the Proxy**.
@@ -245,7 +295,7 @@ Closes the gap where `PolicyDocuments` are rendered then discarded.
 
 ## Self-review notes
 
-- **Coverage:** 1A types/validation; 1B resolution; 1C inline mount+status+e2e; 1D-i policy publication (gap close); 1D-ii policy files; 1E watch/retry. All M1 spec sections map to a task.
-- **Type consistency:** `sourceProjection`, `parseFileURI`, `planProjections`, `rewriteFileURIs`, `buildVolumes(proxy, projections)` used consistently 1B→1C→1D.
-- **Deferred (not M1):** cross-namespace copies, config revisions, filter reload, reference-removal rollout (M2/M3).
-- **LOC watch:** 1C is the largest; split plan noted at Step 8.
+- **Coverage:** 1A types/validation; 1B resolution; 1C config revision isolation; 1D inline mount+status+e2e; 1E-i policy publication (gap close); 1E-ii policy files; 1F watch/retry. All M1 spec sections map to a task.
+- **Type consistency:** `sourceProjection`, `parseFileURI`, `planProjections(chain, namespace, refs)`, `rewriteFileURIs`, `mountLayoutRevision`, `buildVolumes(proxy, projections)` used consistently 1B→1C→1D→1E.
+- **Deferred (not M1):** cross-namespace copies, revision GC/reuse semantics, reload refinements, reference-removal rollout (M2/M3). The revision-isolation *core* is in M1 (1C).
+- **LOC watch:** 1D (inline mount) is the largest; split plan noted at its commit step.
