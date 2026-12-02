@@ -130,6 +130,10 @@ references project the union of their keys, and if any reference omits `key`, th
 whole source is projected once. Either way, each named reference still resolves to
 its own selected file or source directory.
 
+Feature documentation must recommend grouping related files into shared Secrets
+or ConfigMaps, rather than using a separate source for each file. Reusing a
+source reduces the number of projections and mounts within a chain.
+
 #### Reference an individual file
 
 A ConfigMap reference uses the same structure:
@@ -265,16 +269,24 @@ namespace, so for a Policy source in another namespace the controller creates a
 copy in the Proxy's namespace. Secrets remain Secrets, ConfigMaps remain
 ConfigMaps, and sources already in the Proxy's namespace are mounted directly.
 
-Each copy is owned by the Proxy that consumes it. When several chains need the
-same source, the controller merges their requirements into one copy, synchronizes
-its data and keeps whole-source behaviour if any reference omits `key`. Copy names
-are stable, built from the source kind, namespace, name and consuming Proxy. A
-user-owned object already at that name is never adopted or overwritten.
+Each copy is owned by the Proxy that consumes it. Chains that need the same
+source share one copy. Copy names are stable, built from the source kind,
+namespace, name and consuming Proxy. A user-owned object already at that name
+is never adopted or overwritten.
+
+Each managed copy mirrors all data keys from its source Secret or ConfigMap,
+regardless of reference key selections. Pod volumes still project only the
+requested keys, or the whole source when `key` is omitted. Changing key
+selections does not prune the copy; changes and deletions in the original
+source continue to synchronize.
+
+All source keys therefore exist in the Proxy's namespace, even when a Policy
+selects only one.
 
 Mounted paths retain the original source identity, regardless of the copy's
 name. A data update passes through copy synchronization, Kubernetes projection
-and the consumer's reload mechanism. Adding keys to a whole-source copy does
-not change the Pod template.
+and the consumer's reload mechanism. Adding source keys updates the copy without
+changing the Pod template.
 
 Copies remain as long as the desired Deployment or existing workloads need them.
 Deleting the Proxy cleans up its copies, and confirmed source deletion removes
@@ -284,8 +296,13 @@ cleanup in detail.
 ### Cache filtering
 
 To improve cache performance and reduce its size, the controller will label
-Secrets referenced by Policies so they can be selected by a cache label filter.
-The specific labelling and reconciliation flow belongs in the task breakdown.
+Secrets referenced by Proxies or Policies, including
+`inlineFilter.files[].secretRef`, for selection by a cache label filter.
+
+References absent from the filtered cache are checked through uncached lookups.
+Missing Secrets are retried periodically, allowing later-created Secrets to be
+discovered and labelled without another Proxy or Policy edit. The detailed flow
+belongs in the task breakdown.
 
 ### Status and runtime application
 
@@ -459,6 +476,12 @@ Detailed test cases, fixtures and test implementation belong in the individual
 task breakdowns.
 
 ## Future considerations
+
+[Kubernetes projected volumes](https://kubernetes.io/docs/concepts/storage/projected-volumes/)
+could consolidate several sources into fewer mounts. This is an implementation
+choice independent of the public API. Consolidation must preserve the documented
+paths and update behaviour, including adding keys to a whole-source reference
+without a Pod rollout.
 
 Projected Kubernetes service-account tokens could be another source type when
 a concrete consumer requires them. They are outside this version's scope; the

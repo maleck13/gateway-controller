@@ -97,8 +97,9 @@ config_path: /var/run/praxis/filter-chains/inference/policies/security/gateway-a
 
 Inside the rendered document, the provider path becomes
 `/var/run/praxis/filter-chains/inference/files/security/consumer-keys/keys.yaml`.
-The stored Policy document retains its URI. Cross-namespace delivery uses a
-Secret copy in the Proxy's namespace, while the path preserves `security`.
+The stored Policy document retains its URI. Cross-namespace delivery copies all
+data keys from `security/consumer-keys` into a Secret in the Proxy's namespace.
+The Pod projects only `keys.yaml`, while the path preserves `security`.
 
 Native reference: [policy](https://github.com/praxis-proxy/praxis/blob/main/docs/filters/http/security/policy.md).
 
