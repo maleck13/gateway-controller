@@ -281,6 +281,12 @@ Deleting the Proxy cleans up its copies, and confirmed source deletion removes
 them too, even while references remain. The lifecycle below covers updates and
 cleanup in detail.
 
+### Cache filtering
+
+To improve cache performance and reduce its size, the controller will label
+Secrets referenced by Policies so they can be selected by a cache label filter.
+The specific labelling and reconciliation flow belongs in the task breakdown.
+
 ### Status and runtime application
 
 Use the existing status contract:
