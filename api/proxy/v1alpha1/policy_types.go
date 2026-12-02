@@ -31,6 +31,13 @@ type PolicySpec struct {
 	// filter provides typed options for the native policy filter.
 	// +optional
 	Filter *PolicyFilterConfig `json:"filter,omitempty"`
+
+	// files declares named file dependencies resolvable in the document as
+	// praxis://files/<name>, backed by same-namespace Secrets or ConfigMaps.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	Files []PraxisFileReference `json:"files,omitempty"`
 }
 
 // PolicyFilterConfig provides typed options for the native policy filter.

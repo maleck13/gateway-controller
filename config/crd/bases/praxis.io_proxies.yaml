@@ -359,6 +359,66 @@ spec:
                                   flattened beside filter: in native config.'
                                 type: object
                                 x-kubernetes-preserve-unknown-fields: true
+                              files:
+                                description: |-
+                                  files declares named file dependencies resolvable in config as
+                                  praxis://files/<name>, backed by same-namespace Secrets or ConfigMaps.
+                                items:
+                                  description: |-
+                                    PraxisFileReference declares a named file dependency the controller resolves
+                                    from a same-namespace Secret or ConfigMap, addressable in config as
+                                    praxis://files/<name>. Exactly one of secretRef or configMapRef must be set.
+                                  properties:
+                                    configMapRef:
+                                      description: configMapRef selects a same-namespace
+                                        ConfigMap as the file source.
+                                      properties:
+                                        key:
+                                          description: key selects a single data entry;
+                                            omit to project the whole source as a
+                                            directory.
+                                          type: string
+                                        name:
+                                          description: name is the source object name.
+                                          minLength: 1
+                                          type: string
+                                      required:
+                                      - name
+                                      type: object
+                                    name:
+                                      description: |-
+                                        name is the local reference name, used in praxis://files/<name> URIs.
+                                        Must be a DNS-1123 label; unique within its files list.
+                                      maxLength: 63
+                                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                      type: string
+                                    secretRef:
+                                      description: secretRef selects a same-namespace
+                                        Secret as the file source.
+                                      properties:
+                                        key:
+                                          description: key selects a single data entry;
+                                            omit to project the whole source as a
+                                            directory.
+                                          type: string
+                                        name:
+                                          description: name is the source object name.
+                                          minLength: 1
+                                          type: string
+                                      required:
+                                      - name
+                                      type: object
+                                  required:
+                                  - name
+                                  type: object
+                                  x-kubernetes-validations:
+                                  - message: exactly one of secretRef or configMapRef
+                                      must be set
+                                    rule: has(self.secretRef) != has(self.configMapRef)
+                                type: array
+                                x-kubernetes-list-map-keys:
+                                - name
+                                x-kubernetes-list-type: map
                               type:
                                 description: type is the registered Praxis filter
                                   name.

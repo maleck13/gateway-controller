@@ -64,6 +64,13 @@ type PraxisInlineFilter struct {
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Type=object
 	Config *runtime.RawExtension `json:"config,omitempty"`
+
+	// files declares named file dependencies resolvable in config as
+	// praxis://files/<name>, backed by same-namespace Secrets or ConfigMaps.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	Files []PraxisFileReference `json:"files,omitempty"`
 }
 
 // PraxisRequestCondition gates a filter entry on request properties.

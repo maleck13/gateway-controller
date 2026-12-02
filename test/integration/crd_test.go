@@ -186,6 +186,113 @@ var _ = Describe("Proxy CRD", func() {
 				bind := "fd00:::1"
 				spec.Listeners[0].BindAddress = &bind
 			}),
+		Entry("a file reference setting both secretRef and configMapRef", "file-both-refs",
+			func(spec *proxyv1alpha1.ProxySpec) {
+				spec.FilterChains = []proxyv1alpha1.ProxyFilterChain{{
+					Name: "chain",
+					Filters: []proxyv1alpha1.PraxisFilterEntry{{
+						Name: "inline",
+						InlineFilter: &proxyv1alpha1.PraxisInlineFilter{
+							Type: "auth",
+							Files: []proxyv1alpha1.PraxisFileReference{{
+								Name:         "creds",
+								SecretRef:    &proxyv1alpha1.PraxisFileSourceRef{Name: "a-secret"},
+								ConfigMapRef: &proxyv1alpha1.PraxisFileSourceRef{Name: "a-configmap"},
+							}},
+						},
+					}},
+				}}
+			}),
+		Entry("a file reference setting neither secretRef nor configMapRef", "file-no-refs",
+			func(spec *proxyv1alpha1.ProxySpec) {
+				spec.FilterChains = []proxyv1alpha1.ProxyFilterChain{{
+					Name: "chain",
+					Filters: []proxyv1alpha1.PraxisFilterEntry{{
+						Name: "inline",
+						InlineFilter: &proxyv1alpha1.PraxisInlineFilter{
+							Type: "auth",
+							Files: []proxyv1alpha1.PraxisFileReference{{
+								Name: "creds",
+							}},
+						},
+					}},
+				}}
+			}),
+		Entry("duplicate file reference names in one files list", "file-duplicate-names",
+			func(spec *proxyv1alpha1.ProxySpec) {
+				spec.FilterChains = []proxyv1alpha1.ProxyFilterChain{{
+					Name: "chain",
+					Filters: []proxyv1alpha1.PraxisFilterEntry{{
+						Name: "inline",
+						InlineFilter: &proxyv1alpha1.PraxisInlineFilter{
+							Type: "auth",
+							Files: []proxyv1alpha1.PraxisFileReference{
+								{Name: "creds", SecretRef: &proxyv1alpha1.PraxisFileSourceRef{Name: "a-secret"}},
+								{Name: "creds", ConfigMapRef: &proxyv1alpha1.PraxisFileSourceRef{Name: "a-configmap"}},
+							},
+						},
+					}},
+				}}
+			}),
+		Entry("a file reference name that is not a DNS-1123 label", "file-bad-name",
+			func(spec *proxyv1alpha1.ProxySpec) {
+				spec.FilterChains = []proxyv1alpha1.ProxyFilterChain{{
+					Name: "chain",
+					Filters: []proxyv1alpha1.PraxisFilterEntry{{
+						Name: "inline",
+						InlineFilter: &proxyv1alpha1.PraxisInlineFilter{
+							Type: "auth",
+							Files: []proxyv1alpha1.PraxisFileReference{{
+								Name:      "Bad_Name",
+								SecretRef: &proxyv1alpha1.PraxisFileSourceRef{Name: "a-secret"},
+							}},
+						},
+					}},
+				}}
+			}),
+	)
+
+	// These cover the file-reference projection shape on an inline filter:
+	// exactly one of secretRef/configMapRef, optionally scoped to one key.
+	DescribeTable("accepts a valid Proxy with inline filter file references",
+		func(ctx context.Context, name string, files []proxyv1alpha1.PraxisFileReference) {
+			proxy := &proxyv1alpha1.Proxy{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: "default",
+				},
+				Spec: validProxySpec(),
+			}
+			proxy.Spec.FilterChains = []proxyv1alpha1.ProxyFilterChain{{
+				Name: "chain",
+				Filters: []proxyv1alpha1.PraxisFilterEntry{{
+					Name: "inline",
+					InlineFilter: &proxyv1alpha1.PraxisInlineFilter{
+						Type:  "auth",
+						Files: files,
+					},
+				}},
+			}}
+
+			Expect(k8sClient.Create(ctx, proxy)).To(Succeed(), "a Proxy with these file references should be admitted")
+
+			DeferCleanup(func(ctx context.Context) error {
+				return client.IgnoreNotFound(k8sClient.Delete(ctx, proxy))
+			})
+		},
+		Entry("a secretRef with a key", "file-secret-key",
+			[]proxyv1alpha1.PraxisFileReference{{
+				Name: "creds",
+				SecretRef: &proxyv1alpha1.PraxisFileSourceRef{
+					Name: "a-secret",
+					Key:  new("token"),
+				},
+			}}),
+		Entry("a configMapRef with no key (whole source)", "file-configmap-whole",
+			[]proxyv1alpha1.PraxisFileReference{{
+				Name:         "overlay",
+				ConfigMapRef: &proxyv1alpha1.PraxisFileSourceRef{Name: "a-configmap"},
+			}}),
 	)
 
 	It("rejects a Proxy with a name exceeding 63 characters", func(ctx context.Context) {
@@ -311,4 +418,73 @@ var _ = Describe("Proxy CRD", func() {
 		Entry("a hyphenated name", "http-api"),
 		Entry("a hyphenated name with digits", "a-1"),
 	)
+})
+
+var _ = Describe("Policy CRD", func() {
+	It("accepts a Policy with a unique set of file references", func(ctx context.Context) {
+		policy := &proxyv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "valid-files-",
+				Namespace:    "default",
+			},
+			Spec: proxyv1alpha1.PolicySpec{
+				Document: "engine_settings:\n  log_level: info\n",
+				Files: []proxyv1alpha1.PraxisFileReference{
+					{Name: "creds", SecretRef: &proxyv1alpha1.PraxisFileSourceRef{Name: "a-secret", Key: new("token")}},
+					{Name: "overlay", ConfigMapRef: &proxyv1alpha1.PraxisFileSourceRef{Name: "a-configmap"}},
+				},
+			},
+		}
+
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed(), "a Policy with unique file reference names should be admitted")
+
+		DeferCleanup(func(ctx context.Context) error {
+			return client.IgnoreNotFound(k8sClient.Delete(ctx, policy))
+		})
+	})
+
+	It("rejects a Policy with duplicate file reference names", func(ctx context.Context) {
+		policy := &proxyv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "dup-files-",
+				Namespace:    "default",
+			},
+			Spec: proxyv1alpha1.PolicySpec{
+				Document: "engine_settings:\n  log_level: info\n",
+				Files: []proxyv1alpha1.PraxisFileReference{
+					{Name: "creds", SecretRef: &proxyv1alpha1.PraxisFileSourceRef{Name: "a-secret"}},
+					{Name: "creds", ConfigMapRef: &proxyv1alpha1.PraxisFileSourceRef{Name: "a-configmap"}},
+				},
+			},
+		}
+
+		err := k8sClient.Create(ctx, policy)
+		Expect(err).To(HaveOccurred(), "the apiserver should reject a Policy with duplicate file reference names")
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(),
+			"expected a schema validation error for duplicate file reference names, got: %v", err)
+	})
+
+	It("rejects a Policy file reference with both secretRef and configMapRef set", func(ctx context.Context) {
+		policy := &proxyv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "both-refs-",
+				Namespace:    "default",
+			},
+			Spec: proxyv1alpha1.PolicySpec{
+				Document: "engine_settings:\n  log_level: info\n",
+				Files: []proxyv1alpha1.PraxisFileReference{
+					{
+						Name:         "creds",
+						SecretRef:    &proxyv1alpha1.PraxisFileSourceRef{Name: "a-secret"},
+						ConfigMapRef: &proxyv1alpha1.PraxisFileSourceRef{Name: "a-configmap"},
+					},
+				},
+			},
+		}
+
+		err := k8sClient.Create(ctx, policy)
+		Expect(err).To(HaveOccurred(), "the apiserver should reject both secretRef and configMapRef set")
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(),
+			"expected a schema validation error, got: %v", err)
+	})
 })
