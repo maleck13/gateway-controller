@@ -131,6 +131,11 @@ type sourceProjection struct {
 	Source      string
 	Keys        []string // selected keys, sorted and de-duped; nil => whole source
 	WholeSource bool
+	// Path is the source's mount directory under the chain files root,
+	// <filterChainsRoot>/<chain>/files/<ns>/<source>. It is validated once
+	// during planning (see planProjections) so callers that build volumes
+	// from the projection never re-derive or re-validate it.
+	Path string
 }
 
 // planProjections merges a chain's file references into one projection per
@@ -194,11 +199,19 @@ func planProjections(chain, namespace string, refs []praxisv1alpha1.FileReferenc
 		}
 	}
 
-	for i := range projections {
-		if projections[i].WholeSource {
-			continue
+	for idx := range projections {
+		if !projections[idx].WholeSource {
+			projections[idx].Keys = dedupeSorted(projections[idx].Keys)
 		}
-		projections[i].Keys = dedupeSorted(projections[i].Keys)
+		// Validate and record the mount directory for every projected
+		// source, including one declared but not yet referenced by any
+		// config URI, so an unsafe source name is rejected at planning
+		// rather than when a volume is built.
+		mountDir, err := filePath(chain, namespace, projections[idx].Source, nil)
+		if err != nil {
+			return nil, err
+		}
+		projections[idx].Path = mountDir
 	}
 
 	return projections, nil

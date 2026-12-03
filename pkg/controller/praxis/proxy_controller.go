@@ -2,6 +2,8 @@ package praxis
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -193,7 +195,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	// volume or env key. Referenced Secrets are not owned by the
 	// proxy, so their creation cannot trigger a reconcile; the
 	// unresolved path requeues to poll for them.
-	if unresolved := r.resolveReferences(ctx, &proxy); len(unresolved) > 0 {
+	if unresolved := r.resolveReferences(ctx, &proxy, rendered.Projections); len(unresolved) > 0 {
 		apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
 			Type:               praxisv1alpha1.ConditionTypeResolvedRefs,
 			Status:             metav1.ConditionFalse,
@@ -272,7 +274,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	if err != nil {
 		return ctrl.Result{}, "", err
 	}
-	if err := r.reconcileDeployment(ctx, &proxy, startupRevision, cmName, primary); err != nil {
+	if err := r.reconcileDeployment(ctx, &proxy, startupRevision, cmName, rendered.Projections, primary); err != nil {
 		r.recorder().recordPublicationFailure(stageDeployment)
 		return ctrl.Result{}, "", fmt.Errorf("reconcile deployment: %w", err)
 	}
@@ -463,7 +465,7 @@ func (r *ProxyReconciler) removeProxyFromPolicy(ctx context.Context, policy *pra
 // their documents are part of the rendered config. An empty return
 // means every reference resolves — trivially so for inline-only
 // proxies, which reference nothing.
-func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1alpha1.Proxy) []string {
+func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1alpha1.Proxy, projections []sourceProjection) []string {
 	var unresolved []string
 	for i := range proxy.Spec.Listeners {
 		listener := &proxy.Spec.Listeners[i]
@@ -497,6 +499,47 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 		default:
 			if _, ok := secret.Data[env.SecretRef.Key]; !ok {
 				unresolved = append(unresolved, fmt.Sprintf("secretEnv %q: secret %q lacks key %q", env.Name, env.SecretRef.Name, env.SecretRef.Key))
+			}
+		}
+	}
+	// File projections resolve against same-namespace Secrets/ConfigMaps.
+	// A keyed projection requires each selected key; a whole-source
+	// projection tolerates missing keys because it mounts the entire
+	// source. Messages name only the kind, source and key — never values —
+	// so an unresolved reference never leaks Secret contents.
+	for _, proj := range projections {
+		switch proj.Kind {
+		case sourceKindSecret:
+			secret := &corev1.Secret{}
+			err := r.Get(ctx, client.ObjectKey{Namespace: proj.Namespace, Name: proj.Source}, secret)
+			switch {
+			case apierrors.IsNotFound(err):
+				unresolved = append(unresolved, fmt.Sprintf("filter chain %q: file secret %q not found", proj.Chain, proj.Source))
+			case err != nil:
+				unresolved = append(unresolved, fmt.Sprintf("filter chain %q: get file secret %q: %v", proj.Chain, proj.Source, err))
+			case !proj.WholeSource:
+				for _, key := range proj.Keys {
+					if _, ok := secret.Data[key]; !ok {
+						unresolved = append(unresolved, fmt.Sprintf("filter chain %q: file secret %q lacks key %q", proj.Chain, proj.Source, key))
+					}
+				}
+			}
+		case sourceKindConfigMap:
+			cm := &corev1.ConfigMap{}
+			err := r.Get(ctx, client.ObjectKey{Namespace: proj.Namespace, Name: proj.Source}, cm)
+			switch {
+			case apierrors.IsNotFound(err):
+				unresolved = append(unresolved, fmt.Sprintf("filter chain %q: file configmap %q not found", proj.Chain, proj.Source))
+			case err != nil:
+				unresolved = append(unresolved, fmt.Sprintf("filter chain %q: get file configmap %q: %v", proj.Chain, proj.Source, err))
+			case !proj.WholeSource:
+				for _, key := range proj.Keys {
+					_, inData := cm.Data[key]
+					_, inBinary := cm.BinaryData[key]
+					if !inData && !inBinary {
+						unresolved = append(unresolved, fmt.Sprintf("filter chain %q: file configmap %q lacks key %q", proj.Chain, proj.Source, key))
+					}
+				}
 			}
 		}
 	}
@@ -569,7 +612,7 @@ func (r *ProxyReconciler) reconcileConfigMap(ctx context.Context, proxy *praxisv
 // startupRevisionAnnotation changes only for settings that Praxis cannot reload.
 const startupRevisionAnnotation = "praxis.io/startup-revision"
 
-func (r *ProxyReconciler) reconcileDeployment(ctx context.Context, proxy *praxisv1alpha1.Proxy, revision, cmName string, primary corev1.IPFamily) error {
+func (r *ProxyReconciler) reconcileDeployment(ctx context.Context, proxy *praxisv1alpha1.Proxy, revision, cmName string, projections []sourceProjection, primary corev1.IPFamily) error {
 	desired := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      proxy.Name,
@@ -592,7 +635,7 @@ func (r *ProxyReconciler) reconcileDeployment(ctx context.Context, proxy *praxis
 		desired.Spec.Selector = &metav1.LabelSelector{
 			MatchLabels: proxyLabels(proxy),
 		}
-		desired.Spec.Template = buildPodTemplate(proxy, revision, cmName, primary)
+		desired.Spec.Template = buildPodTemplate(proxy, revision, cmName, projections, primary)
 		return nil
 	})
 	return err
@@ -716,8 +759,8 @@ func setManagedByLabel(obj metav1.Object) {
 // stored object on every reconcile and churn Deployment updates;
 // TestReconcileProxy_UnchangedReconcileSkipsDeploymentUpdate simulates
 // the server's defaulting and fails if an unchanged reconcile writes.
-func buildPodTemplate(proxy *praxisv1alpha1.Proxy, revision, cmName string, primary corev1.IPFamily) corev1.PodTemplateSpec {
-	volumes, mounts := buildVolumes(proxy, cmName)
+func buildPodTemplate(proxy *praxisv1alpha1.Proxy, revision, cmName string, projections []sourceProjection, primary corev1.IPFamily) corev1.PodTemplateSpec {
+	volumes, mounts := buildVolumes(proxy, cmName, projections)
 	gracePeriod := defaultTerminationGracePeriod
 	container := corev1.Container{
 		Name:                     containerName,
@@ -755,7 +798,7 @@ func buildPodTemplate(proxy *praxisv1alpha1.Proxy, revision, cmName string, prim
 	}
 }
 
-func buildVolumes(proxy *praxisv1alpha1.Proxy, cmName string) ([]corev1.Volume, []corev1.VolumeMount) {
+func buildVolumes(proxy *praxisv1alpha1.Proxy, cmName string, projections []sourceProjection) ([]corev1.Volume, []corev1.VolumeMount) {
 	// The API server defaults an unset ConfigMap or Secret volume
 	// defaultMode to 0644 on the stored template; emit it explicitly so
 	// an unchanged reconcile does not clear it and send a Deployment
@@ -796,7 +839,57 @@ func buildVolumes(proxy *praxisv1alpha1.Proxy, cmName string) ([]corev1.Volume, 
 			ReadOnly:  true,
 		})
 	}
+
+	// One read-only volume per file projection, mounted at the source's
+	// validated directory under the chain files root. A keyed projection
+	// selects only its keys (each landing at its key name); a whole-source
+	// projection mounts the entire Secret/ConfigMap.
+	for _, proj := range projections {
+		volName := projectionVolumeName(proj)
+		var items []corev1.KeyToPath
+		if !proj.WholeSource {
+			items = make([]corev1.KeyToPath, 0, len(proj.Keys))
+			for _, key := range proj.Keys {
+				items = append(items, corev1.KeyToPath{Key: key, Path: key})
+			}
+		}
+		var source corev1.VolumeSource
+		switch proj.Kind {
+		case sourceKindSecret:
+			source = corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+				SecretName:  proj.Source,
+				DefaultMode: defaultMode,
+				Items:       items,
+			}}
+		case sourceKindConfigMap:
+			source = corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: proj.Source},
+				DefaultMode:          defaultMode,
+				Items:                items,
+			}}
+		}
+		volumes = append(volumes, corev1.Volume{Name: volName, VolumeSource: source})
+		mounts = append(mounts, corev1.VolumeMount{
+			Name:      volName,
+			MountPath: proj.Path,
+			ReadOnly:  true,
+		})
+	}
 	return volumes, mounts
+}
+
+// projectionVolumeName returns a deterministic, DNS-1123-label volume name
+// for a file projection. The name hashes the projection's identity so it is
+// stable across reconciles and distinct per source: (chain, source) is
+// unique within a chain (planProjections rejects a same-name Secret and
+// ConfigMap collision) and the chain differs across chains.
+func projectionVolumeName(proj sourceProjection) string {
+	// The NUL separator keeps distinct identities from colliding after
+	// concatenation; the 12-hex digest keeps the name at 18 characters,
+	// well under the 63-character DNS-1123 label limit.
+	sum := sha256.Sum256([]byte(strings.Join(
+		[]string{proj.Chain, string(proj.Kind), proj.Namespace, proj.Source}, "\x00")))
+	return "files-" + hex.EncodeToString(sum[:])[:12]
 }
 
 // buildReadinessProbe gates pod readiness on Praxis actually serving.

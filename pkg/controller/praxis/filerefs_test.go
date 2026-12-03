@@ -281,6 +281,9 @@ func TestPlanProjections(t *testing.T) {
 		if proj.WholeSource {
 			t.Errorf("expected WholeSource=false, got true")
 		}
+		if want := "/var/run/praxis/filter-chains/inference/files/grid-demo/creds"; proj.Path != want {
+			t.Errorf("Path = %q, want %q", proj.Path, want)
+		}
 		if want := []string{"a", "b"}; !equalStrSlices(proj.Keys, want) {
 			t.Errorf("Keys = %v, want %v", proj.Keys, want)
 		}

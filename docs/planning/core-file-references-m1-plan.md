@@ -198,7 +198,7 @@ func configMapName(proxy *praxisv1alpha1.Proxy, layoutRev string) string
 **Progress:**
 - **1D-a** (render rewrite + projection recording): DONE, committed (`38e5678`, rebased onto merged #126).
 - **1D-b commit 1** (layout-keyed `configMapName` + `mountLayoutKey` + `deploymentRolledOut` + `pruneOrphanConfigMaps`): DONE, pending commit. Covers the folded 1C mechanism (Task 1C steps 1–4) and the isolation half of Step 4 below.
-- **1D-b commit 2** (`buildVolumes` projection volumes/mounts + `resolveReferences` file-ref status + e2e): next.
+- **1D-b commit 2** (`buildVolumes` projection volumes/mounts + `resolveReferences` file-ref status + e2e spec): DONE, pending commit. File-ref resolution now gates publication (missing source/key → `ResolvedRefs=false` + requeue, nothing published). e2e spec written (`test/e2e/proxy_files_test.go`) but unrun (needs kind).
 
 **Files:**
 - Modify: `pkg/controller/praxis/proxy_config.go` (`renderFilterEntry` signature gains `chain string`; resolve inline `Files`, rewrite URI values in decoded config; append to `rendered.Projections`)
@@ -217,26 +217,25 @@ func rewriteFileURIs(config map[string]any, chain string, resolve func(name stri
 func buildVolumes(proxy *Proxy, projections []sourceProjection) ([]corev1.Volume, []corev1.VolumeMount)
 ```
 
-- [ ] **Step 1 — Write failing unit tests:**
-  - `rewriteFileURIs` replaces `overlay_file: praxis://files/routing-overlay` with the resolved ConfigMap path; leaves a non-URI string and a `praxis://files` root value handled per rule (root → filesRoot).
-  - `renderFilterEntry` with an inline filter + `files` (secretRef, key) produces config whose value is the resolved path and records one `sourceProjection`.
-  - `buildVolumes` emits a read-only mount (mode 0644) at `chainFilesRoot/<ns>/<source>`; keyed ref uses volume `items`; whole-source mounts the directory.
-  - deterministic, DNS-1123 volume names ≤63 chars, stable across reconciles.
+- [x] **Step 1 — Write failing unit tests:**
+  - `rewriteFileURIs` replaces `overlay_file: praxis://files/routing-overlay` with the resolved ConfigMap path; leaves a non-URI string and a `praxis://files` root value handled per rule (root → filesRoot). *(1D-a)*
+  - `renderFilterEntry` with an inline filter + `files` (secretRef, key) produces config whose value is the resolved path and records one `sourceProjection`. *(1D-a)*
+  - `buildVolumes` emits a read-only mount at the per-chain source dir; keyed ref uses volume `items`; whole-source mounts the directory (`TestBuildVolumes_Projections`). *(1D-b commit 2)*
+  - deterministic, DNS-1123 volume names ≤63 chars, stable across reconciles (`projectionVolumeName`). *(1D-b commit 2)*
 
-- [ ] **Step 2 — Run, verify fail:** `go test ./pkg/controller/praxis/ -run 'TestRenderFilterEntry|TestBuildVolumes|TestRewrite' -v`. Expected: FAIL.
+- [x] **Step 2 — Run, verify fail.**
 
-- [ ] **Step 3 — Implement** render rewrite + projection recording + volume building. Thread `projections` through `reconcileDeployment → buildPodTemplate → buildVolumes`. Keep explicit API-server defaults (defaultMode) so an unchanged reconcile does not churn the Deployment (see `TestReconcileProxy_UnchangedReconcileSkipsDeploymentUpdate`).
+- [x] **Step 3 — Implement** render rewrite *(1D-a)* + projection recording *(1D-a)* + volume building *(1D-b commit 2)*. `projections` threaded through `reconcileDeployment → buildPodTemplate → buildVolumes`; explicit API-server defaults preserved.
 
-- [ ] **Step 4 — Write failing envtest** for `resolveReferences` and isolation: proxy with inline `files` → `ResolvedRefs=false` with distinct "source not found" vs "source lacks key"; becomes true once the Secret/ConfigMap exists with the key. Adding a file ref to a running proxy → a **new** layout-keyed ConfigMap + rollout (old ConfigMap untouched), via 1C.
+- [x] **Step 4 — `resolveReferences` + isolation:** proxy with inline `files` → `ResolvedRefs=false` with distinct "not found" vs "lacks key"; resolves once the Secret/ConfigMap exists with the key (fake-client tests in `TestResolveReferences`). Adding a file ref → new layout-keyed ConfigMap + rollout, old ConfigMap pruned after rollout (`TestReconcileProxy_OrphanConfigMapPrune`, commit 1). Resolution gates publication. *(Harness uses the controller-runtime fake client, not real envtest.)*
 
-- [ ] **Step 5 — Run unit + integration, verify pass.**
+- [x] **Step 5 — Run unit + integration, verify pass.** `go test`, `go vet`, `make lint` clean.
 
-- [ ] **Step 6 — Write failing e2e** (`test/e2e`): apply a Secret + a Proxy whose inline filter references it; assert the resolved path appears in the mounted config and the file is readable in the Praxis container.
+- [x] **Step 6 — Write e2e** (`test/e2e/proxy_files_test.go`): Secret + Proxy whose inline filter references it; asserts the resolved path is in the mounted config and the file is readable in the Praxis container.
 
-- [ ] **Step 7 — Run e2e, verify pass:** `make test-e2e` (kind). Expected: PASS.
+- [ ] **Step 7 — Run e2e, verify pass:** `make test-e2e` (kind). *Not yet run — needs a kind cluster.*
 
-- [ ] **Step 8 — Commit:** `feat(controller): mount and resolve inline filter file references`
-  *If diff >750 LOC, split: (8a) render rewrite + projection, (8b) volumes + status + e2e.*
+- [x] **Step 8 — Commit:** split as agreed — (1D-a) render rewrite + projection *(committed `38e5678`)*, (1D-b) layout-keyed naming + prune + volumes + status + e2e *(pending commit, 2 commits)*.
 
 ---
 

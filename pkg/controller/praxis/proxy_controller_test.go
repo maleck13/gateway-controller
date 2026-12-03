@@ -3,6 +3,7 @@ package praxis
 import (
 	"context"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -206,7 +207,7 @@ func TestReconcileResources_RefuseUnownedObjects(t *testing.T) {
 			name:     "deployment without controller owner",
 			existing: unownedDeployment(),
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), "")
+				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), nil, "")
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw"},
 			fetch: func() client.Object { return &appsv1.Deployment{} },
@@ -227,7 +228,7 @@ func TestReconcileResources_RefuseUnownedObjects(t *testing.T) {
 			name:     "deployment controlled by another controller",
 			existing: withForeignOwner(unownedDeployment()),
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), "")
+				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), nil, "")
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw"},
 			fetch: func() client.Object { return &appsv1.Deployment{} },
@@ -357,7 +358,7 @@ func TestReconcileResources_MutateOwnedAndCreateObjects(t *testing.T) {
 			name:     "deployment absent is created",
 			existing: nil,
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), "")
+				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), nil, "")
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw"},
 			fetch: func() client.Object { return &appsv1.Deployment{} },
@@ -376,7 +377,7 @@ func TestReconcileResources_MutateOwnedAndCreateObjects(t *testing.T) {
 			name:     "deployment owned by proxy is updated",
 			existing: withControllerOwner(unownedDeployment(), proxy),
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), "")
+				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), nil, "")
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw"},
 			fetch: func() client.Object { return &appsv1.Deployment{} },
@@ -816,10 +817,11 @@ func TestResolveReferences(t *testing.T) {
 	}
 
 	tests := []struct {
-		name    string
-		proxy   *praxisv1alpha1.Proxy
-		objects []client.Object
-		want    []string
+		name        string
+		proxy       *praxisv1alpha1.Proxy
+		projections []sourceProjection
+		objects     []client.Object
+		want        []string
 	}{
 		{
 			name:  "inline-only spec resolves trivially",
@@ -908,6 +910,62 @@ func TestResolveReferences(t *testing.T) {
 				`secretEnv "API_KEY": secret "api-creds" not found`,
 			},
 		},
+		{
+			name:  "file secret source not found",
+			proxy: guardTestProxy(),
+			projections: []sourceProjection{
+				{Chain: "main", Kind: sourceKindSecret, Namespace: "default", Source: "creds", Keys: []string{"token"}},
+			},
+			want: []string{`filter chain "main": file secret "creds" not found`},
+		},
+		{
+			name:  "file secret lacking the selected key",
+			proxy: guardTestProxy(),
+			projections: []sourceProjection{
+				{Chain: "main", Kind: sourceKindSecret, Namespace: "default", Source: "creds", Keys: []string{"token"}},
+			},
+			objects: []client.Object{certSecret("creds", "other")},
+			want:    []string{`filter chain "main": file secret "creds" lacks key "token"`},
+		},
+		{
+			name:  "whole-source file secret tolerates a missing key",
+			proxy: guardTestProxy(),
+			projections: []sourceProjection{
+				{Chain: "main", Kind: sourceKindSecret, Namespace: "default", Source: "creds", WholeSource: true},
+			},
+			objects: []client.Object{certSecret("creds", "other")},
+		},
+		{
+			name:  "complete file secret resolves",
+			proxy: guardTestProxy(),
+			projections: []sourceProjection{
+				{Chain: "main", Kind: sourceKindSecret, Namespace: "default", Source: "creds", Keys: []string{"token"}},
+			},
+			objects: []client.Object{certSecret("creds", "token")},
+		},
+		{
+			name:  "file configmap lacking the selected key",
+			proxy: guardTestProxy(),
+			projections: []sourceProjection{
+				{Chain: "main", Kind: sourceKindConfigMap, Namespace: "default", Source: "cm1", Keys: []string{"overlay"}},
+			},
+			objects: []client.Object{&corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "cm1", Namespace: "default"},
+				Data:       map[string]string{"other": "x"},
+			}},
+			want: []string{`filter chain "main": file configmap "cm1" lacks key "overlay"`},
+		},
+		{
+			name:  "file configmap key in binaryData resolves",
+			proxy: guardTestProxy(),
+			projections: []sourceProjection{
+				{Chain: "main", Kind: sourceKindConfigMap, Namespace: "default", Source: "cm1", Keys: []string{"cert"}},
+			},
+			objects: []client.Object{&corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "cm1", Namespace: "default"},
+				BinaryData: map[string][]byte{"cert": []byte("x")},
+			}},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -917,7 +975,7 @@ func TestResolveReferences(t *testing.T) {
 				WithObjects(tc.objects...).Build()
 			r := &ProxyReconciler{Client: cl, Scheme: scheme}
 
-			got := r.resolveReferences(ctx, tc.proxy)
+			got := r.resolveReferences(ctx, tc.proxy, tc.projections)
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("resolveReferences() = %q, want %q", got, tc.want)
 			}
@@ -942,7 +1000,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 		// not reachable through an IPv6 pod IP.
 		dualStack := "::"
 		proxy.Spec.Listeners[0].BindAddress = &dualStack
-		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), "")
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "")
 		containers := template.Spec.Containers
 		if len(containers) != 1 {
 			t.Fatalf("containers: %d", len(containers))
@@ -966,7 +1024,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 			Port:         8081,
 			FilterChains: []string{"main"},
 		})
-		probe := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), "").Spec.Containers[0].ReadinessProbe
+		probe := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "").Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "http" {
 			t.Fatalf("probe must target the first listener, got: %+v", probe)
 		}
@@ -976,7 +1034,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 		t.Parallel()
 		proxy := guardTestProxy()
 		proxy.Spec.Listeners = nil
-		if probe := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), "").Spec.Containers[0].ReadinessProbe; probe != nil {
+		if probe := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "").Spec.Containers[0].ReadinessProbe; probe != nil {
 			t.Errorf("expected no readiness probe without listeners, got: %+v", probe)
 		}
 	})
@@ -993,7 +1051,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 			BindAddress:  &dualStack,
 			FilterChains: []string{"main"},
 		})
-		probe := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), "").Spec.Containers[0].ReadinessProbe
+		probe := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "").Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "public" {
 			t.Fatalf("probe must target the first pod-IP-reachable listener, got: %+v", probe)
 		}
@@ -1007,7 +1065,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 		ipv4Wildcard := "0.0.0.0"
 		proxy := guardTestProxy()
 		proxy.Spec.Listeners[0].BindAddress = &ipv4Wildcard
-		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), "")
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "")
 		probe := template.Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "readiness" {
 			t.Fatalf("probe must target the dedicated readiness listener, got: %+v", probe)
@@ -1028,7 +1086,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 		loopback := "127.0.0.1"
 		proxy := guardTestProxy()
 		proxy.Spec.Listeners[0].BindAddress = &loopback
-		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), "")
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "")
 		probe := template.Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "readiness" {
 			t.Fatalf("probe must target the dedicated readiness listener, got: %+v", probe)
@@ -1061,7 +1119,7 @@ func TestBuildPodTemplate_ReadinessProbeFamily(t *testing.T) {
 		// the spec listener and the container declares no dedicated
 		// readiness port.
 		proxy := guardTestProxy()
-		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), corev1.IPv4Protocol)
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, corev1.IPv4Protocol)
 		probe := template.Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "http" {
 			t.Fatalf("probe must target the default-bound listener, got: %+v", probe)
@@ -1081,7 +1139,7 @@ func TestBuildPodTemplate_ReadinessProbeFamily(t *testing.T) {
 		loopback := "127.0.0.1"
 		proxy := guardTestProxy()
 		proxy.Spec.Listeners[0].BindAddress = &loopback
-		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), corev1.IPv4Protocol)
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, corev1.IPv4Protocol)
 		probe := template.Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "readiness" {
 			t.Fatalf("probe must target the dedicated readiness listener, got: %+v", probe)
@@ -1375,6 +1433,110 @@ func proxyWithFileRef() *praxisv1alpha1.Proxy {
 	return proxy
 }
 
+// fileRefSecret is the Secret proxyWithFileRef references; its presence
+// lets resolveReferences pass so the proxy publishes.
+func fileRefSecret() *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "api-creds", Namespace: "default"},
+		Data:       map[string][]byte{"token": []byte("s3cr3t")},
+	}
+}
+
+// TestBuildVolumes_Projections verifies file projections become read-only
+// volumes mounted at their validated paths: a keyed source selects only its
+// keys, a whole-source mounts the entire object, and volume names are stable,
+// distinct per source, and valid DNS-1123 labels.
+func TestBuildVolumes_Projections(t *testing.T) {
+	t.Parallel()
+
+	proxy := guardTestProxy()
+	projections := []sourceProjection{
+		{
+			Chain:     "main",
+			Kind:      sourceKindSecret,
+			Namespace: "default",
+			Source:    "creds",
+			Keys:      []string{"token", "ca.pem"},
+			Path:      "/var/run/praxis/filter-chains/main/files/default/creds",
+		},
+		{
+			Chain:       "main",
+			Kind:        sourceKindConfigMap,
+			Namespace:   "default",
+			Source:      "overlay",
+			WholeSource: true,
+			Path:        "/var/run/praxis/filter-chains/main/files/default/overlay",
+		},
+	}
+
+	volumes, mounts := buildVolumes(proxy, "gw-config-abc", projections)
+
+	dns1123 := regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+	findVolume := func(mountPath string) (corev1.Volume, corev1.VolumeMount, bool) {
+		for _, mount := range mounts {
+			if mount.MountPath != mountPath {
+				continue
+			}
+			for _, vol := range volumes {
+				if vol.Name == mount.Name {
+					return vol, mount, true
+				}
+			}
+		}
+		return corev1.Volume{}, corev1.VolumeMount{}, false
+	}
+
+	secVol, secMount, ok := findVolume("/var/run/praxis/filter-chains/main/files/default/creds")
+	if !ok {
+		t.Fatalf("no volume mounted at the keyed secret path; volumes=%+v mounts=%+v", volumes, mounts)
+	}
+	if !secMount.ReadOnly {
+		t.Errorf("keyed secret mount must be read-only")
+	}
+	if secVol.Secret == nil || secVol.Secret.SecretName != "creds" {
+		t.Fatalf("keyed projection must use the Secret source: %+v", secVol.VolumeSource)
+	}
+	gotKeys := make([]string, 0, len(secVol.Secret.Items))
+	for _, item := range secVol.Secret.Items {
+		if item.Key != item.Path {
+			t.Errorf("item %q projects to path %q, want key==path", item.Key, item.Path)
+		}
+		gotKeys = append(gotKeys, item.Key)
+	}
+	if want := []string{"token", "ca.pem"}; !reflect.DeepEqual(gotKeys, want) {
+		t.Errorf("Items keys = %v, want %v", gotKeys, want)
+	}
+
+	cmVol, cmMount, ok := findVolume("/var/run/praxis/filter-chains/main/files/default/overlay")
+	if !ok {
+		t.Fatalf("no volume mounted at the whole-source configmap path")
+	}
+	if !cmMount.ReadOnly {
+		t.Errorf("whole-source configmap mount must be read-only")
+	}
+	if cmVol.ConfigMap == nil || cmVol.ConfigMap.Name != "overlay" {
+		t.Fatalf("whole-source projection must use the ConfigMap source: %+v", cmVol.VolumeSource)
+	}
+	if cmVol.ConfigMap.Items != nil {
+		t.Errorf("whole-source projection must not restrict Items, got %+v", cmVol.ConfigMap.Items)
+	}
+
+	for _, name := range []string{secVol.Name, cmVol.Name} {
+		if len(name) > 63 || !dns1123.MatchString(name) {
+			t.Errorf("volume name %q is not a valid DNS-1123 label", name)
+		}
+	}
+	if secVol.Name == cmVol.Name {
+		t.Errorf("distinct sources must get distinct volume names, both are %q", secVol.Name)
+	}
+
+	// Volume names are stable across calls for the same projection set.
+	again, _ := buildVolumes(proxy, "gw-config-abc", projections)
+	if !reflect.DeepEqual(volumes, again) {
+		t.Errorf("buildVolumes is not deterministic across calls")
+	}
+}
+
 // TestReconcileProxy_ConfigMapNaming pins the mount-layout-keyed naming
 // contract: a proxy with no file references keeps publishing the
 // historical "<proxy>-config" name (zero churn for every proxy
@@ -1417,7 +1579,7 @@ func TestReconcileProxy_ConfigMapNaming(t *testing.T) {
 		proxy := proxyWithFileRef()
 		cl := proxyTestClientBuilder(scheme).
 			WithStatusSubresource(&praxisv1alpha1.Proxy{}).
-			WithObjects(proxy).Build()
+			WithObjects(proxy, fileRefSecret()).Build()
 		r := &ProxyReconciler{Client: cl, Scheme: scheme}
 		key := client.ObjectKeyFromObject(proxy)
 
@@ -1466,7 +1628,7 @@ func TestReconcileProxy_OrphanConfigMapPrune(t *testing.T) {
 	proxy := guardTestProxy()
 	cl := proxyTestClientBuilder(scheme).
 		WithStatusSubresource(&praxisv1alpha1.Proxy{}).
-		WithObjects(proxy).Build()
+		WithObjects(proxy, fileRefSecret()).Build()
 	r := &ProxyReconciler{Client: cl, Scheme: scheme}
 	key := client.ObjectKeyFromObject(proxy)
 	reconcile := func() ctrl.Result {
