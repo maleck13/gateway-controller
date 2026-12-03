@@ -103,12 +103,16 @@ cross-namespace.
 - **Acceptance:** table-driven unit tests for every URI form, path output, traversal/collision rejection. No k8s client.
 - **Deps:** 1a (types). **Boundary:** pure functions; not wired into reconcile.
 
-### PR 1c — Mount-layout-keyed config revision isolation
+### PR 1c — Mount-layout-keyed config revision isolation (FOLDED INTO 1d)
 
-- **Files:** `pkg/controller/praxis/proxy_controller.go` (`configMapName` → keyed on mount layout; `reconcileConfigMap`; `reconcileDeployment` references the layout revision; orphan cleanup), `pkg/controller/praxis/helpers.go`/`filerefs.go` (compute the mount-layout key, independent of config content).
-- **Scope:** behaviour-preserving refactor that lands *before* any file mount. The config ConfigMap name incorporates a hash of the pod's **mount layout** (today: config volume + per-listener TLS). Mount-compatible config edits keep the name → in-place update → hot reload unchanged. Mount-changing edits (currently a TLS-listener change) get a fresh ConfigMap + rollout, old ConfigMap untouched; prune orphaned controller-owned config revisions. No file projections yet — 1d feeds file mounts into the same layout key and gets isolation for free.
-- **Acceptance:** unit/envtest — config-only edit does **not** change the ConfigMap name and does not roll (preserves `TestReconcileProxy_RolloutTriggers`); a mount-layout change produces a new ConfigMap name + rollout and cleans up the old one. Existing hot-reload tests still pass.
-- **Deps:** 1a. **Boundary:** mechanism only; file volumes added in 1d.
+**Decision:** the layout key is keyed on **file mounts only** (not TLS — TLS already
+rolls via `computeStartupRevision` and is never hot-reloaded into old pods, and
+keying on it would rename every existing TLS proxy's ConfigMap on upgrade). With a
+file-only key the mechanism has no observable behaviour until file mounts exist, so
+it is implemented inside **1d** (where it is testable end-to-end), not as a separate
+PR. `configMapName` → `<proxy>-config` when there are no file mounts (zero churn);
+`<proxy>-config-<layoutHash>` once file mounts exist. Orphaned controller-owned
+config ConfigMaps are pruned. See the M1 plan's Task 1D for detail.
 
 ### PR 1d — Inline-filter steel thread, end-to-end
 

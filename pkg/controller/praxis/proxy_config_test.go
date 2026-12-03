@@ -10,6 +10,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -326,6 +327,332 @@ func TestRenderProxyConfig_InlineFilter(t *testing.T) {
 	if v, ok := filter["burst"]; !ok || v != float64(200) {
 		t.Errorf("burst: %v", v)
 	}
+}
+
+func TestRewriteFileURIs(t *testing.T) {
+	t.Parallel()
+
+	t.Run("replaces a named reference", func(t *testing.T) {
+		t.Parallel()
+		config := map[string]any{"overlay_file": "praxis://files/routing-overlay"}
+		resolve := func(name string, isRoot bool) (string, error) {
+			if isRoot || name != "routing-overlay" {
+				t.Fatalf("unexpected resolve call: name=%q isRoot=%v", name, isRoot)
+			}
+			return "/resolved/routing-overlay", nil
+		}
+		if err := rewriteFileURIs(config, resolve); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if config["overlay_file"] != "/resolved/routing-overlay" {
+			t.Errorf("overlay_file = %v, want /resolved/routing-overlay", config["overlay_file"])
+		}
+	})
+
+	t.Run("leaves a non-URI string untouched", func(t *testing.T) {
+		t.Parallel()
+		config := map[string]any{"upstream": "http://upstream:8080"}
+		resolve := func(name string, isRoot bool) (string, error) {
+			t.Fatalf("resolve should not be called for a non-praxis URI")
+			return "", nil
+		}
+		if err := rewriteFileURIs(config, resolve); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if config["upstream"] != "http://upstream:8080" {
+			t.Errorf("upstream = %v, want unchanged", config["upstream"])
+		}
+	})
+
+	t.Run("resolves the bare root", func(t *testing.T) {
+		t.Parallel()
+		config := map[string]any{"dir": "praxis://files"}
+		resolve := func(name string, isRoot bool) (string, error) {
+			if !isRoot || name != "" {
+				t.Fatalf("unexpected resolve call: name=%q isRoot=%v", name, isRoot)
+			}
+			return "/resolved/root", nil
+		}
+		if err := rewriteFileURIs(config, resolve); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if config["dir"] != "/resolved/root" {
+			t.Errorf("dir = %v, want /resolved/root", config["dir"])
+		}
+	})
+
+	t.Run("recurses into nested maps and slices", func(t *testing.T) {
+		t.Parallel()
+		config := map[string]any{
+			"nested": map[string]any{
+				"overlay_file": "praxis://files/nested-ref",
+			},
+			"list": []any{
+				"praxis://files/list-ref",
+				"http://upstream:8080",
+			},
+		}
+		resolve := func(name string, isRoot bool) (string, error) {
+			return "/resolved/" + name, nil
+		}
+		if err := rewriteFileURIs(config, resolve); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		nested, ok := config["nested"].(map[string]any)
+		if !ok || nested["overlay_file"] != "/resolved/nested-ref" {
+			t.Errorf("nested overlay_file = %v, want /resolved/nested-ref", config["nested"])
+		}
+		list, ok := config["list"].([]any)
+		if !ok || list[0] != "/resolved/list-ref" || list[1] != "http://upstream:8080" {
+			t.Errorf("list = %v, want resolved first element and unchanged second", config["list"])
+		}
+	})
+
+	t.Run("returns an error for a malformed handled URI", func(t *testing.T) {
+		t.Parallel()
+		config := map[string]any{"overlay_file": "praxis://files/a/b"}
+		resolve := func(name string, isRoot bool) (string, error) {
+			t.Fatalf("resolve should not be called for a malformed URI")
+			return "", nil
+		}
+		err := rewriteFileURIs(config, resolve)
+		if err == nil {
+			t.Fatal("expected an error for a malformed praxis file reference")
+		}
+	})
+}
+
+func TestRenderFilterEntry_InlineFiles(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rewrites a keyed reference to its resolved path", func(t *testing.T) {
+		t.Parallel()
+		key := "overlay.yaml"
+		entry := &praxisv1alpha1.FilterEntry{
+			Name: "rl",
+			InlineFilter: &praxisv1alpha1.InlineFilter{
+				Type:   "rate_limiter",
+				Config: &runtime.RawExtension{Raw: []byte(`{"overlay_file":"praxis://files/overlay"}`)},
+				Files: []praxisv1alpha1.FileReference{{
+					Name:      "overlay",
+					SecretRef: &praxisv1alpha1.FileSourceRef{Name: "overlay-secret", Key: &key},
+				}},
+			},
+		}
+		rendered := &renderedConfig{PolicyDocuments: map[string]string{}, RenderedPolicies: map[types.NamespacedName]renderedPolicy{}}
+		filter, err := renderFilterEntry(t.Context(), newRenderReader(t), entry, "default", "main", rendered)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want, err := filePath("main", "default", "overlay-secret", &key)
+		if err != nil {
+			t.Fatalf("filePath: %v", err)
+		}
+		if filter["overlay_file"] != want {
+			t.Errorf("overlay_file = %v, want %v", filter["overlay_file"], want)
+		}
+	})
+
+	t.Run("resolves a whole-source reference to the source directory", func(t *testing.T) {
+		t.Parallel()
+		entry := &praxisv1alpha1.FilterEntry{
+			Name: "rl",
+			InlineFilter: &praxisv1alpha1.InlineFilter{
+				Type:   "rate_limiter",
+				Config: &runtime.RawExtension{Raw: []byte(`{"overlay_dir":"praxis://files/overlay"}`)},
+				Files: []praxisv1alpha1.FileReference{{
+					Name:         "overlay",
+					ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "overlay-cm"},
+				}},
+			},
+		}
+		rendered := &renderedConfig{PolicyDocuments: map[string]string{}, RenderedPolicies: map[types.NamespacedName]renderedPolicy{}}
+		filter, err := renderFilterEntry(t.Context(), newRenderReader(t), entry, "default", "main", rendered)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want, err := filePath("main", "default", "overlay-cm", nil)
+		if err != nil {
+			t.Fatalf("filePath: %v", err)
+		}
+		if filter["overlay_dir"] != want {
+			t.Errorf("overlay_dir = %v, want %v", filter["overlay_dir"], want)
+		}
+	})
+
+	t.Run("errors when config references an undeclared file", func(t *testing.T) {
+		t.Parallel()
+		entry := &praxisv1alpha1.FilterEntry{
+			Name: "rl",
+			InlineFilter: &praxisv1alpha1.InlineFilter{
+				Type:   "rate_limiter",
+				Config: &runtime.RawExtension{Raw: []byte(`{"overlay_file":"praxis://files/missing"}`)},
+			},
+		}
+		rendered := &renderedConfig{PolicyDocuments: map[string]string{}, RenderedPolicies: map[types.NamespacedName]renderedPolicy{}}
+		_, err := renderFilterEntry(t.Context(), newRenderReader(t), entry, "default", "main", rendered)
+		if err == nil {
+			t.Fatal("expected error for undeclared file reference")
+		}
+		if !strings.Contains(err.Error(), "missing") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+}
+
+// projectionFor returns the projection with the given source, for assertion.
+func projectionFor(projs []sourceProjection, source string) (sourceProjection, bool) {
+	for _, p := range projs {
+		if p.Source == source {
+			return p, true
+		}
+	}
+	return sourceProjection{}, false
+}
+
+func inlineFilesSpec(filters ...praxisv1alpha1.FilterEntry) *praxisv1alpha1.ProxySpec {
+	return &praxisv1alpha1.ProxySpec{
+		Image: "ghcr.io/praxis-proxy/praxis:latest",
+		FilterChains: []praxisv1alpha1.ProxyFilterChain{{
+			Name:    "main",
+			Filters: filters,
+		}},
+		Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+	}
+}
+
+// TestRenderProxyConfig_ChainProjections exercises the per-chain projection
+// contract: dedup and the Secret/ConfigMap collision check span the whole chain,
+// not a single filter's files list.
+func TestRenderProxyConfig_ChainProjections(t *testing.T) {
+	t.Parallel()
+
+	inline := func(name, filterType, config string, files ...praxisv1alpha1.FileReference) praxisv1alpha1.FilterEntry {
+		f := &praxisv1alpha1.InlineFilter{Type: filterType, Files: files}
+		if config != "" {
+			f.Config = &runtime.RawExtension{Raw: []byte(config)}
+		}
+		return praxisv1alpha1.FilterEntry{Name: name, InlineFilter: f}
+	}
+
+	t.Run("merges two filters referencing one configmap into a single projection", func(t *testing.T) {
+		t.Parallel()
+		spec := inlineFilesSpec(
+			inline("a", "auth", "", praxisv1alpha1.FileReference{Name: "a", ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "shared"}}),
+			inline("b", "auth", "", praxisv1alpha1.FileReference{Name: "b", ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "shared"}}),
+		)
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t), spec, "default", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(got.Projections) != 1 {
+			t.Fatalf("expected one projection for the shared source, got %d: %+v", len(got.Projections), got.Projections)
+		}
+		if got.Projections[0].Source != "shared" || got.Projections[0].Kind != sourceKindConfigMap {
+			t.Errorf("unexpected projection: %+v", got.Projections[0])
+		}
+	})
+
+	t.Run("rejects a cross-filter Secret and ConfigMap name collision", func(t *testing.T) {
+		t.Parallel()
+		spec := inlineFilesSpec(
+			inline("a", "auth", "", praxisv1alpha1.FileReference{Name: "a", SecretRef: &praxisv1alpha1.FileSourceRef{Name: "shared"}}),
+			inline("b", "auth", "", praxisv1alpha1.FileReference{Name: "b", ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "shared"}}),
+		)
+		_, err := renderProxyConfig(t.Context(), newRenderReader(t), spec, "default", "")
+		if err == nil {
+			t.Fatal("expected a collision error for a Secret and ConfigMap sharing a name in one chain")
+		}
+		if !strings.Contains(err.Error(), "collides") {
+			t.Errorf("error does not describe the collision: %v", err)
+		}
+	})
+
+	t.Run("merges multiple keyed refs to one source with sorted deduped keys", func(t *testing.T) {
+		t.Parallel()
+		kb, ka := "b", "a"
+		spec := inlineFilesSpec(
+			inline("f", "auth", "",
+				praxisv1alpha1.FileReference{Name: "kb", SecretRef: &praxisv1alpha1.FileSourceRef{Name: "creds", Key: &kb}},
+				praxisv1alpha1.FileReference{Name: "ka", SecretRef: &praxisv1alpha1.FileSourceRef{Name: "creds", Key: &ka}},
+			),
+		)
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t), spec, "default", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		proj, ok := projectionFor(got.Projections, "creds")
+		if !ok || len(got.Projections) != 1 {
+			t.Fatalf("expected one projection for creds, got %+v", got.Projections)
+		}
+		if proj.WholeSource || !equalStrSlices(proj.Keys, []string{"a", "b"}) {
+			t.Errorf("expected sorted deduped keys [a b], got %+v", proj)
+		}
+	})
+
+	t.Run("whole-source plus keyed ref to one source yields a single whole-source projection", func(t *testing.T) {
+		t.Parallel()
+		kx := "x"
+		spec := inlineFilesSpec(
+			inline("f", "auth", `{"dir":"praxis://files/w","file":"praxis://files/k"}`,
+				praxisv1alpha1.FileReference{Name: "k", SecretRef: &praxisv1alpha1.FileSourceRef{Name: "creds", Key: &kx}},
+				praxisv1alpha1.FileReference{Name: "w", SecretRef: &praxisv1alpha1.FileSourceRef{Name: "creds"}},
+			),
+		)
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t), spec, "default", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		proj, ok := projectionFor(got.Projections, "creds")
+		if !ok || len(got.Projections) != 1 || !proj.WholeSource {
+			t.Fatalf("expected one whole-source projection for creds, got %+v", got.Projections)
+		}
+		var parsed nativeConfig
+		if err := yaml.Unmarshal([]byte(got.Config), &parsed); err != nil {
+			t.Fatalf("invalid YAML: %v", err)
+		}
+		filter := parsed.FilterChains[0].Filters[0]
+		wantDir, err := filePath("main", "default", "creds", nil)
+		if err != nil {
+			t.Fatalf("filePath dir: %v", err)
+		}
+		wantFile, err := filePath("main", "default", "creds", &kx)
+		if err != nil {
+			t.Fatalf("filePath file: %v", err)
+		}
+		if filter["dir"] != wantDir || filter["file"] != wantFile {
+			t.Errorf("rewrite mismatch: dir=%v file=%v", filter["dir"], filter["file"])
+		}
+	})
+
+	t.Run("wraps a malformed file URI error from a filter", func(t *testing.T) {
+		t.Parallel()
+		spec := inlineFilesSpec(
+			inline("bad", "auth", `{"overlay_file":"praxis://files/a/b"}`),
+		)
+		_, err := renderProxyConfig(t.Context(), newRenderReader(t), spec, "default", "")
+		if err == nil {
+			t.Fatal("expected an error for a malformed file URI")
+		}
+		if !strings.Contains(err.Error(), "bad") {
+			t.Errorf("error should name the offending filter: %v", err)
+		}
+	})
+
+	t.Run("projects a declared file never referenced in config", func(t *testing.T) {
+		t.Parallel()
+		spec := inlineFilesSpec(
+			inline("f", "auth", "", praxisv1alpha1.FileReference{Name: "unused", ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "unused-cm"}}),
+		)
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t), spec, "default", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if _, ok := projectionFor(got.Projections, "unused-cm"); !ok || len(got.Projections) != 1 {
+			t.Fatalf("expected the unreferenced declared file projected, got %+v", got.Projections)
+		}
+	})
 }
 
 func TestRenderProxyConfig_PolicyRef(t *testing.T) {

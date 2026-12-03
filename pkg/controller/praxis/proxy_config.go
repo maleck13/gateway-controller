@@ -312,6 +312,12 @@ type renderedConfig struct {
 	// render, and detects a policy replaced between the render and the
 	// bookkeeping write by its UID.
 	RenderedPolicies map[types.NamespacedName]renderedPolicy
+
+	// Projections holds the file and ConfigMap/Secret projections the
+	// render planned from every inline filter's declared files, one per
+	// distinct source per chain. Publishing and mounting them is owned
+	// by separate tasks that build on this collection.
+	Projections []sourceProjection
 }
 
 // renderedPolicy is the state of one Policy as a render consumed it.
@@ -374,13 +380,21 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, spec *praxisv1
 	if len(spec.FilterChains) > 0 {
 		cfg.FilterChains = make([]nativeChain, 0, len(spec.FilterChains))
 		for _, chain := range spec.FilterChains {
+			// Plan file projections once for the whole chain: every inline
+			// filter's declared files share one per-chain projection tree, so
+			// the Secret/ConfigMap collision check and key-union must span the
+			// chain, not a single filter's files list. Runs before the filters
+			// so a cross-filter collision aborts before any URI is rewritten.
+			if err := planChainProjections(&chain, namespace, rendered); err != nil {
+				return nil, fmt.Errorf("chain %q: %w", chain.Name, err)
+			}
 			nc := nativeChain{
 				Name:       chain.Name,
 				Conditions: renderRequestConditions(chain.Conditions),
 			}
 			nc.Filters = make([]map[string]any, 0, len(chain.Filters))
 			for _, entry := range chain.Filters {
-				f, err := renderFilterEntry(ctx, reader, &entry, namespace, rendered)
+				f, err := renderFilterEntry(ctx, reader, &entry, namespace, chain.Name, rendered)
 				if err != nil {
 					return nil, fmt.Errorf("chain %q filter %q: %w", chain.Name, entry.Name, err)
 				}
@@ -437,12 +451,39 @@ func rejectReservedFilterConfigKeys(entry *praxisv1alpha1.FilterEntry, config ma
 		entry.Name, strings.Join(reserved, ", "))
 }
 
-func renderFilterEntry(ctx context.Context, reader client.Reader, entry *praxisv1alpha1.FilterEntry, namespace string, rendered *renderedConfig) (map[string]any, error) {
+// planChainProjections plans the file projections for one chain from the
+// declared files of every inline filter in it, appending the result to
+// rendered.Projections. Planning across the whole chain (rather than per
+// filter) is what makes the Secret/ConfigMap collision check and key-union
+// hold per distinct source per chain, matching renderedConfig.Projections'
+// contract. Files declared but never referenced by a URI are still projected.
+func planChainProjections(chain *praxisv1alpha1.ProxyFilterChain, namespace string, rendered *renderedConfig) error {
+	var files []praxisv1alpha1.FileReference
+	for i := range chain.Filters {
+		if inline := chain.Filters[i].InlineFilter; inline != nil {
+			files = append(files, inline.Files...)
+		}
+	}
+	if len(files) == 0 {
+		return nil
+	}
+	projections, err := planProjections(chain.Name, namespace, files)
+	if err != nil {
+		return err
+	}
+	rendered.Projections = append(rendered.Projections, projections...)
+	return nil
+}
+
+func renderFilterEntry(ctx context.Context, reader client.Reader, entry *praxisv1alpha1.FilterEntry, namespace, chain string, rendered *renderedConfig) (map[string]any, error) {
 	filter := map[string]any{"name": entry.Name}
 
 	switch {
 	case entry.InlineFilter != nil:
 		filter["filter"] = entry.InlineFilter.Type
+		// File projections are planned once per chain (planChainProjections),
+		// so here we only rewrite this filter's praxis://files URIs against its
+		// own declared files.
 		if entry.InlineFilter.Config != nil && entry.InlineFilter.Config.Raw != nil {
 			var configMap map[string]any
 			if err := json.Unmarshal(entry.InlineFilter.Config.Raw, &configMap); err != nil {
@@ -450,6 +491,12 @@ func renderFilterEntry(ctx context.Context, reader client.Reader, entry *praxisv
 			}
 			if err := rejectReservedFilterConfigKeys(entry, configMap); err != nil {
 				return nil, err
+			}
+			if configMap != nil {
+				resolve := inlineFileResolver(chain, namespace, entry.InlineFilter.Files)
+				if err := rewriteFileURIs(configMap, resolve); err != nil {
+					return nil, fmt.Errorf("filter %q: %w", entry.Name, err)
+				}
 			}
 			maps.Copy(filter, configMap)
 		}
@@ -481,6 +528,91 @@ func renderFilterEntry(ctx context.Context, reader client.Reader, entry *praxisv
 		filter["response_conditions"] = conds
 	}
 	return filter, nil
+}
+
+// inlineFileResolver returns the resolve function rewriteFileURIs calls for
+// every praxis:// URI found in an inline filter's config: the chain-root form
+// resolves to the chain's files directory, and a named form resolves through
+// the matching declared file reference to its source's path.
+func inlineFileResolver(chain, namespace string, files []praxisv1alpha1.FileReference) func(name string, isRoot bool) (string, error) {
+	byName := make(map[string]praxisv1alpha1.FileReference, len(files))
+	for _, ref := range files {
+		byName[ref.Name] = ref
+	}
+	return func(name string, isRoot bool) (string, error) {
+		if isRoot {
+			return chainFilesRoot(chain), nil
+		}
+		ref, ok := byName[name]
+		if !ok {
+			return "", fmt.Errorf("config references undeclared file %q", name)
+		}
+		var source string
+		var key *string
+		switch {
+		case ref.SecretRef != nil:
+			source, key = ref.SecretRef.Name, ref.SecretRef.Key
+		case ref.ConfigMapRef != nil:
+			source, key = ref.ConfigMapRef.Name, ref.ConfigMapRef.Key
+		default:
+			return "", fmt.Errorf("file reference %q sets neither secretRef nor configMapRef", name)
+		}
+		return filePath(chain, namespace, source, key)
+	}
+}
+
+// rewriteFileURIs walks config in place, replacing every string value that
+// addresses the praxis file-reference scheme (see parseFileURI) with the path
+// resolve returns for it. Strings that are not praxis file references are
+// left untouched, as are non-string scalar values. resolve is called with the
+// referenced name ("" for the chain-root form) and whether it is the
+// chain-root form.
+func rewriteFileURIs(config map[string]any, resolve func(name string, isRoot bool) (string, error)) error {
+	for key, value := range config {
+		rewritten, err := rewriteFileURIValue(value, resolve)
+		if err != nil {
+			return fmt.Errorf("key %q: %w", key, err)
+		}
+		config[key] = rewritten
+	}
+	return nil
+}
+
+// rewriteFileURIValue applies the rewriteFileURIs transform to a single
+// decoded JSON value: recursing into maps and slices, resolving a praxis file
+// URI string, and leaving every other value unchanged.
+func rewriteFileURIValue(value any, resolve func(name string, isRoot bool) (string, error)) (any, error) {
+	switch decoded := value.(type) {
+	case map[string]any:
+		if err := rewriteFileURIs(decoded, resolve); err != nil {
+			return nil, err
+		}
+		return decoded, nil
+	case []any:
+		for i, elem := range decoded {
+			rewritten, err := rewriteFileURIValue(elem, resolve)
+			if err != nil {
+				return nil, fmt.Errorf("index %d: %w", i, err)
+			}
+			decoded[i] = rewritten
+		}
+		return decoded, nil
+	case string:
+		name, isRoot, handled, err := parseFileURI(decoded)
+		if err != nil {
+			return nil, fmt.Errorf("invalid file reference: %w", err)
+		}
+		if !handled {
+			return decoded, nil
+		}
+		resolved, err := resolve(name, isRoot)
+		if err != nil {
+			return nil, err
+		}
+		return resolved, nil
+	default:
+		return value, nil
+	}
 }
 
 // resolvePolicy fetches the Policy a filter entry references. The
