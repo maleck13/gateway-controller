@@ -132,6 +132,17 @@ func planProjections(chain, namespace string, refs []proxyv1alpha1.PraxisFileRef
 
 ## Task 1C — Mount-layout-keyed config revision isolation
 
+> **DECISION (folded into 1D).** The layout key is keyed on **file mounts only**,
+> not the full mount layout: TLS-listener changes already force a rollout
+> (`Listeners` is in `computeStartupRevision`) and are never hot-reloaded into
+> old pods, so TLS was never the poisoning hazard — and keying on it would rename
+> every existing TLS proxy's ConfigMap on upgrade (fleet-wide rollout). With a
+> file-only key, 1C has **no observable behaviour until file mounts exist**, so
+> its mechanism (layout-keyed `configMapName` defaulting to `<proxy>-config` when
+> there are no file mounts, + orphan prune) is implemented **inside Task 1D**,
+> where it is testable end-to-end. This standalone 1C section is retained for the
+> design rationale only; there is no separate 1C PR.
+
 Behaviour-preserving refactor that lands **before** any file mount. Filter config
 hot-reloads in place today (`computeStartupRevision` excludes `FilterChains`;
 `TestReconcileProxy_RolloutTriggers` asserts "filter configuration reloads without
@@ -171,7 +182,16 @@ func configMapName(proxy *proxyv1alpha1.Proxy, layoutRev string) string
 
 ---
 
-## Task 1D — Inline-filter steel thread (end-to-end)
+## Task 1D — Inline-filter steel thread + config revision isolation (end-to-end)
+
+> **Includes the folded-in 1C mechanism.** `configMapName` becomes keyed on the
+> **file-mount layout**: no file mounts → `<proxy>-config` (unchanged, zero churn);
+> file mounts present → `<proxy>-config-<layoutHash>`. A file-ref edit that changes
+> mounts yields a new ConfigMap name + rollout with the old ConfigMap left intact
+> (old pods stay consistent); a mount-compatible filter edit keeps the name and
+> hot-reloads as today. Orphaned controller-owned config ConfigMaps are pruned.
+> Likely split into two PRs given LOC: (1D-a) render rewrite + projection
+> recording, (1D-b) volumes + layout-keyed naming + orphan prune + status + e2e.
 
 **Files:**
 - Modify: `internal/controller/proxy_config.go` (`renderFilterEntry` signature gains `chain string`; resolve inline `Files`, rewrite URI values in decoded config; append to `rendered.Projections`)
