@@ -80,6 +80,12 @@ func TestParseFileURI(t *testing.T) {
 			wantErr:     true,
 		},
 		{
+			name:        "trailing query on the bare root is handled but invalid",
+			value:       "praxis://files?",
+			wantHandled: true,
+			wantErr:     true,
+		},
+		{
 			name:        "empty name segment is handled but invalid",
 			value:       "praxis://files/",
 			wantHandled: true,
