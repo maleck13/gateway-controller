@@ -54,7 +54,7 @@ type PraxisFileSourceRef struct {
 ```
 `Files []PraxisFileReference` added to `PraxisInlineFilter` and `PolicySpec` (both `+optional`).
 
-- [ ] **Step 1 — Write failing envtest cases** in the CRD validation suite:
+- [x] **Step 1 — Write failing envtest cases** in the CRD validation suite:
   - `accepts files with secretRef and a key`
   - `accepts files with configMapRef and no key` (whole source)
   - `rejects a files entry setting both secretRef and configMapRef`
@@ -63,17 +63,17 @@ type PraxisFileSourceRef struct {
   - `rejects a reference name that is not a DNS-1123 label` (e.g. `Bad_Name`)
   Each applies a `Proxy`/`Policy` and asserts the apiserver error (or success).
 
-- [ ] **Step 2 — Run, verify fail** (`Files` field unknown / no CEL): `make test-integration` for the suite. Expected: FAIL.
+- [x] **Step 2 — Run, verify fail** (`Files` field unknown / no CEL): `make test-integration` for the suite. Expected: FAIL.
 
-- [ ] **Step 3 — Add the types + markers.** `PraxisFileReference`: CEL `has(self.secretRef) != has(self.configMapRef)` (message "exactly one of secretRef or configMapRef must be set"); `name` `Pattern=^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, `MaxLength=63`. For name uniqueness, mark `Files` `+listType=map` / `+listMapKey=name` (native, mirrors the existing `Listeners` pattern — a CEL uniqueness rule exceeds the apiserver CEL cost budget when nested under the unbounded `filterChains[]`/`filters[]` arrays). Add field docs (become `kubectl explain`).
+- [x] **Step 3 — Add the types + markers.** `PraxisFileReference`: CEL `has(self.secretRef) != has(self.configMapRef)` (message "exactly one of secretRef or configMapRef must be set"); `name` `Pattern=^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, `MaxLength=63`. For name uniqueness, mark `Files` `+listType=map` / `+listMapKey=name` (native, mirrors the existing `Listeners` pattern — a CEL uniqueness rule exceeds the apiserver CEL cost budget when nested under the unbounded `filterChains[]`/`filters[]` arrays). Add field docs (become `kubectl explain`).
 
   **DONE** — shipped in `9f632c3` using `listType=map`/`listMapKey=name`.
 
-- [ ] **Step 4 — Generate:** `make generate manifests verify`. Expected: clean, generated files updated.
+- [x] **Step 4 — Generate:** `make generate manifests verify`. Expected: clean, generated files updated.
 
-- [ ] **Step 5 — Run, verify pass:** `make test-integration`. Expected: PASS.
+- [x] **Step 5 — Run, verify pass:** `make test-integration`. Expected: PASS.
 
-- [ ] **Step 6 — Commit:** `feat(api): add file references to inline filters and policies`
+- [x] **Step 6 — Commit:** `feat(api): add file references to inline filters and policies`
 
 ---
 
@@ -115,16 +115,16 @@ func planProjections(chain, namespace string, refs []proxyv1alpha1.PraxisFileRef
 
 **DONE** — shipped on `gh-issue-93-phase-1` (`filerefs.go`). `chainPoliciesRoot` deferred to 1E-i; `planProjections` takes `namespace`.
 
-- [ ] **Step 1 — Write failing table tests:**
+- [x] **Step 1 — Write failing table tests:**
   - `parseFileURI`: `praxis://files/metering-auth` → (`metering-auth`,false,true); `praxis://files` → (``,true,true); rejects (`ok=false`) extra segments, trailing slash, query, fragment, non-`files` host, empty name.
   - `filePath`: builds the metering example path exactly; errors on a source name containing `..` or `/` that escapes the root.
   - `planProjections`: two refs to one Secret (keys `a`,`b`) → one projection, Keys `[a b]`; one keyed + one whole → WholeSource true; same-name Secret and ConfigMap → error.
 
-- [ ] **Step 2 — Run, verify fail:** `go test ./internal/controller/ -run TestFileRefs -v`. Expected: FAIL (undefined).
+- [x] **Step 2 — Run, verify fail:** `go test ./internal/controller/ -run TestFileRefs -v`. Expected: FAIL (undefined).
 
-- [ ] **Step 3 — Implement** `filerefs.go`. Path safety: build from validated parts, then verify `strings.HasPrefix(cleaned, root+"/")`; reject rather than clean.
+- [x] **Step 3 — Implement** `filerefs.go`. Path safety: build from validated parts, then verify `strings.HasPrefix(cleaned, root+"/")`; reject rather than clean.
 
-- [ ] **Step 4 — Run, verify pass:** same command. Expected: PASS.
+- [x] **Step 4 — Run, verify pass:** same command. Expected: PASS.
 
 - [ ] **Step 5 — Commit:** `feat(controller): add praxis://files resolution and projection planning`
 

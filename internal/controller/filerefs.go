@@ -1,0 +1,203 @@
+package controller
+
+import (
+	"fmt"
+	"net/url"
+	"path"
+	"slices"
+	"strings"
+
+	proxyv1alpha1 "github.com/praxis-proxy/gateway-controller/api/proxy/v1alpha1"
+)
+
+// filterChainsRoot is the base directory under which the Praxis data plane
+// expects per-chain file and policy projections to be mounted.
+const filterChainsRoot = "/var/run/praxis/filter-chains"
+
+// chainFilesRoot returns the directory under which resolved file references
+// for the given filter chain are projected.
+func chainFilesRoot(chain string) string {
+	return path.Join(filterChainsRoot, chain, "files")
+}
+
+// parseFileURI reports whether value is addressed to the praxis file-reference
+// scheme. handled is true when value begins "praxis://", meaning the user
+// intended a file reference and the caller must act on it. For a handled value
+// it returns the referenced name ("" for the bare chain-root form) and whether
+// it is the root form (praxis://files, no name segment); a handled value that is
+// malformed returns a non-nil err so the caller can surface it in status. A
+// value that is not handled returns handled=false with a nil err and should be
+// left untouched (it is ordinary config, e.g. an http:// upstream URL).
+func parseFileURI(value string) (name string, isRoot, handled bool, err error) {
+	if !strings.HasPrefix(value, "praxis://") {
+		return "", false, false, nil
+	}
+
+	parsed, perr := url.Parse(value)
+	if perr != nil {
+		return "", false, true, fmt.Errorf("invalid praxis file reference %q: %w", value, perr)
+	}
+	if parsed.Host != "files" {
+		return "", false, true, fmt.Errorf("invalid praxis file reference %q: host must be \"files\", got %q", value, parsed.Host)
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", false, true, fmt.Errorf("invalid praxis file reference %q: query and fragment are not allowed", value)
+	}
+
+	if parsed.Path == "" {
+		// praxis://files - the chain-root form.
+		return "", true, true, nil
+	}
+
+	// parsed.Path always starts with "/" when non-empty (net/url joins Host and Path).
+	trimmed := strings.TrimPrefix(parsed.Path, "/")
+	if trimmed == "" {
+		return "", false, true, fmt.Errorf("invalid praxis file reference %q: trailing slash on the root form is not allowed", value)
+	}
+	if strings.Contains(trimmed, "/") {
+		return "", false, true, fmt.Errorf("invalid praxis file reference %q: expected a single name segment", value)
+	}
+
+	return trimmed, false, true, nil
+}
+
+// filePath builds <chainFilesRoot>/<namespace>/<source>[/<key>] and returns an
+// error if any component is unsafe, or if the result would otherwise escape
+// the chain's files root. key nil means the whole source directory.
+func filePath(chain, namespace, source string, key *string) (string, error) {
+	root := chainFilesRoot(chain)
+
+	components := []string{namespace, source}
+	if key != nil {
+		components = append(components, *key)
+	}
+	for _, c := range components {
+		if err := validatePathComponent(c); err != nil {
+			return "", fmt.Errorf("building file path under %q: %w", root, err)
+		}
+	}
+
+	cleaned := path.Join(append([]string{root}, components...)...)
+
+	if cleaned != root && !strings.HasPrefix(cleaned, root+"/") {
+		return "", fmt.Errorf("resolved file path %q escapes chain files root %q", cleaned, root)
+	}
+
+	return cleaned, nil
+}
+
+// validatePathComponent rejects a single path element that could traverse or
+// restructure the chain files root: empty, ".", "..", or containing a "/".
+func validatePathComponent(c string) error {
+	if c == "" {
+		return fmt.Errorf("empty path component")
+	}
+	if strings.Contains(c, "/") {
+		return fmt.Errorf("path component %q must not contain %q", c, "/")
+	}
+	if c == "." || c == ".." {
+		return fmt.Errorf("path component %q is not allowed", c)
+	}
+	return nil
+}
+
+// sourceKind identifies the Kubernetes resource kind backing a file
+// projection source.
+type sourceKind string
+
+const (
+	sourceKindSecret    sourceKind = "Secret"
+	sourceKindConfigMap sourceKind = "ConfigMap"
+)
+
+// sourceProjection describes one Secret or ConfigMap to project into a
+// filter chain's files root, merging every reference to that source.
+type sourceProjection struct {
+	Chain       string
+	Kind        sourceKind
+	Namespace   string
+	Source      string
+	Keys        []string // selected keys, sorted and de-duped; nil => whole source
+	WholeSource bool
+}
+
+// planProjections merges a chain's file references into one projection per
+// distinct source: the union of selected keys, with WholeSource set if any
+// reference to that source omits key. namespace is the resolving (same-)
+// namespace applied to every reference, per the M1 same-namespace constraint.
+// It returns an error if a same-name Secret and ConfigMap would collide under
+// one chain root.
+func planProjections(chain, namespace string, refs []proxyv1alpha1.PraxisFileReference) ([]sourceProjection, error) {
+	type sourceID struct {
+		name string
+	}
+
+	// Track which kind each source name is first seen as, so a same-name
+	// Secret and ConfigMap collision under the one chain root is rejected.
+	kindBySourceName := make(map[string]sourceKind)
+	index := make(map[sourceID]int)
+	var projections []sourceProjection
+
+	for _, ref := range refs {
+		var kind sourceKind
+		var sourceRef *proxyv1alpha1.PraxisFileSourceRef
+		switch {
+		case ref.SecretRef != nil:
+			kind = sourceKindSecret
+			sourceRef = ref.SecretRef
+		case ref.ConfigMapRef != nil:
+			kind = sourceKindConfigMap
+			sourceRef = ref.ConfigMapRef
+		default:
+			return nil, fmt.Errorf("file reference %q sets neither secretRef nor configMapRef", ref.Name)
+		}
+
+		if existingKind, seen := kindBySourceName[sourceRef.Name]; seen && existingKind != kind {
+			return nil, fmt.Errorf("file reference %q: %s %q collides with a %s of the same name under chain %q",
+				ref.Name, kind, sourceRef.Name, existingKind, chain)
+		}
+		kindBySourceName[sourceRef.Name] = kind
+
+		id := sourceID{name: sourceRef.Name}
+		idx, ok := index[id]
+		if !ok {
+			idx = len(projections)
+			index[id] = idx
+			projections = append(projections, sourceProjection{
+				Chain:     chain,
+				Kind:      kind,
+				Namespace: namespace,
+				Source:    sourceRef.Name,
+			})
+		}
+
+		proj := &projections[idx]
+		if sourceRef.Key == nil {
+			proj.WholeSource = true
+			proj.Keys = nil
+			continue
+		}
+		if !proj.WholeSource {
+			proj.Keys = append(proj.Keys, *sourceRef.Key)
+		}
+	}
+
+	for i := range projections {
+		if projections[i].WholeSource {
+			continue
+		}
+		projections[i].Keys = dedupeSorted(projections[i].Keys)
+	}
+
+	return projections, nil
+}
+
+// dedupeSorted returns a sorted copy of keys with duplicates removed.
+func dedupeSorted(keys []string) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	sorted := slices.Clone(keys)
+	slices.Sort(sorted)
+	return slices.Compact(sorted)
+}
