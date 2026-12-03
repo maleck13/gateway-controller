@@ -170,7 +170,7 @@ func TestReconcileResources_RefuseUnownedObjects(t *testing.T) {
 			name:     "configmap without controller owner",
 			existing: unownedConfigMap(),
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileConfigMap(ctx, proxy, "rendered-config")
+				return r.reconcileConfigMap(ctx, proxy, "rendered-config", configMapName(proxy, ""))
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw-config"},
 			fetch: func() client.Object { return &corev1.ConfigMap{} },
@@ -188,7 +188,7 @@ func TestReconcileResources_RefuseUnownedObjects(t *testing.T) {
 			name:     "configmap controlled by another controller",
 			existing: withForeignOwner(unownedConfigMap()),
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileConfigMap(ctx, proxy, "rendered-config")
+				return r.reconcileConfigMap(ctx, proxy, "rendered-config", configMapName(proxy, ""))
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw-config"},
 			fetch: func() client.Object { return &corev1.ConfigMap{} },
@@ -206,7 +206,7 @@ func TestReconcileResources_RefuseUnownedObjects(t *testing.T) {
 			name:     "deployment without controller owner",
 			existing: unownedDeployment(),
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileDeployment(ctx, proxy, "rev", "")
+				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), "")
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw"},
 			fetch: func() client.Object { return &appsv1.Deployment{} },
@@ -227,7 +227,7 @@ func TestReconcileResources_RefuseUnownedObjects(t *testing.T) {
 			name:     "deployment controlled by another controller",
 			existing: withForeignOwner(unownedDeployment()),
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileDeployment(ctx, proxy, "rev", "")
+				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), "")
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw"},
 			fetch: func() client.Object { return &appsv1.Deployment{} },
@@ -324,7 +324,7 @@ func TestReconcileResources_MutateOwnedAndCreateObjects(t *testing.T) {
 			name:     "configmap absent is created",
 			existing: nil,
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileConfigMap(ctx, proxy, "rendered-config")
+				return r.reconcileConfigMap(ctx, proxy, "rendered-config", configMapName(proxy, ""))
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw-config"},
 			fetch: func() client.Object { return &corev1.ConfigMap{} },
@@ -342,7 +342,7 @@ func TestReconcileResources_MutateOwnedAndCreateObjects(t *testing.T) {
 			name:     "configmap owned by proxy is updated",
 			existing: withControllerOwner(unownedConfigMap(), proxy),
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileConfigMap(ctx, proxy, "rendered-config")
+				return r.reconcileConfigMap(ctx, proxy, "rendered-config", configMapName(proxy, ""))
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw-config"},
 			fetch: func() client.Object { return &corev1.ConfigMap{} },
@@ -357,7 +357,7 @@ func TestReconcileResources_MutateOwnedAndCreateObjects(t *testing.T) {
 			name:     "deployment absent is created",
 			existing: nil,
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileDeployment(ctx, proxy, "rev", "")
+				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), "")
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw"},
 			fetch: func() client.Object { return &appsv1.Deployment{} },
@@ -376,7 +376,7 @@ func TestReconcileResources_MutateOwnedAndCreateObjects(t *testing.T) {
 			name:     "deployment owned by proxy is updated",
 			existing: withControllerOwner(unownedDeployment(), proxy),
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileDeployment(ctx, proxy, "rev", "")
+				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), "")
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw"},
 			fetch: func() client.Object { return &appsv1.Deployment{} },
@@ -445,6 +445,87 @@ func TestReconcileResources_MutateOwnedAndCreateObjects(t *testing.T) {
 			tt.check(t, got)
 		})
 	}
+}
+
+func TestConfigMapName(t *testing.T) {
+	t.Parallel()
+
+	proxy := guardTestProxy()
+
+	if got, want := configMapName(proxy, ""), "gw-config"; got != want {
+		t.Errorf("configMapName(proxy, \"\") = %q, want %q", got, want)
+	}
+	if got, want := configMapName(proxy, "abc123"), "gw-config-abc123"; got != want {
+		t.Errorf("configMapName(proxy, \"abc123\") = %q, want %q", got, want)
+	}
+}
+
+func TestDeploymentRolledOut(t *testing.T) {
+	t.Parallel()
+
+	converged := func() *appsv1.Deployment {
+		return &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Generation: 2},
+			Spec:       appsv1.DeploymentSpec{Replicas: new(int32(3))},
+			Status: appsv1.DeploymentStatus{
+				ObservedGeneration: 2,
+				UpdatedReplicas:    3,
+				Replicas:           3,
+				AvailableReplicas:  3,
+			},
+		}
+	}
+
+	t.Run("converged deployment is rolled out", func(t *testing.T) {
+		t.Parallel()
+		if !deploymentRolledOut(converged()) {
+			t.Error("deploymentRolledOut() = false, want true for a converged deployment")
+		}
+	})
+
+	t.Run("stale observed generation is not rolled out", func(t *testing.T) {
+		t.Parallel()
+		dep := converged()
+		dep.Status.ObservedGeneration = 1
+		if deploymentRolledOut(dep) {
+			t.Error("deploymentRolledOut() = true, want false for a stale ObservedGeneration")
+		}
+	})
+
+	t.Run("replicas not all updated is not rolled out", func(t *testing.T) {
+		t.Parallel()
+		dep := converged()
+		dep.Status.UpdatedReplicas = 2
+		if deploymentRolledOut(dep) {
+			t.Error("deploymentRolledOut() = true, want false when not every replica is updated")
+		}
+	})
+
+	t.Run("replicas not all available is not rolled out", func(t *testing.T) {
+		t.Parallel()
+		dep := converged()
+		dep.Status.AvailableReplicas = 2
+		if deploymentRolledOut(dep) {
+			t.Error("deploymentRolledOut() = true, want false when not every replica is available")
+		}
+	})
+
+	t.Run("nil replicas defaults desired to 1", func(t *testing.T) {
+		t.Parallel()
+		dep := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Generation: 1},
+			Spec:       appsv1.DeploymentSpec{Replicas: nil},
+			Status: appsv1.DeploymentStatus{
+				ObservedGeneration: 1,
+				UpdatedReplicas:    1,
+				Replicas:           1,
+				AvailableReplicas:  1,
+			},
+		}
+		if !deploymentRolledOut(dep) {
+			t.Error("deploymentRolledOut() = false, want true when nil replicas defaults desired to 1")
+		}
+	})
 }
 
 func withForeignOwner(obj client.Object) client.Object {
@@ -861,7 +942,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 		// not reachable through an IPv6 pod IP.
 		dualStack := "::"
 		proxy.Spec.Listeners[0].BindAddress = &dualStack
-		template := buildPodTemplate(proxy, "rev", "")
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), "")
 		containers := template.Spec.Containers
 		if len(containers) != 1 {
 			t.Fatalf("containers: %d", len(containers))
@@ -885,7 +966,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 			Port:         8081,
 			FilterChains: []string{"main"},
 		})
-		probe := buildPodTemplate(proxy, "rev", "").Spec.Containers[0].ReadinessProbe
+		probe := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), "").Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "http" {
 			t.Fatalf("probe must target the first listener, got: %+v", probe)
 		}
@@ -895,7 +976,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 		t.Parallel()
 		proxy := guardTestProxy()
 		proxy.Spec.Listeners = nil
-		if probe := buildPodTemplate(proxy, "rev", "").Spec.Containers[0].ReadinessProbe; probe != nil {
+		if probe := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), "").Spec.Containers[0].ReadinessProbe; probe != nil {
 			t.Errorf("expected no readiness probe without listeners, got: %+v", probe)
 		}
 	})
@@ -912,7 +993,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 			BindAddress:  &dualStack,
 			FilterChains: []string{"main"},
 		})
-		probe := buildPodTemplate(proxy, "rev", "").Spec.Containers[0].ReadinessProbe
+		probe := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), "").Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "public" {
 			t.Fatalf("probe must target the first pod-IP-reachable listener, got: %+v", probe)
 		}
@@ -926,7 +1007,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 		ipv4Wildcard := "0.0.0.0"
 		proxy := guardTestProxy()
 		proxy.Spec.Listeners[0].BindAddress = &ipv4Wildcard
-		template := buildPodTemplate(proxy, "rev", "")
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), "")
 		probe := template.Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "readiness" {
 			t.Fatalf("probe must target the dedicated readiness listener, got: %+v", probe)
@@ -947,7 +1028,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 		loopback := "127.0.0.1"
 		proxy := guardTestProxy()
 		proxy.Spec.Listeners[0].BindAddress = &loopback
-		template := buildPodTemplate(proxy, "rev", "")
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), "")
 		probe := template.Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "readiness" {
 			t.Fatalf("probe must target the dedicated readiness listener, got: %+v", probe)
@@ -980,7 +1061,7 @@ func TestBuildPodTemplate_ReadinessProbeFamily(t *testing.T) {
 		// the spec listener and the container declares no dedicated
 		// readiness port.
 		proxy := guardTestProxy()
-		template := buildPodTemplate(proxy, "rev", corev1.IPv4Protocol)
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), corev1.IPv4Protocol)
 		probe := template.Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "http" {
 			t.Fatalf("probe must target the default-bound listener, got: %+v", probe)
@@ -1000,7 +1081,7 @@ func TestBuildPodTemplate_ReadinessProbeFamily(t *testing.T) {
 		loopback := "127.0.0.1"
 		proxy := guardTestProxy()
 		proxy.Spec.Listeners[0].BindAddress = &loopback
-		template := buildPodTemplate(proxy, "rev", corev1.IPv4Protocol)
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), corev1.IPv4Protocol)
 		probe := template.Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "readiness" {
 			t.Fatalf("probe must target the dedicated readiness listener, got: %+v", probe)
@@ -1025,10 +1106,10 @@ func TestReconcileConfigMap_LiveUpdates(t *testing.T) {
 	r := &ProxyReconciler{Client: cl, Scheme: scheme}
 	ctx := context.Background()
 	for _, config := range []string{"config-v1", "config-v2", "config-v2"} {
-		if err := r.reconcileConfigMap(ctx, proxy, config); err != nil {
+		if err := r.reconcileConfigMap(ctx, proxy, config, configMapName(proxy, "")); err != nil {
 			t.Fatalf("publish config: %v", err)
 		}
-		cm := fetchConfigMap(t, cl, configMapName(proxy))
+		cm := fetchConfigMap(t, cl, configMapName(proxy, ""))
 		if len(cm.Data) != 1 || cm.Data[configFileName] != config {
 			t.Errorf("published config = %v, want only %q", cm.Data, config)
 		}
@@ -1278,5 +1359,182 @@ func TestIgnoreStatusOnlyProxyUpdates(t *testing.T) {
 	}
 	if !proxyPredicate.Delete(event.DeleteEvent{Object: oldProxy}) {
 		t.Error("Delete() = false, want true")
+	}
+}
+
+// proxyWithFileRef returns guardTestProxy's spec with a praxis file
+// reference added to its one inline filter, so rendering plans a
+// projection and mountLayoutKey returns a non-empty key.
+func proxyWithFileRef() *praxisv1alpha1.Proxy {
+	proxy := guardTestProxy()
+	key := "token"
+	proxy.Spec.FilterChains[0].Filters[0].InlineFilter.Files = []praxisv1alpha1.FileReference{{
+		Name:      "creds",
+		SecretRef: &praxisv1alpha1.FileSourceRef{Name: "api-creds", Key: &key},
+	}}
+	return proxy
+}
+
+// TestReconcileProxy_ConfigMapNaming pins the mount-layout-keyed naming
+// contract: a proxy with no file references keeps publishing the
+// historical "<proxy>-config" name (zero churn for every proxy
+// predating file references), while a proxy whose rendering plans a
+// file projection gets a name keyed on the mount layout, and the
+// Deployment's config volume follows it.
+func TestReconcileProxy_ConfigMapNaming(t *testing.T) {
+	t.Parallel()
+
+	t.Run("no file references keeps the historical name", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		scheme := proxyTestScheme(t)
+		proxy := guardTestProxy()
+		cl := proxyTestClientBuilder(scheme).
+			WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+			WithObjects(proxy).Build()
+		r := &ProxyReconciler{Client: cl, Scheme: scheme}
+		key := client.ObjectKeyFromObject(proxy)
+
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("reconcile proxy: %v", err)
+		}
+
+		cm := fetchConfigMap(t, cl, "gw-config")
+		if cm.Data[configFileName] == "" {
+			t.Errorf("expected the historical ConfigMap name %q to carry the published config", "gw-config")
+		}
+		deploy := &appsv1.Deployment{}
+		if err := cl.Get(ctx, key, deploy); err != nil {
+			t.Fatalf("get deployment: %v", err)
+		}
+		assertLiveConfigMount(t, deploy)
+	})
+
+	t.Run("a file reference keys the ConfigMap name to the mount layout", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		scheme := proxyTestScheme(t)
+		proxy := proxyWithFileRef()
+		cl := proxyTestClientBuilder(scheme).
+			WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+			WithObjects(proxy).Build()
+		r := &ProxyReconciler{Client: cl, Scheme: scheme}
+		key := client.ObjectKeyFromObject(proxy)
+
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("reconcile proxy: %v", err)
+		}
+
+		var maps corev1.ConfigMapList
+		if err := cl.List(ctx, &maps, client.InNamespace("default")); err != nil {
+			t.Fatalf("list configmaps: %v", err)
+		}
+		if len(maps.Items) != 1 {
+			t.Fatalf("got %d ConfigMaps, want 1: %+v", len(maps.Items), maps.Items)
+		}
+		name := maps.Items[0].Name
+		if name == "gw-config" || !strings.HasPrefix(name, "gw-config-") {
+			t.Errorf("ConfigMap name = %q, want a mount-layout-keyed name distinct from the historical %q", name, "gw-config")
+		}
+
+		deploy := &appsv1.Deployment{}
+		if err := cl.Get(ctx, key, deploy); err != nil {
+			t.Fatalf("get deployment: %v", err)
+		}
+		var volumeName string
+		for _, vol := range deploy.Spec.Template.Spec.Volumes {
+			if vol.Name == configVolumeName && vol.ConfigMap != nil {
+				volumeName = vol.ConfigMap.Name
+			}
+		}
+		if volumeName != name {
+			t.Errorf("deployment config volume references %q, want the published ConfigMap %q", volumeName, name)
+		}
+	})
+}
+
+// TestReconcileProxy_OrphanConfigMapPrune pins the conservative orphan
+// prune: a mount-layout change publishes a new, differently-named
+// ConfigMap, but the old one must survive until the Deployment rollout
+// it belongs to has fully converged — otherwise a still-mounting old
+// pod would lose its ConfigMap mid-rollout.
+func TestReconcileProxy_OrphanConfigMapPrune(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	proxy := guardTestProxy()
+	cl := proxyTestClientBuilder(scheme).
+		WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+		WithObjects(proxy).Build()
+	r := &ProxyReconciler{Client: cl, Scheme: scheme}
+	key := client.ObjectKeyFromObject(proxy)
+	reconcile := func() ctrl.Result {
+		t.Helper()
+		res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+		if err != nil {
+			t.Fatalf("reconcile proxy: %v", err)
+		}
+		return res
+	}
+
+	reconcile()
+	fetchConfigMap(t, cl, "gw-config") // the historical name exists
+
+	// Add a file reference: the mount layout changes, so the published
+	// ConfigMap must be renamed rather than updated in place.
+	if err := cl.Get(ctx, key, proxy); err != nil {
+		t.Fatalf("get proxy: %v", err)
+	}
+	fileKey := "token"
+	proxy.Spec.FilterChains[0].Filters[0].InlineFilter.Files = []praxisv1alpha1.FileReference{{
+		Name:      "creds",
+		SecretRef: &praxisv1alpha1.FileSourceRef{Name: "api-creds", Key: &fileKey},
+	}}
+	if err := cl.Update(ctx, proxy); err != nil {
+		t.Fatalf("update proxy: %v", err)
+	}
+	res := reconcile()
+
+	fetchConfigMap(t, cl, "gw-config") // the old ConfigMap still exists: the Deployment has not rolled out
+	var maps corev1.ConfigMapList
+	if err := cl.List(ctx, &maps, client.InNamespace("default")); err != nil {
+		t.Fatalf("list configmaps: %v", err)
+	}
+	if len(maps.Items) != 2 {
+		t.Fatalf("got %d ConfigMaps, want 2 (old and newly keyed): %+v", len(maps.Items), maps.Items)
+	}
+	if res.RequeueAfter != configMapPruneRequeueInterval {
+		t.Errorf("reconcile with an unrolled-out orphan must requeue after %v, got %+v", configMapPruneRequeueInterval, res)
+	}
+
+	// Simulate a completed Deployment rollout: no Deployment controller
+	// runs against the fake client, so the status is advanced by hand.
+	deploy := &appsv1.Deployment{}
+	if err := cl.Get(ctx, key, deploy); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	deploy.Status = appsv1.DeploymentStatus{
+		ObservedGeneration: deploy.Generation,
+		Replicas:           1,
+		UpdatedReplicas:    1,
+		AvailableReplicas:  1,
+	}
+	if err := cl.Status().Update(ctx, deploy); err != nil {
+		if err := cl.Update(ctx, deploy); err != nil {
+			t.Fatalf("update deployment status: %v", err)
+		}
+	}
+
+	reconcile()
+
+	if err := cl.List(ctx, &maps, client.InNamespace("default")); err != nil {
+		t.Fatalf("list configmaps: %v", err)
+	}
+	if len(maps.Items) != 1 {
+		t.Fatalf("got %d ConfigMaps after rollout completes, want 1 (the orphan pruned): %+v", len(maps.Items), maps.Items)
+	}
+	if maps.Items[0].Name == "gw-config" {
+		t.Errorf("the pruned survivor must be the keyed ConfigMap, not the stale historical name")
 	}
 }

@@ -204,6 +204,48 @@ func planProjections(chain, namespace string, refs []praxisv1alpha1.FileReferenc
 	return projections, nil
 }
 
+// mountLayoutKey derives a stable identifier for the set of pod-local
+// paths a proxy's file projections mount, so a change that moves which
+// files land under the filter-chains root can be told apart from one
+// that does not. The config ConfigMap name is suffixed with this key:
+// a mount-changing edit therefore publishes a fresh ConfigMap (and the
+// Deployment rolls to pick it up), while an edit that leaves the mount
+// layout untouched keeps publishing the same name, which Praxis
+// hot-reloads in place.
+//
+// TLS mounts are deliberately excluded from the key: they already force
+// a rollout through Listeners in computeStartupRevision, so keying on
+// them here would rename every existing TLS proxy's ConfigMap on
+// upgrade for no behavioral gain.
+//
+// An empty projection list returns the empty key, so a proxy with no
+// file references — every proxy predating this feature — keeps
+// publishing the historical, unsuffixed ConfigMap name with zero churn.
+// The projections are sorted by (Chain, Kind, Namespace, Source) before
+// hashing, so reordering filter chains in the spec — which does not
+// change the mount layout — does not change the key and does not
+// trigger a spurious rollout. Keys within each projection are already
+// sorted by planProjections.
+func mountLayoutKey(projections []sourceProjection) (string, error) {
+	if len(projections) == 0 {
+		return "", nil
+	}
+	sorted := slices.Clone(projections)
+	slices.SortFunc(sorted, func(left, right sourceProjection) int {
+		if c := strings.Compare(left.Chain, right.Chain); c != 0 {
+			return c
+		}
+		if c := strings.Compare(string(left.Kind), string(right.Kind)); c != 0 {
+			return c
+		}
+		if c := strings.Compare(left.Namespace, right.Namespace); c != 0 {
+			return c
+		}
+		return strings.Compare(left.Source, right.Source)
+	})
+	return computeRevision(sorted)
+}
+
 // dedupeSorted returns a sorted copy of keys with duplicates removed.
 func dedupeSorted(keys []string) []string {
 	if len(keys) == 0 {

@@ -167,18 +167,20 @@ func mountLayoutRevision(volumes []corev1.Volume, mounts []corev1.VolumeMount) s
 func configMapName(proxy *praxisv1alpha1.Proxy, layoutRev string) string
 ```
 
-- [ ] **Step 1 — Write failing tests:**
+- [x] **Step 1 — Write failing tests:**
   - a config-only edit (filter config change, same mounts) does **not** change the ConfigMap name and does **not** roll pods (preserves `TestReconcileProxy_RolloutTriggers`).
-  - a mount-layout change (today: adding a TLS listener) produces a **new** ConfigMap name, a rollout, and prunes the previous controller-owned config ConfigMap once unused.
+  - a mount-layout change (adding a file ref) produces a **new** ConfigMap name, a rollout, and prunes the previous controller-owned config ConfigMap once the rollout converges.
   - a Proxy with no file refs keeps the existing `<proxy>-config` name (no migration churn).
 
-- [ ] **Step 2 — Run, verify fail:** `go test ./pkg/controller/praxis/ -run 'Rollout|ConfigRevision|MountLayout' -v`.
+  **DONE** (1D-b commit 1) — `TestMountLayoutKey`, `TestConfigMapName`, `TestDeploymentRolledOut`, `TestReconcileProxy_ConfigMapNaming`, `TestReconcileProxy_OrphanConfigMapPrune`.
 
-- [ ] **Step 3 — Implement** the layout hash + layout-keyed ConfigMap name + orphan prune. Keep explicit API-server defaults so unchanged reconciles don't churn the Deployment.
+- [x] **Step 2 — Run, verify fail.**
 
-- [ ] **Step 4 — Run unit/integration, verify pass.** Existing hot-reload tests still green.
+- [x] **Step 3 — Implement** the layout key + layout-keyed ConfigMap name + orphan prune. `mountLayoutKey` hashes the **file-mount** projection set only (order-independent sort; empty → `""` → historical `<proxy>-config` name). `pruneOrphanConfigMaps` is gated on `deploymentRolledOut` so an old ConfigMap is never deleted while a prior-template pod may still mount it; requeues otherwise.
 
-- [ ] **Step 5 — Commit:** `feat(controller): key config ConfigMap on mount layout for revision isolation`
+- [x] **Step 4 — Run unit/integration, verify pass.** Existing hot-reload tests still green; `go vet` + `make lint` clean.
+
+- [ ] **Step 5 — Commit:** folded into 1D-b (no separate 1C PR).
 
 ---
 
@@ -192,6 +194,11 @@ func configMapName(proxy *praxisv1alpha1.Proxy, layoutRev string) string
 > hot-reloads as today. Orphaned controller-owned config ConfigMaps are pruned.
 > Likely split into two PRs given LOC: (1D-a) render rewrite + projection
 > recording, (1D-b) volumes + layout-keyed naming + orphan prune + status + e2e.
+
+**Progress:**
+- **1D-a** (render rewrite + projection recording): DONE, committed (`38e5678`, rebased onto merged #126).
+- **1D-b commit 1** (layout-keyed `configMapName` + `mountLayoutKey` + `deploymentRolledOut` + `pruneOrphanConfigMaps`): DONE, pending commit. Covers the folded 1C mechanism (Task 1C steps 1–4) and the isolation half of Step 4 below.
+- **1D-b commit 2** (`buildVolumes` projection volumes/mounts + `resolveReferences` file-ref status + e2e): next.
 
 **Files:**
 - Modify: `pkg/controller/praxis/proxy_config.go` (`renderFilterEntry` signature gains `chain string`; resolve inline `Files`, rewrite URI values in decoded config; append to `rendered.Projections`)

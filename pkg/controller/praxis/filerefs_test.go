@@ -365,6 +365,70 @@ func TestPlanProjections(t *testing.T) {
 	})
 }
 
+func TestMountLayoutKey(t *testing.T) {
+	t.Parallel()
+
+	t.Run("no projections yields the empty key", func(t *testing.T) {
+		t.Parallel()
+
+		got, err := mountLayoutKey(nil)
+		if err != nil {
+			t.Fatalf("mountLayoutKey() unexpected error: %v", err)
+		}
+		if got != "" {
+			t.Errorf("mountLayoutKey() = %q, want empty", got)
+		}
+	})
+
+	t.Run("order independent: reordering chains does not change the key", func(t *testing.T) {
+		t.Parallel()
+
+		projsA := []sourceProjection{
+			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds"},
+			{Chain: "egress", Kind: sourceKindConfigMap, Namespace: "default", Source: "shared"},
+		}
+		projsB := []sourceProjection{
+			{Chain: "egress", Kind: sourceKindConfigMap, Namespace: "default", Source: "shared"},
+			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds"},
+		}
+
+		keyA, err := mountLayoutKey(projsA)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(a) unexpected error: %v", err)
+		}
+		keyB, err := mountLayoutKey(projsB)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(b) unexpected error: %v", err)
+		}
+		if keyA == "" || keyA != keyB {
+			t.Errorf("mountLayoutKey() = %q and %q, want equal non-empty keys", keyA, keyB)
+		}
+	})
+
+	t.Run("a different source set yields a different key", func(t *testing.T) {
+		t.Parallel()
+
+		projsA := []sourceProjection{
+			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds"},
+		}
+		projsB := []sourceProjection{
+			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "other-creds"},
+		}
+
+		keyA, err := mountLayoutKey(projsA)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(a) unexpected error: %v", err)
+		}
+		keyB, err := mountLayoutKey(projsB)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(b) unexpected error: %v", err)
+		}
+		if keyA == keyB {
+			t.Errorf("mountLayoutKey() = %q for both, want distinct keys for distinct sources", keyA)
+		}
+	})
+}
+
 func equalStrSlices(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
