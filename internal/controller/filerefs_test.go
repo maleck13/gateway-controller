@@ -168,6 +168,30 @@ func TestFilePath(t *testing.T) {
 			key:       nil,
 			wantErr:   true,
 		},
+		{
+			name:      "chain containing .. escapes root",
+			chain:     "../escape",
+			namespace: "grid-demo",
+			source:    "creds",
+			key:       &key,
+			wantErr:   true,
+		},
+		{
+			name:      "chain of dotdot segments escapes root",
+			chain:     "../../..",
+			namespace: "grid-demo",
+			source:    "creds",
+			key:       &key,
+			wantErr:   true,
+		},
+		{
+			name:      "chain normalizing into another chain rejected",
+			chain:     "a/../inference",
+			namespace: "grid-demo",
+			source:    "creds",
+			key:       &key,
+			wantErr:   true,
+		},
 	}
 
 	for _, tt := range tests {

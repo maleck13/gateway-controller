@@ -250,6 +250,19 @@ var _ = Describe("Proxy CRD", func() {
 					}},
 				}}
 			}),
+		// The chain name is interpolated into per-chain mount paths, so a name
+		// carrying path separators must be rejected at admission rather than
+		// escaping the filter-chains root at projection time.
+		Entry("a filter chain name that is not a DNS-1123 label", "chain-bad-name",
+			func(spec *proxyv1alpha1.ProxySpec) {
+				spec.FilterChains = []proxyv1alpha1.ProxyFilterChain{{
+					Name: "../escape",
+					Filters: []proxyv1alpha1.PraxisFilterEntry{{
+						Name:         "inline",
+						InlineFilter: &proxyv1alpha1.PraxisInlineFilter{Type: "auth"},
+					}},
+				}}
+			}),
 	)
 
 	// These cover the file-reference projection shape on an inline filter:

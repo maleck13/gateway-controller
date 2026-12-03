@@ -542,8 +542,11 @@ spec:
                       type: array
                       x-kubernetes-list-type: atomic
                     name:
-                      description: name is the unique chain name within this proxy.
-                      minLength: 1
+                      description: |-
+                        name is the unique chain name within this proxy. It is a DNS-1123 label
+                        because the controller interpolates it into per-chain mount paths.
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                   required:
                   - filters

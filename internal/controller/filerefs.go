@@ -15,7 +15,9 @@ import (
 const filterChainsRoot = "/var/run/praxis/filter-chains"
 
 // chainFilesRoot returns the directory under which resolved file references
-// for the given filter chain are projected.
+// for the given filter chain are projected. chain must be a validated DNS-1123
+// label (enforced at admission on ProxyFilterChain.Name); it is interpolated
+// into the path unescaped. filePath revalidates it defensively.
 func chainFilesRoot(chain string) string {
 	return path.Join(filterChainsRoot, chain, "files")
 }
@@ -62,25 +64,28 @@ func parseFileURI(value string) (name string, isRoot, handled bool, err error) {
 }
 
 // filePath builds <chainFilesRoot>/<namespace>/<source>[/<key>] and returns an
-// error if any component is unsafe, or if the result would otherwise escape
-// the chain's files root. key nil means the whole source directory.
+// error if any component is unsafe, or if the result would otherwise escape the
+// filter-chains root. key nil means the whole source directory.
+//
+// chain is validated alongside the other components: chainFilesRoot interpolates
+// it into the root, so an unvalidated chain ("..", "a/../b") would relocate the
+// root itself and defeat an escape guard anchored on a chain-derived path. The
+// guard is therefore anchored on the constant filterChainsRoot.
 func filePath(chain, namespace, source string, key *string) (string, error) {
-	root := chainFilesRoot(chain)
-
-	components := []string{namespace, source}
+	components := []string{chain, namespace, source}
 	if key != nil {
 		components = append(components, *key)
 	}
 	for _, c := range components {
 		if err := validatePathComponent(c); err != nil {
-			return "", fmt.Errorf("building file path under %q: %w", root, err)
+			return "", fmt.Errorf("building file path: %w", err)
 		}
 	}
 
-	cleaned := path.Join(append([]string{root}, components...)...)
+	cleaned := path.Join(append([]string{chainFilesRoot(chain)}, components[1:]...)...)
 
-	if cleaned != root && !strings.HasPrefix(cleaned, root+"/") {
-		return "", fmt.Errorf("resolved file path %q escapes chain files root %q", cleaned, root)
+	if !strings.HasPrefix(cleaned, filterChainsRoot+"/") {
+		return "", fmt.Errorf("resolved file path %q escapes %q", cleaned, filterChainsRoot)
 	}
 
 	return cleaned, nil

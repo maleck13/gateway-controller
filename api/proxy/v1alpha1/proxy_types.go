@@ -66,9 +66,11 @@ type ProxySpec struct {
 
 // ProxyFilterChain defines an ordered list of filter and policy uses within a proxy.
 type ProxyFilterChain struct {
-	// name is the unique chain name within this proxy.
+	// name is the unique chain name within this proxy. It is a DNS-1123 label
+	// because the controller interpolates it into per-chain mount paths.
 	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Name string `json:"name"`
 
 	// conditions are chain-level request gates inherited by every filter in this chain.
