@@ -62,6 +62,24 @@ func TestParseFileURI(t *testing.T) {
 			wantErr:     true,
 		},
 		{
+			name:        "user info is handled but invalid",
+			value:       "praxis://user@files/metering-auth",
+			wantHandled: true,
+			wantErr:     true,
+		},
+		{
+			name:        "trailing query delimiter is handled but invalid",
+			value:       "praxis://files/metering-auth?",
+			wantHandled: true,
+			wantErr:     true,
+		},
+		{
+			name:        "trailing fragment delimiter is handled but invalid",
+			value:       "praxis://files/metering-auth#",
+			wantHandled: true,
+			wantErr:     true,
+		},
+		{
 			name:        "empty name segment is handled but invalid",
 			value:       "praxis://files/",
 			wantHandled: true,

@@ -35,15 +35,22 @@ func parseFileURI(value string) (name string, isRoot, handled bool, err error) {
 		return "", false, false, nil
 	}
 
+	// The grammar is only praxis://files or praxis://files/<name>: no user
+	// info, port, query, or fragment. net/url parses those leniently — user
+	// info lands in URL.User (not Host), a trailing "?" sets ForceQuery with an
+	// empty RawQuery, and a trailing "#" leaves no trace in Fragment — so
+	// reject their delimiters on the raw value rather than trusting parsed
+	// fields. (A port lands in Host and is caught by the host check below.)
+	if strings.ContainsAny(value, "@?#") {
+		return "", false, true, fmt.Errorf("invalid praxis file reference %q: user info, query, and fragment are not allowed", value)
+	}
+
 	parsed, perr := url.Parse(value)
 	if perr != nil {
 		return "", false, true, fmt.Errorf("invalid praxis file reference %q: %w", value, perr)
 	}
 	if parsed.Host != "files" {
 		return "", false, true, fmt.Errorf("invalid praxis file reference %q: host must be \"files\", got %q", value, parsed.Host)
-	}
-	if parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", false, true, fmt.Errorf("invalid praxis file reference %q: query and fragment are not allowed", value)
 	}
 
 	if parsed.Path == "" {
