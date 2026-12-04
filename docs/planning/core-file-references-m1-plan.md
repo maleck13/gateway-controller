@@ -241,27 +241,45 @@ func buildVolumes(proxy *Proxy, projections []sourceProjection) ([]corev1.Volume
 
 ## Task 1E-i — Publish and mount rendered Policy documents
 
-Closes the gap where `PolicyDocuments` are rendered then discarded.
+Closes the gap where `PolicyDocuments` are rendered then discarded, so today any
+Proxy that references a Policy produces pods that crash on startup (the policy
+filter's `config_path` file is never mounted).
+
+**Design decision (revises the earlier per-chain/layout-key sketch):** a **single
+per-proxy** documents ConfigMap (`<proxy>-policies`), one key per referenced
+policy, **whole-mounted** (no `Items`) read-only at `policyMountPath`. The Praxis
+policy filter declares `config_path` as a `referenced_file` and re-reads it in
+`PolicyFilter::new` on each hot reload, so editing or adding a policy document
+takes effect **without a pod restart** — the documents are hot-reloadable content,
+not pod-mount layout. Therefore the policy documents are **not** keyed into the
+mount-layout hash, and a policy document edit or add/remove updates the ConfigMap
+in place (hot reload) rather than rolling the Deployment. The only rollout is
+crossing the has-policies boundary (0 ↔ ≥1 policy adds/removes the one policy
+volume). ConfigMap keys cannot contain `/`, so the mounted filename and
+`config_path` are **flat** (`<ns>_<name>.yaml`); namespaces are DNS labels (no
+`_`), so the separator is unambiguous. No per-chain duplication: a policy used in
+N chains is one key, one file. Size cap (one proxy's aggregate documents vs the
+~1 MiB ConfigMap limit) is out of scope for now.
 
 **Files:**
-- Add: `chainPoliciesRoot(chain string) string` in `filerefs.go` (deferred from 1B; `<filterChainsRoot>/<chain>/policies`)
-- Modify: `pkg/controller/praxis/proxy_config.go` (`policyConfigPath` → per-chain `chainPoliciesRoot(chain)/<ns>/<name>.yaml`; pass chain into `renderFilterEntry`)
-- Modify: `pkg/controller/praxis/proxy_controller.go` (reconcile a ConfigMap holding the rendered documents; mount at `chainPoliciesRoot` per chain — this mount feeds the 1C layout key)
+- Modify: `pkg/controller/praxis/proxy_config.go` (`policyConfigPath` → flat `policyMountPath/<ns>_<name>.yaml`; a `policyDocumentKey(ns, name)` helper for the valid ConfigMap key; `PolicyDocuments` continues to key by the rendered `config_path`)
+- Modify: `pkg/controller/praxis/proxy_controller.go` (reconcile the `<proxy>-policies` ConfigMap from `rendered.PolicyDocuments`, owned via `ensureControlledBy` + `CreateOrUpdate` + managed-by label; delete it when no documents; add a read-only whole-mount policy volume at `policyMountPath` in `buildVolumes` when documents exist, threaded like `projections`)
 - Test: `proxy_config_test.go`, `proxy_controller_test.go`, `test/e2e/...`
 
-**Interfaces — Consumes:** `renderedConfig.PolicyDocuments` (keyed by per-chain path), `chainFilesRoot` (1B), 1C layout keying.
+**Interfaces — Consumes:** `renderedConfig.PolicyDocuments` (keyed by `config_path`). **Does not** touch `mountLayoutKey`.
 
-- [ ] **Step 1 — Write failing tests:**
-  - `policyConfigPath` returns the per-chain path; the same Policy in two chains yields two distinct paths (one rendered copy each).
-  - reconcile publishes a documents ConfigMap containing each rendered document at its path-derived key and mounts it so the `config_path` file exists.
+- [x] **Step 1 — Write failing tests:**
+  - `policyConfigPath` returns the flat path; `policyDocumentKey` is a valid ConfigMap key (no `/`); the same Policy in two chains yields one key/one file.
+  - reconcile publishes `<proxy>-policies` containing each rendered document at its flat key and whole-mounts it read-only at `policyMountPath` so the `config_path` file exists.
+  - a policy **document edit** keeps the same ConfigMap name and does **not** roll the Deployment (hot reload); removing all policies deletes the ConfigMap and the volume.
 
-- [ ] **Step 2 — Run, verify fail.**
+- [x] **Step 2 — Run, verify fail.**
 
-- [ ] **Step 3 — Implement** publication + mount. Reuse the `ensureControlledBy` + `CreateOrUpdate` pattern; proxy-owned.
+- [x] **Step 3 — Implement** publication + mount. Reuse the `ensureControlledBy` + `CreateOrUpdate` pattern; proxy-owned; whole-mount (no `Items`).
 
-- [ ] **Step 4 — Write failing e2e:** a Proxy referencing a Policy renders a readable policy file at `config_path`.
+- [x] **Step 4 — Write e2e** (`test/e2e/proxy_policy_test.go`): a Proxy referencing a Policy renders a readable policy file at `config_path` (pod becomes ready). *Written; not yet run under kind.*
 
-- [ ] **Step 5 — Run unit/integration/e2e, verify pass.**
+- [ ] **Step 5 — Run unit/integration/e2e, verify pass.** Unit/integration green (`go test`, `go vet`, `golangci-lint`, `gofmt` clean). e2e run under kind pending.
 
 - [ ] **Step 6 — Commit:** `feat(controller): publish and mount rendered policy documents`
 

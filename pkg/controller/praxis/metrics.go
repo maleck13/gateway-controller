@@ -56,9 +56,10 @@ const (
 type publicationStage string
 
 const (
-	stageConfigMap  publicationStage = "configmap"
-	stageDeployment publicationStage = "deployment"
-	stageService    publicationStage = "service"
+	stageConfigMap       publicationStage = "configmap"
+	stagePolicyDocuments publicationStage = "policydocuments"
+	stageDeployment      publicationStage = "deployment"
+	stageService         publicationStage = "service"
 )
 
 // policyStatusWriter label values: which of the two writers lost the

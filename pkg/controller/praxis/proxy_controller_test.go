@@ -207,7 +207,7 @@ func TestReconcileResources_RefuseUnownedObjects(t *testing.T) {
 			name:     "deployment without controller owner",
 			existing: unownedDeployment(),
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), nil, "")
+				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), nil, "", "")
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw"},
 			fetch: func() client.Object { return &appsv1.Deployment{} },
@@ -228,7 +228,7 @@ func TestReconcileResources_RefuseUnownedObjects(t *testing.T) {
 			name:     "deployment controlled by another controller",
 			existing: withForeignOwner(unownedDeployment()),
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), nil, "")
+				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), nil, "", "")
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw"},
 			fetch: func() client.Object { return &appsv1.Deployment{} },
@@ -358,7 +358,7 @@ func TestReconcileResources_MutateOwnedAndCreateObjects(t *testing.T) {
 			name:     "deployment absent is created",
 			existing: nil,
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), nil, "")
+				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), nil, "", "")
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw"},
 			fetch: func() client.Object { return &appsv1.Deployment{} },
@@ -377,7 +377,7 @@ func TestReconcileResources_MutateOwnedAndCreateObjects(t *testing.T) {
 			name:     "deployment owned by proxy is updated",
 			existing: withControllerOwner(unownedDeployment(), proxy),
 			reconcile: func(ctx context.Context, r *ProxyReconciler) error {
-				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), nil, "")
+				return r.reconcileDeployment(ctx, proxy, "rev", configMapName(proxy, ""), nil, "", "")
 			},
 			key:   types.NamespacedName{Namespace: "default", Name: "gw"},
 			fetch: func() client.Object { return &appsv1.Deployment{} },
@@ -1024,7 +1024,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 		// not reachable through an IPv6 pod IP.
 		dualStack := "::"
 		proxy.Spec.Listeners[0].BindAddress = &dualStack
-		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "")
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "", "")
 		containers := template.Spec.Containers
 		if len(containers) != 1 {
 			t.Fatalf("containers: %d", len(containers))
@@ -1048,7 +1048,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 			Port:         8081,
 			FilterChains: []string{"main"},
 		})
-		probe := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "").Spec.Containers[0].ReadinessProbe
+		probe := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "", "").Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "http" {
 			t.Fatalf("probe must target the first listener, got: %+v", probe)
 		}
@@ -1058,7 +1058,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 		t.Parallel()
 		proxy := guardTestProxy()
 		proxy.Spec.Listeners = nil
-		if probe := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "").Spec.Containers[0].ReadinessProbe; probe != nil {
+		if probe := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "", "").Spec.Containers[0].ReadinessProbe; probe != nil {
 			t.Errorf("expected no readiness probe without listeners, got: %+v", probe)
 		}
 	})
@@ -1075,7 +1075,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 			BindAddress:  &dualStack,
 			FilterChains: []string{"main"},
 		})
-		probe := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "").Spec.Containers[0].ReadinessProbe
+		probe := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "", "").Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "public" {
 			t.Fatalf("probe must target the first pod-IP-reachable listener, got: %+v", probe)
 		}
@@ -1089,7 +1089,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 		ipv4Wildcard := "0.0.0.0"
 		proxy := guardTestProxy()
 		proxy.Spec.Listeners[0].BindAddress = &ipv4Wildcard
-		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "")
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "", "")
 		probe := template.Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "readiness" {
 			t.Fatalf("probe must target the dedicated readiness listener, got: %+v", probe)
@@ -1110,7 +1110,7 @@ func TestBuildPodTemplate_ReadinessProbe(t *testing.T) {
 		loopback := "127.0.0.1"
 		proxy := guardTestProxy()
 		proxy.Spec.Listeners[0].BindAddress = &loopback
-		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "")
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "", "")
 		probe := template.Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "readiness" {
 			t.Fatalf("probe must target the dedicated readiness listener, got: %+v", probe)
@@ -1143,7 +1143,7 @@ func TestBuildPodTemplate_ReadinessProbeFamily(t *testing.T) {
 		// the spec listener and the container declares no dedicated
 		// readiness port.
 		proxy := guardTestProxy()
-		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, corev1.IPv4Protocol)
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "", corev1.IPv4Protocol)
 		probe := template.Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "http" {
 			t.Fatalf("probe must target the default-bound listener, got: %+v", probe)
@@ -1163,7 +1163,7 @@ func TestBuildPodTemplate_ReadinessProbeFamily(t *testing.T) {
 		loopback := "127.0.0.1"
 		proxy := guardTestProxy()
 		proxy.Spec.Listeners[0].BindAddress = &loopback
-		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, corev1.IPv4Protocol)
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, ""), nil, "", corev1.IPv4Protocol)
 		probe := template.Spec.Containers[0].ReadinessProbe
 		if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port.StrVal != "readiness" {
 			t.Fatalf("probe must target the dedicated readiness listener, got: %+v", probe)
@@ -1493,7 +1493,7 @@ func TestBuildVolumes_Projections(t *testing.T) {
 		},
 	}
 
-	volumes, mounts := buildVolumes(proxy, "gw-config-abc", projections)
+	volumes, mounts := buildVolumes(proxy, "gw-config-abc", projections, "")
 
 	dns1123 := regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 	findVolume := func(mountPath string) (corev1.Volume, corev1.VolumeMount, bool) {
@@ -1555,7 +1555,7 @@ func TestBuildVolumes_Projections(t *testing.T) {
 	}
 
 	// Volume names are stable across calls for the same projection set.
-	again, _ := buildVolumes(proxy, "gw-config-abc", projections)
+	again, _ := buildVolumes(proxy, "gw-config-abc", projections, "")
 	if !reflect.DeepEqual(volumes, again) {
 		t.Errorf("buildVolumes is not deterministic across calls")
 	}
@@ -1601,8 +1601,8 @@ func TestBuildVolumes_OrderIndependentOfDeclaration(t *testing.T) {
 		t.Fatalf("layout keys differ across declaration order: %q vs %q", keyAB, keyBA)
 	}
 
-	volAB, mntAB := buildVolumes(proxy, "gw-config", projAB)
-	volBA, mntBA := buildVolumes(proxy, "gw-config", projBA)
+	volAB, mntAB := buildVolumes(proxy, "gw-config", projAB, "")
+	volBA, mntBA := buildVolumes(proxy, "gw-config", projBA, "")
 	if !reflect.DeepEqual(volAB, volBA) {
 		t.Errorf("volumes differ across declaration order:\n AB=%+v\n BA=%+v", volAB, volBA)
 	}
@@ -1947,4 +1947,185 @@ func TestReconcileProxy_RemovingFileRefsRestoresHistoricalName(t *testing.T) {
 	if maps.Items[0].Name != "gw-config" {
 		t.Errorf("the survivor must be the historical name, got %q", maps.Items[0].Name)
 	}
+}
+
+// policyRefProxy returns guardTestProxy with its single filter replaced by a
+// reference to a same-namespace Policy named "guard".
+func policyRefProxy() *praxisv1alpha1.Proxy {
+	proxy := guardTestProxy()
+	proxy.Spec.FilterChains[0].Filters = []praxisv1alpha1.FilterEntry{{
+		Name: "guard",
+		Ref: &praxisv1alpha1.FilterReference{
+			Group: praxisv1alpha1.Group, Kind: praxisv1alpha1.PolicyKind, Name: "guard",
+		},
+	}}
+	return proxy
+}
+
+func guardPolicy(document string) *praxisv1alpha1.Policy {
+	return &praxisv1alpha1.Policy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "guard"},
+		Spec:       praxisv1alpha1.PolicySpec{Document: document},
+	}
+}
+
+// findVolume returns the named volume from a Deployment pod template.
+func findVolume(d *appsv1.Deployment, name string) (corev1.Volume, bool) {
+	for _, v := range d.Spec.Template.Spec.Volumes {
+		if v.Name == name {
+			return v, true
+		}
+	}
+	return corev1.Volume{}, false
+}
+
+func findMount(d *appsv1.Deployment, name string) (corev1.VolumeMount, bool) {
+	for _, m := range d.Spec.Template.Spec.Containers[0].VolumeMounts {
+		if m.Name == name {
+			return m, true
+		}
+	}
+	return corev1.VolumeMount{}, false
+}
+
+// TestReconcileProxy_PolicyDocuments covers Task 1E-i: a referenced Policy's
+// document is published to the per-proxy "<proxy>-policies" ConfigMap and
+// whole-mounted read-only; editing the document hot-reloads in place without a
+// rollout; removing the reference deletes the ConfigMap and its volume.
+func TestReconcileProxy_PolicyDocuments(t *testing.T) {
+	t.Parallel()
+
+	t.Run("publishes and whole-mounts the policy document", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		scheme := proxyTestScheme(t)
+		proxy := policyRefProxy()
+		cl := proxyTestClientBuilder(scheme).
+			WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+			WithObjects(proxy, guardPolicy("kind: guard\nv: 1")).Build()
+		r := &ProxyReconciler{Client: cl, Scheme: scheme}
+		key := client.ObjectKeyFromObject(proxy)
+
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+
+		cm := fetchConfigMap(t, cl, "gw-policies")
+		if got := cm.Data["default_guard.yaml"]; got != "kind: guard\nv: 1" {
+			t.Errorf("policies ConfigMap data[%q] = %q, want the policy document", "default_guard.yaml", got)
+		}
+
+		deploy := &appsv1.Deployment{}
+		if err := cl.Get(ctx, key, deploy); err != nil {
+			t.Fatalf("get deployment: %v", err)
+		}
+		vol, ok := findVolume(deploy, policyVolumeName)
+		if !ok {
+			t.Fatalf("deployment has no %q volume: %+v", policyVolumeName, deploy.Spec.Template.Spec.Volumes)
+		}
+		if vol.ConfigMap == nil || vol.ConfigMap.Name != "gw-policies" {
+			t.Fatalf("policies volume must whole-mount the policies ConfigMap: %+v", vol.VolumeSource)
+		}
+		if vol.ConfigMap.Items != nil {
+			t.Errorf("policies volume must whole-mount (no Items), got %+v", vol.ConfigMap.Items)
+		}
+		mount, ok := findMount(deploy, policyVolumeName)
+		if !ok {
+			t.Fatalf("deployment has no %q mount", policyVolumeName)
+		}
+		if mount.MountPath != policyMountPath || !mount.ReadOnly {
+			t.Errorf("policies mount = %+v, want read-only at %q", mount, policyMountPath)
+		}
+	})
+
+	t.Run("editing the document hot-reloads without a rollout", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		scheme := proxyTestScheme(t)
+		proxy := policyRefProxy()
+		cl := proxyTestClientBuilder(scheme).
+			WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+			WithObjects(proxy, guardPolicy("kind: guard\nv: 1")).Build()
+		r := &ProxyReconciler{Client: cl, Scheme: scheme}
+		key := client.ObjectKeyFromObject(proxy)
+
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		deploy1 := &appsv1.Deployment{}
+		if err := cl.Get(ctx, key, deploy1); err != nil {
+			t.Fatalf("get deployment: %v", err)
+		}
+		rv1 := deploy1.ResourceVersion
+
+		pol := &praxisv1alpha1.Policy{}
+		if err := cl.Get(ctx, client.ObjectKey{Namespace: "default", Name: "guard"}, pol); err != nil {
+			t.Fatalf("get policy: %v", err)
+		}
+		pol.Spec.Document = "kind: guard\nv: 2"
+		if err := cl.Update(ctx, pol); err != nil {
+			t.Fatalf("update policy: %v", err)
+		}
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+
+		cm := fetchConfigMap(t, cl, "gw-policies")
+		if got := cm.Data["default_guard.yaml"]; got != "kind: guard\nv: 2" {
+			t.Errorf("policies ConfigMap not updated in place: data = %q", got)
+		}
+		deploy2 := &appsv1.Deployment{}
+		if err := cl.Get(ctx, key, deploy2); err != nil {
+			t.Fatalf("get deployment: %v", err)
+		}
+		if deploy2.ResourceVersion != rv1 {
+			t.Errorf("a document edit must not roll the Deployment: resourceVersion %q -> %q", rv1, deploy2.ResourceVersion)
+		}
+	})
+
+	t.Run("removing the policy reference deletes the ConfigMap and volume", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		scheme := proxyTestScheme(t)
+		proxy := policyRefProxy()
+		cl := proxyTestClientBuilder(scheme).
+			WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+			WithObjects(proxy, guardPolicy("kind: guard")).Build()
+		r := &ProxyReconciler{Client: cl, Scheme: scheme}
+		key := client.ObjectKeyFromObject(proxy)
+
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		fetchConfigMap(t, cl, "gw-policies") // exists
+
+		// Replace the policy reference with an inline filter: no documents.
+		cur := &praxisv1alpha1.Proxy{}
+		if err := cl.Get(ctx, key, cur); err != nil {
+			t.Fatalf("get proxy: %v", err)
+		}
+		cur.Spec.FilterChains[0].Filters = []praxisv1alpha1.FilterEntry{{
+			Name:         "rl",
+			InlineFilter: &praxisv1alpha1.InlineFilter{Type: "rate_limit"},
+		}}
+		if err := cl.Update(ctx, cur); err != nil {
+			t.Fatalf("update proxy: %v", err)
+		}
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+
+		policies := &corev1.ConfigMap{}
+		err := cl.Get(ctx, client.ObjectKey{Namespace: "default", Name: "gw-policies"}, policies)
+		if !apierrors.IsNotFound(err) {
+			t.Errorf("policies ConfigMap must be deleted when no policies remain, got err=%v", err)
+		}
+		deploy := &appsv1.Deployment{}
+		if err := cl.Get(ctx, key, deploy); err != nil {
+			t.Fatalf("get deployment: %v", err)
+		}
+		if _, ok := findVolume(deploy, policyVolumeName); ok {
+			t.Errorf("policies volume must be removed when no policies remain")
+		}
+	})
 }
