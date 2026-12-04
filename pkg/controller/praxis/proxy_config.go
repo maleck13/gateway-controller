@@ -25,6 +25,7 @@ const (
 	defaultBindAddress = "0.0.0.0"
 	policyFilterType   = "policy"
 	policyMountPath    = "/etc/praxis/policies"
+	policyVolumeName   = "policies"
 	tlsMountPrefix     = "/etc/praxis/tls"
 )
 
@@ -636,9 +637,21 @@ func resolvePolicy(ctx context.Context, reader client.Reader, ref *praxisv1alpha
 }
 
 // policyConfigPath returns the file path the rendered policy filter reads
-// its document from, and the key the collected document is stored under.
+// its document from, and the key rendered.PolicyDocuments stores the
+// collected document under. The path is flat — policyMountPath joined with
+// policyDocumentKey — because the policy documents are whole-mounted from a
+// single ConfigMap and ConfigMap keys cannot contain "/", so the mounted
+// filename is path.Base(config_path) == policyDocumentKey(namespace, name).
 func policyConfigPath(namespace, name string) string {
-	return fmt.Sprintf("%s/%s/%s.yaml", policyMountPath, namespace, name)
+	return policyMountPath + "/" + policyDocumentKey(namespace, name)
+}
+
+// policyDocumentKey returns the ConfigMap key (and mounted filename) a
+// policy's document is published under. ConfigMap keys cannot contain "/",
+// so namespace and name are joined with "_"; namespaces are DNS labels and
+// cannot contain "_", so the separator is unambiguous.
+func policyDocumentKey(namespace, name string) string {
+	return fmt.Sprintf("%s_%s.yaml", namespace, name)
 }
 
 // applyPolicyFilterConfig copies the Policy's typed filter options into

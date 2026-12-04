@@ -3,6 +3,7 @@ package praxis
 import (
 	"context"
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 	"testing"
@@ -740,10 +741,10 @@ func TestRenderProxyConfig_PolicyRef(t *testing.T) {
 		if filter["filter"] != "policy" {
 			t.Errorf("filter: %v", filter["filter"])
 		}
-		if filter["config_path"] != "/etc/praxis/policies/other-ns/my-policy.yaml" {
+		if filter["config_path"] != "/etc/praxis/policies/other-ns_my-policy.yaml" {
 			t.Errorf("config_path: %v", filter["config_path"])
 		}
-		if got.PolicyDocuments["/etc/praxis/policies/other-ns/my-policy.yaml"] != policyDocument {
+		if got.PolicyDocuments["/etc/praxis/policies/other-ns_my-policy.yaml"] != policyDocument {
 			t.Errorf("policy document collection: %v", got.PolicyDocuments)
 		}
 	})
@@ -778,7 +779,7 @@ func TestRenderProxyConfig_PolicyRef(t *testing.T) {
 			t.Fatalf("invalid YAML: %v", err)
 		}
 		filter := parsed.FilterChains[0].Filters[0]
-		if filter["config_path"] != "/etc/praxis/policies/my-ns/local-policy.yaml" {
+		if filter["config_path"] != "/etc/praxis/policies/my-ns_local-policy.yaml" {
 			t.Errorf("config_path: %v", filter["config_path"])
 		}
 		for _, key := range []string{"body_access", "llm", "context_meta"} {
@@ -786,7 +787,7 @@ func TestRenderProxyConfig_PolicyRef(t *testing.T) {
 				t.Errorf("unset policy filter option %q must not render", key)
 			}
 		}
-		if got.PolicyDocuments["/etc/praxis/policies/my-ns/local-policy.yaml"] != policyDocument {
+		if got.PolicyDocuments["/etc/praxis/policies/my-ns_local-policy.yaml"] != policyDocument {
 			t.Errorf("policy document collection: %v", got.PolicyDocuments)
 		}
 	})
@@ -954,16 +955,70 @@ func TestRenderProxyConfig_PolicyDocumentCollection(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	want := map[string]string{
-		"/etc/praxis/policies/default/shared-policy.yaml":  firstDocument,
-		"/etc/praxis/policies/other-ns/remote-policy.yaml": secondDocument,
+		"/etc/praxis/policies/default_shared-policy.yaml":  firstDocument,
+		"/etc/praxis/policies/other-ns_remote-policy.yaml": secondDocument,
 	}
 	if len(got.PolicyDocuments) != len(want) {
 		t.Fatalf("policy documents = %v, want exactly %v", got.PolicyDocuments, want)
 	}
-	for path, document := range want {
-		if got.PolicyDocuments[path] != document {
-			t.Errorf("policy document %q = %q, want %q", path, got.PolicyDocuments[path], document)
+	for docPath, document := range want {
+		if got.PolicyDocuments[docPath] != document {
+			t.Errorf("policy document %q = %q, want %q", docPath, got.PolicyDocuments[docPath], document)
 		}
+	}
+}
+
+func TestPolicyDocumentKey(t *testing.T) {
+	t.Parallel()
+
+	got := policyDocumentKey("other-ns", "my-policy")
+	if want := "other-ns_my-policy.yaml"; got != want {
+		t.Errorf("policyDocumentKey() = %q, want %q", got, want)
+	}
+	if strings.Contains(got, "/") {
+		t.Errorf("policyDocumentKey() = %q must be a valid ConfigMap key (no %q)", got, "/")
+	}
+	// The key is path.Base of the rendered config_path, so a mounted
+	// ConfigMap under policyMountPath presents the file the filter reads.
+	if base := path.Base(policyConfigPath("other-ns", "my-policy")); base != got {
+		t.Errorf("path.Base(config_path) = %q, want the document key %q", base, got)
+	}
+}
+
+// TestRenderProxyConfig_PolicyAcrossChainsSingleKey pins that one policy
+// referenced from two different chains collects a single document key —
+// documents are per-proxy, not per-chain (Task 1E-i).
+func TestRenderProxyConfig_PolicyAcrossChainsSingleKey(t *testing.T) {
+	t.Parallel()
+	spec := &praxisv1alpha1.ProxySpec{
+		Image: "ghcr.io/praxis-proxy/praxis:latest",
+		FilterChains: []praxisv1alpha1.ProxyFilterChain{
+			{Name: "a", Filters: []praxisv1alpha1.FilterEntry{{
+				Name: "p", Ref: &praxisv1alpha1.FilterReference{
+					Group: praxisv1alpha1.Group, Kind: praxisv1alpha1.PolicyKind, Name: "shared-policy",
+				},
+			}}},
+			{Name: "b", Filters: []praxisv1alpha1.FilterEntry{{
+				Name: "p", Ref: &praxisv1alpha1.FilterReference{
+					Group: praxisv1alpha1.Group, Kind: praxisv1alpha1.PolicyKind, Name: "shared-policy",
+				},
+			}}},
+		},
+		Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+	}
+	reader := newRenderReader(t, &praxisv1alpha1.Policy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "shared-policy"},
+		Spec:       praxisv1alpha1.PolicySpec{Document: "kind: shared"},
+	})
+	got, err := renderProxyConfig(t.Context(), reader, spec, "default", "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got.PolicyDocuments) != 1 {
+		t.Fatalf("policy documents = %v, want exactly one key for the shared policy", got.PolicyDocuments)
+	}
+	if _, ok := got.PolicyDocuments["/etc/praxis/policies/default_shared-policy.yaml"]; !ok {
+		t.Errorf("policy documents = %v, want the flat-keyed shared policy path", got.PolicyDocuments)
 	}
 }
 
