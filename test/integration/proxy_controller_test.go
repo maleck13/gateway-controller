@@ -1140,7 +1140,7 @@ var _ = Describe("Proxy Controller", func() {
 			}, cm)).To(Succeed())
 			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("filter: policy"))
 			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring(
-				"config_path: /etc/praxis/policies/default/llm-guardrails.yaml"))
+				"config_path: /etc/praxis/policies/default_llm-guardrails.yaml"))
 			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("body_access: read_write"))
 			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("init_timeout_secs: 45"))
 			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("provider: openai"))
