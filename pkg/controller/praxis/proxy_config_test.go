@@ -1055,6 +1055,300 @@ func TestRenderProxyConfig_PolicyLookupError(t *testing.T) {
 	}
 }
 
+func TestRenderProxyConfig_PolicyFiles(t *testing.T) {
+	t.Parallel()
+
+	policyRefSpec := func(policyNS string) *praxisv1alpha1.ProxySpec {
+		ref := &praxisv1alpha1.FilterReference{
+			Group: praxisv1alpha1.Group, Kind: praxisv1alpha1.PolicyKind, Name: "guard",
+		}
+		if policyNS != "" {
+			ref.Namespace = policyNS
+		}
+		return &praxisv1alpha1.ProxySpec{
+			Image: "ghcr.io/praxis-proxy/praxis:latest",
+			FilterChains: []praxisv1alpha1.ProxyFilterChain{{
+				Name:    "main",
+				Filters: []praxisv1alpha1.FilterEntry{{Name: "guard", Ref: ref}},
+			}},
+			Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+		}
+	}
+
+	t.Run("rewrites a document file URI and projects the source", func(t *testing.T) {
+		t.Parallel()
+		key := "api-keys.json"
+		policy := &praxisv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "guard"},
+			Spec: praxisv1alpha1.PolicySpec{
+				Document: "engine_settings:\n  key_file: praxis://files/keys\n",
+				Files: []praxisv1alpha1.FileReference{{
+					Name: "keys", SecretRef: &praxisv1alpha1.FileSourceRef{Name: "api-keys", Key: &key},
+				}},
+			},
+		}
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), policyRefSpec(""), "default", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		wantPath, err := filePath("main", "default", "api-keys", &key)
+		if err != nil {
+			t.Fatalf("filePath: %v", err)
+		}
+		doc := got.PolicyDocuments["/etc/praxis/policies/main_default_guard.yaml"]
+		if !strings.Contains(doc, wantPath) {
+			t.Errorf("published document should contain the resolved path %q; got %q", wantPath, doc)
+		}
+		if strings.Contains(doc, "praxis://files") {
+			t.Errorf("published document still contains an unresolved URI: %q", doc)
+		}
+		// The stored Policy spec.document is untouched; only the published copy
+		// is rewritten.
+		if !strings.Contains(policy.Spec.Document, "praxis://files/keys") {
+			t.Errorf("stored policy document must not be mutated: %q", policy.Spec.Document)
+		}
+		proj, ok := projectionFor(got.Projections, "api-keys")
+		if !ok || len(got.Projections) != 1 {
+			t.Fatalf("expected one projection for the policy source, got %+v", got.Projections)
+		}
+		if proj.Kind != sourceKindSecret || !slices.Equal(proj.RequiredKeys, []string{key}) {
+			t.Errorf("unexpected projection: %+v", proj)
+		}
+	})
+
+	t.Run("cross-namespace policy declaring files is unresolved in M1", func(t *testing.T) {
+		t.Parallel()
+		policy := &praxisv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "other-ns", Name: "guard"},
+			Spec: praxisv1alpha1.PolicySpec{
+				Document: "engine_settings:\n  key_file: praxis://files/keys\n",
+				Files: []praxisv1alpha1.FileReference{{
+					Name: "keys", ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "api-keys"},
+				}},
+			},
+		}
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), policyRefSpec("other-ns"), "default", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(got.UnresolvedRefs) != 1 {
+			t.Fatalf("expected one unresolved ref for the cross-namespace policy, got %+v", got.UnresolvedRefs)
+		}
+		if !strings.Contains(got.UnresolvedRefs[0], "other-ns/guard") {
+			t.Errorf("unresolved message should name the policy ns/name: %q", got.UnresolvedRefs[0])
+		}
+		if len(got.Projections) != 0 {
+			t.Errorf("cross-namespace policy files must not be projected in M1: %+v", got.Projections)
+		}
+	})
+
+	t.Run("cross-namespace policy without files renders unchanged", func(t *testing.T) {
+		t.Parallel()
+		policy := &praxisv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "other-ns", Name: "guard"},
+			Spec:       praxisv1alpha1.PolicySpec{Document: "kind: plain"},
+		}
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), policyRefSpec("other-ns"), "default", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(got.UnresolvedRefs) != 0 || len(got.Projections) != 0 {
+			t.Errorf("no-files cross-namespace policy must not regress: unresolved=%+v projections=%+v",
+				got.UnresolvedRefs, got.Projections)
+		}
+		if got.PolicyDocuments["/etc/praxis/policies/other-ns_guard.yaml"] != "kind: plain" {
+			t.Errorf("document should be stored unchanged: %q",
+				got.PolicyDocuments["/etc/praxis/policies/other-ns_guard.yaml"])
+		}
+	})
+
+	t.Run("undeclared file URI in the document is a render error", func(t *testing.T) {
+		t.Parallel()
+		policy := &praxisv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "guard"},
+			Spec: praxisv1alpha1.PolicySpec{
+				Document: "engine_settings:\n  key_file: praxis://files/missing\n",
+				Files: []praxisv1alpha1.FileReference{{
+					Name: "keys", ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "api-keys"},
+				}},
+			},
+		}
+		_, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), policyRefSpec(""), "default", "")
+		if err == nil {
+			t.Fatal("expected a render error for an undeclared file URI in the policy document")
+		}
+		if !strings.Contains(err.Error(), "missing") {
+			t.Errorf("error should name the undeclared file: %v", err)
+		}
+	})
+
+	t.Run("an inline filter and a policy sharing one source yield a single projection", func(t *testing.T) {
+		t.Parallel()
+		// Both the inline filter and the same-namespace policy reference Secret
+		// "shared" in chain "main". Projecting them independently would emit two
+		// projections for one source and build a Deployment with duplicate
+		// volume names and mount paths, which Kubernetes rejects.
+		spec := &praxisv1alpha1.ProxySpec{
+			Image: "ghcr.io/praxis-proxy/praxis:latest",
+			FilterChains: []praxisv1alpha1.ProxyFilterChain{{
+				Name: "main",
+				Filters: []praxisv1alpha1.FilterEntry{
+					{Name: "inline", InlineFilter: &praxisv1alpha1.InlineFilter{
+						Type: "auth",
+						Files: []praxisv1alpha1.FileReference{{
+							Name: "a", SecretRef: &praxisv1alpha1.FileSourceRef{Name: "shared"},
+						}},
+					}},
+					{Name: "guard", Ref: &praxisv1alpha1.FilterReference{
+						Group: praxisv1alpha1.Group, Kind: praxisv1alpha1.PolicyKind, Name: "guard",
+					}},
+				},
+			}},
+			Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+		}
+		policy := &praxisv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "guard"},
+			Spec: praxisv1alpha1.PolicySpec{
+				Document: "engine_settings:\n  f: praxis://files/keys\n",
+				Files: []praxisv1alpha1.FileReference{{
+					Name: "keys", SecretRef: &praxisv1alpha1.FileSourceRef{Name: "shared"},
+				}},
+			},
+		}
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), spec, "default", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(got.Projections) != 1 {
+			t.Fatalf("inline and policy share one source but got %d projections: %+v", len(got.Projections), got.Projections)
+		}
+		if got.Projections[0].Source != "shared" || got.Projections[0].Kind != sourceKindSecret {
+			t.Errorf("unexpected merged projection: %+v", got.Projections[0])
+		}
+	})
+
+	t.Run("a policy referenced twice in one chain shares one copy", func(t *testing.T) {
+		t.Parallel()
+		spec := policyRefSpec("")
+		spec.FilterChains[0].Filters = append(spec.FilterChains[0].Filters, praxisv1alpha1.FilterEntry{
+			Name: "guard-2",
+			Ref: &praxisv1alpha1.FilterReference{
+				Group: praxisv1alpha1.Group, Kind: praxisv1alpha1.PolicyKind, Name: "guard",
+			},
+		})
+		policy := &praxisv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "guard"},
+			Spec: praxisv1alpha1.PolicySpec{
+				Document: "engine_settings:\n  key_file: praxis://files/keys\n",
+				Files: []praxisv1alpha1.FileReference{{
+					Name: "keys", ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "api-keys"},
+				}},
+			},
+		}
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), spec, "default", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(got.PolicyDocuments) != 1 {
+			t.Errorf("expected one shared policy document, got %+v", got.PolicyDocuments)
+		}
+		if len(got.Projections) != 1 {
+			t.Errorf("expected one shared projection, got %+v", got.Projections)
+		}
+	})
+}
+
+// TestRenderProxyConfig_PolicyFileURIValidation covers two Task 1E-ii review
+// findings: a policy that declares no files must still have its document's file
+// URIs validated (removing the declarations is a render error, not a silent
+// unresolved publication), and a file-referencing policy shared by two chains
+// must render per chain rather than reuse the first chain's file root.
+func TestRenderProxyConfig_PolicyFileURIValidation(t *testing.T) {
+	t.Parallel()
+
+	policyRef := func() *praxisv1alpha1.FilterReference {
+		return &praxisv1alpha1.FilterReference{
+			Group: praxisv1alpha1.Group, Kind: praxisv1alpha1.PolicyKind, Name: "guard",
+		}
+	}
+
+	t.Run("a file URI in a document without declared files is a render error", func(t *testing.T) {
+		t.Parallel()
+		// Removing spec.files while leaving a praxis://files URI in the document
+		// must not publish the unresolved URI with ResolvedRefs=True: the URI
+		// cannot resolve to a mount, so it is a render error.
+		spec := &praxisv1alpha1.ProxySpec{
+			Image: "ghcr.io/praxis-proxy/praxis:latest",
+			FilterChains: []praxisv1alpha1.ProxyFilterChain{{
+				Name: "main", Filters: []praxisv1alpha1.FilterEntry{{Name: "guard", Ref: policyRef()}},
+			}},
+			Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+		}
+		policy := &praxisv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "guard"},
+			Spec:       praxisv1alpha1.PolicySpec{Document: "engine_settings:\n  key_file: praxis://files/keys\n"},
+		}
+		_, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), spec, "default", "")
+		if err == nil {
+			t.Fatal("expected a render error for a file URI in a policy that declares no files")
+		}
+		if !strings.Contains(err.Error(), "keys") {
+			t.Errorf("error should name the undeclared file: %v", err)
+		}
+	})
+
+	t.Run("a file-referencing policy shared by two chains renders per chain", func(t *testing.T) {
+		t.Parallel()
+		// Both chains reference the same policy, whose document uses the bare
+		// chain-root URI. Each chain must publish its own document resolving to
+		// its own root and project the source into its own chain — not reuse the
+		// first chain's root for the second.
+		spec := &praxisv1alpha1.ProxySpec{
+			Image: "ghcr.io/praxis-proxy/praxis:latest",
+			FilterChains: []praxisv1alpha1.ProxyFilterChain{
+				{Name: "a", Filters: []praxisv1alpha1.FilterEntry{{Name: "guard", Ref: policyRef()}}},
+				{Name: "b", Filters: []praxisv1alpha1.FilterEntry{{Name: "guard", Ref: policyRef()}}},
+			},
+			Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+		}
+		policy := &praxisv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "guard"},
+			Spec: praxisv1alpha1.PolicySpec{
+				Document: "engine_settings:\n  dir: praxis://files\n",
+				Files: []praxisv1alpha1.FileReference{{
+					Name: "keys", ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "api-keys"},
+				}},
+			},
+		}
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), spec, "default", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		docA := got.PolicyDocuments["/etc/praxis/policies/a_default_guard.yaml"]
+		docB := got.PolicyDocuments["/etc/praxis/policies/b_default_guard.yaml"]
+		if docA == "" || docB == "" {
+			t.Fatalf("expected a per-chain document for each chain, got %v", got.PolicyDocuments)
+		}
+		if !strings.Contains(docA, chainFilesRoot("a")) || strings.Contains(docA, chainFilesRoot("b")) {
+			t.Errorf("chain a's document must point at chain a's root only: %q", docA)
+		}
+		if !strings.Contains(docB, chainFilesRoot("b")) || strings.Contains(docB, chainFilesRoot("a")) {
+			t.Errorf("chain b's document must point at chain b's root only: %q", docB)
+		}
+		var chains []string
+		for _, p := range got.Projections {
+			if p.Source == "api-keys" {
+				chains = append(chains, p.Chain)
+			}
+		}
+		slices.Sort(chains)
+		if !slices.Equal(chains, []string{"a", "b"}) {
+			t.Errorf("source must project into both chains, got projections for %v", chains)
+		}
+	})
+}
+
 func TestRenderProxyConfig_Conditions(t *testing.T) {
 	t.Parallel()
 	apiPrefix := "/api"
