@@ -2131,10 +2131,10 @@ func TestReconcileProxy_PolicyDocuments(t *testing.T) {
 	})
 }
 
-// TestReconcileProxy_PolicyFiles covers Task 1E-ii reference resolution: a
+// TestReconcileProxy_PolicyFiles covers Policy.spec.files reference resolution: a
 // Policy that declares spec.files has those sources resolved in status like an
 // inline filter's, and a cross-namespace Policy declaring files is reported
-// unresolved in M1 (its files would need an M2 copy into the proxy namespace).
+// unresolved (its files would need copying into the proxy namespace).
 func TestReconcileProxy_PolicyFiles(t *testing.T) {
 	t.Parallel()
 
@@ -2227,7 +2227,7 @@ func TestReconcileProxy_PolicyFiles(t *testing.T) {
 		}
 	})
 
-	t.Run("a cross-namespace policy declaring files is unresolved in M1", func(t *testing.T) {
+	t.Run("a cross-namespace policy declaring files is unresolved", func(t *testing.T) {
 		t.Parallel()
 		ctx := context.Background()
 		scheme := proxyTestScheme(t)

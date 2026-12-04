@@ -1117,7 +1117,7 @@ func TestRenderProxyConfig_PolicyFiles(t *testing.T) {
 		}
 	})
 
-	t.Run("cross-namespace policy declaring files is unresolved in M1", func(t *testing.T) {
+	t.Run("cross-namespace policy declaring files is unresolved", func(t *testing.T) {
 		t.Parallel()
 		policy := &praxisv1alpha1.Policy{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "other-ns", Name: "guard"},
@@ -1139,7 +1139,7 @@ func TestRenderProxyConfig_PolicyFiles(t *testing.T) {
 			t.Errorf("unresolved message should name the policy ns/name: %q", got.UnresolvedRefs[0])
 		}
 		if len(got.Projections) != 0 {
-			t.Errorf("cross-namespace policy files must not be projected in M1: %+v", got.Projections)
+			t.Errorf("cross-namespace policy files must not be projected: %+v", got.Projections)
 		}
 	})
 
