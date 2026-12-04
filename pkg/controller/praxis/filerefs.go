@@ -230,36 +230,50 @@ func planProjections(chain, namespace string, refs []praxisv1alpha1.FileReferenc
 	return projections, nil
 }
 
-// mountLayoutKey derives a stable identifier for the set of pod-local
-// paths a proxy's file projections mount, so a change that moves which
-// files land under the filter-chains root can be told apart from one
-// that does not. The config ConfigMap name is suffixed with this key:
-// a mount-changing edit therefore publishes a fresh ConfigMap (and the
-// Deployment rolls to pick it up), while an edit that leaves the mount
-// layout untouched keeps publishing the same name, which Praxis
-// hot-reloads in place.
+// mountLayoutKey derives a stable identifier for the set of pod-local paths a
+// proxy mounts, so a change that moves which paths a pod must mount can be told
+// apart from one that does not. The config ConfigMap name is suffixed with this
+// key: a mount-changing edit therefore publishes a fresh ConfigMap (and the
+// Deployment rolls to pick it up), while an edit that leaves the mount layout
+// untouched keeps publishing the same name, which Praxis hot-reloads in place.
 //
-// TLS mounts are deliberately excluded from the key: they already force
-// a rollout through Listeners in computeStartupRevision, so keying on
-// them here would rename every existing TLS proxy's ConfigMap on
-// upgrade for no behavioral gain.
+// The layout covers two mounts: the file projections, and the policy-documents
+// volume (hasPolicyDocs). The latter matters because a file-less Policy adds no
+// projections yet makes the pod mount the policy-documents volume and the config
+// reference a path under it; keying on its presence keeps the config ConfigMap
+// from being overwritten in place while pods that predate the volume still run
+// and would hot-reload a config_path they do not mount. Individual document
+// edits stay a hot reload: the volume is whole-mounted, so only its presence
+// (not which documents) is part of the key.
 //
-// An empty projection list returns the empty key, so a proxy with no
-// file references — every proxy predating this feature — keeps
-// publishing the historical, unsuffixed ConfigMap name with zero churn.
-// The projections are sorted by (Chain, Kind, Namespace, Source) before
-// hashing, so reordering filter chains in the spec — which does not
-// change the mount layout — does not change the key and does not
-// trigger a spurious rollout. Keys within each projection are already
-// sorted by planProjections.
-func mountLayoutKey(projections []sourceProjection) (string, error) {
-	if len(projections) == 0 {
+// TLS mounts are deliberately excluded: they already force a rollout through
+// Listeners in computeStartupRevision, so keying on them here would rename every
+// existing TLS proxy's ConfigMap on upgrade for no behavioral gain.
+//
+// With no file projections and no policy documents the key is empty, so a proxy
+// with neither — every proxy predating file references — keeps publishing the
+// historical, unsuffixed ConfigMap name with zero churn. A file-only proxy's key
+// is unchanged from before policy documents participated. Projections are sorted
+// by (Chain, Kind, Namespace, Source) before hashing, so reordering filter
+// chains — which does not change the mount layout — does not change the key.
+// Keys within each projection are already sorted by planProjections.
+func mountLayoutKey(projections []sourceProjection, hasPolicyDocs bool) (string, error) {
+	if len(projections) == 0 && !hasPolicyDocs {
 		return "", nil
 	}
 	sorted := slices.Clone(projections)
 	slices.SortFunc(sorted, compareProjections)
+	if hasPolicyDocs {
+		return computeRevision(sorted, policyMountMarker)
+	}
 	return computeRevision(sorted)
 }
+
+// policyMountMarker distinguishes a layout that mounts the policy-documents
+// volume from one that does not. It is folded into the key only when documents
+// are present, so a file-only proxy's key is identical to before the policy
+// mount participated and does not churn on upgrade.
+const policyMountMarker = "policy-documents"
 
 // compareProjections orders projections by (Chain, Kind, Namespace, Source):
 // the identity that fixes a projection's pod-local mount path, and all that

@@ -274,14 +274,15 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return ctrl.Result{}, outcomeServiceFamilyConflict, nil
 	}
 
-	// The config ConfigMap name is keyed on the file-mount layout, not
-	// just the config content: a filter edit that keeps the same set of
-	// mounted files hot-reloads through the existing ConfigMap, but one
-	// that changes which files a pod must mount can only take effect in
-	// a fresh pod, so it must publish under a new name and roll the
-	// Deployment rather than mutate the ConfigMap pods have already
-	// mounted.
-	layoutKey, err := mountLayoutKey(rendered.Projections)
+	// The config ConfigMap name is keyed on the pod's mount layout, not just
+	// the config content: an edit that keeps the same mounts hot-reloads through
+	// the existing ConfigMap, but one that changes which paths a pod must mount
+	// can only take effect in a fresh pod, so it must publish under a new name
+	// and roll the Deployment rather than mutate the ConfigMap pods have already
+	// mounted. The layout covers both file projections and the policy-documents
+	// volume: a file-less Policy adds no projections but still makes the pod
+	// mount that volume and the config reference a path under it.
+	layoutKey, err := mountLayoutKey(rendered.Projections, len(rendered.PolicyDocuments) > 0)
 	if err != nil {
 		return ctrl.Result{}, "", err
 	}
@@ -588,13 +589,13 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 }
 
 // configMapName returns the name the config ConfigMap publishes under.
-// layoutKey is the mount-layout key mountLayoutKey derives from the
-// proxy's planned file projections: empty for a proxy with no file
-// references, preserving the historical "<proxy>-config" name with no
-// churn, or a hash suffix that changes exactly when the pod-local mount
-// layout does, forcing a fresh ConfigMap (and the rollout that follows
-// from publishing a Deployment pointed at a new name) rather than
-// reusing a name whose mounted files a running pod can no longer match.
+// layoutKey is the mount-layout key mountLayoutKey derives from the proxy's
+// planned file projections and whether it mounts policy documents: empty for a
+// proxy that mounts neither, preserving the historical "<proxy>-config" name
+// with no churn, or a hash suffix that changes exactly when the pod-local mount
+// layout does, forcing a fresh ConfigMap (and the rollout that follows from
+// publishing a Deployment pointed at a new name) rather than reusing a name
+// whose mounted paths a running pod can no longer match.
 func configMapName(proxy *praxisv1alpha1.Proxy, layoutKey string) string {
 	base := proxy.Name + "-config"
 	if layoutKey == "" {
@@ -651,15 +652,13 @@ func (r *ProxyReconciler) reconcileConfigMap(ctx context.Context, proxy *praxisv
 }
 
 // policiesConfigMapName returns the name the per-proxy policy-documents
-// ConfigMap publishes under. Like configMapName it is keyed on the mount
-// layout: with no file-referencing policies the layout key is empty and the
-// name is the stable "<proxy>-policies", so a policy document edit updates it
-// in place and hot-reloads. Once a policy document embeds a rewritten file
-// path the layout key is non-empty and the name carries it, so a change that
-// moves which file a pod mounts — a policy's source identity changing — rolls
-// onto a fresh name and the old pods keep reading the document that matches
-// their mounts, rather than hot-reloading a path they do not mount. A pure
-// document edit leaves the layout key unchanged, so it still hot-reloads.
+// ConfigMap publishes under. Like configMapName it carries the mount-layout key
+// (mountLayoutKey). The key is non-empty whenever the proxy mounts any policy
+// documents, so the name moves onto a fresh suffix when the policy-documents
+// volume appears or disappears, or when a policy's file sources change which
+// paths a pod mounts; old pods keep reading the documents that match their
+// mounts rather than hot-reloading a path they do not mount. A pure document
+// edit leaves the key unchanged, so it updates in place and hot-reloads.
 func policiesConfigMapName(proxy *praxisv1alpha1.Proxy, layoutKey string) string {
 	base := proxy.Name + "-policies"
 	if layoutKey == "" {

@@ -1589,11 +1589,11 @@ func TestBuildVolumes_OrderIndependentOfDeclaration(t *testing.T) {
 	sortProjections(projAB)
 	sortProjections(projBA)
 
-	keyAB, err := mountLayoutKey(projAB)
+	keyAB, err := mountLayoutKey(projAB, false)
 	if err != nil {
 		t.Fatalf("mountLayoutKey(AB): %v", err)
 	}
-	keyBA, err := mountLayoutKey(projBA)
+	keyBA, err := mountLayoutKey(projBA, false)
 	if err != nil {
 		t.Fatalf("mountLayoutKey(BA): %v", err)
 	}
@@ -2011,11 +2011,6 @@ func TestReconcileProxy_PolicyDocuments(t *testing.T) {
 			t.Fatalf("reconcile: %v", err)
 		}
 
-		cm := fetchConfigMap(t, cl, "gw-policies")
-		if got := cm.Data["default_guard.yaml"]; got != "kind: guard\nv: 1" {
-			t.Errorf("policies ConfigMap data[%q] = %q, want the policy document", "default_guard.yaml", got)
-		}
-
 		deploy := &appsv1.Deployment{}
 		if err := cl.Get(ctx, key, deploy); err != nil {
 			t.Fatalf("get deployment: %v", err)
@@ -2024,11 +2019,21 @@ func TestReconcileProxy_PolicyDocuments(t *testing.T) {
 		if !ok {
 			t.Fatalf("deployment has no %q volume: %+v", policyVolumeName, deploy.Spec.Template.Spec.Volumes)
 		}
-		if vol.ConfigMap == nil || vol.ConfigMap.Name != "gw-policies" {
-			t.Fatalf("policies volume must whole-mount the policies ConfigMap: %+v", vol.VolumeSource)
+		if vol.ConfigMap == nil {
+			t.Fatalf("policies volume must whole-mount a ConfigMap: %+v", vol.VolumeSource)
+		}
+		// The policies ConfigMap name carries the mount-layout key; a file-less
+		// policy still makes the layout non-empty, so resolve the name from the
+		// volume rather than assuming the historical stable name.
+		if !strings.HasPrefix(vol.ConfigMap.Name, "gw-policies-") {
+			t.Errorf("policies ConfigMap name = %q, want the layout-keyed gw-policies-<key>", vol.ConfigMap.Name)
 		}
 		if vol.ConfigMap.Items != nil {
 			t.Errorf("policies volume must whole-mount (no Items), got %+v", vol.ConfigMap.Items)
+		}
+		cm := fetchConfigMap(t, cl, vol.ConfigMap.Name)
+		if got := cm.Data["default_guard.yaml"]; got != "kind: guard\nv: 1" {
+			t.Errorf("policies ConfigMap data[%q] = %q, want the policy document", "default_guard.yaml", got)
 		}
 		mount, ok := findMount(deploy, policyVolumeName)
 		if !ok {
@@ -2058,6 +2063,11 @@ func TestReconcileProxy_PolicyDocuments(t *testing.T) {
 			t.Fatalf("get deployment: %v", err)
 		}
 		rv1 := deploy1.ResourceVersion
+		vol, ok := findPolicyVolume(deploy1)
+		if !ok || vol.ConfigMap == nil {
+			t.Fatalf("deployment has no policies volume: %+v", deploy1.Spec.Template.Spec.Volumes)
+		}
+		policiesName := vol.ConfigMap.Name
 
 		pol := &praxisv1alpha1.Policy{}
 		if err := cl.Get(ctx, client.ObjectKey{Namespace: "default", Name: "guard"}, pol); err != nil {
@@ -2071,7 +2081,7 @@ func TestReconcileProxy_PolicyDocuments(t *testing.T) {
 			t.Fatalf("reconcile: %v", err)
 		}
 
-		cm := fetchConfigMap(t, cl, "gw-policies")
+		cm := fetchConfigMap(t, cl, policiesName)
 		if got := cm.Data["default_guard.yaml"]; got != "kind: guard\nv: 2" {
 			t.Errorf("policies ConfigMap not updated in place: data = %q", got)
 		}
@@ -2084,51 +2094,84 @@ func TestReconcileProxy_PolicyDocuments(t *testing.T) {
 		}
 	})
 
-	t.Run("removing the policy reference deletes the ConfigMap and volume", func(t *testing.T) {
-		t.Parallel()
-		ctx := context.Background()
-		scheme := proxyTestScheme(t)
-		proxy := policyRefProxy()
-		cl := proxyTestClientBuilder(scheme).
-			WithStatusSubresource(&praxisv1alpha1.Proxy{}).
-			WithObjects(proxy, guardPolicy("kind: guard")).Build()
-		r := &ProxyReconciler{Client: cl, Scheme: scheme}
-		key := client.ObjectKeyFromObject(proxy)
+}
 
-		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
-			t.Fatalf("reconcile: %v", err)
-		}
-		fetchConfigMap(t, cl, "gw-policies") // exists
+// TestReconcileProxy_PolicyDocumentRemovalPrunesAfterRollout covers the removal
+// transition: dropping the last policy removes the policy-documents volume and
+// changes the mount layout, so the layout-keyed ConfigMap becomes an orphan that
+// is pruned only once the rollout removing the volume converges — pods that still
+// mount it keep reading their document until then.
+func TestReconcileProxy_PolicyDocumentRemovalPrunesAfterRollout(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	proxy := policyRefProxy()
+	cl := proxyTestClientBuilder(scheme).
+		WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+		WithObjects(proxy, guardPolicy("kind: guard")).Build()
+	r := &ProxyReconciler{Client: cl, Scheme: scheme}
+	key := client.ObjectKeyFromObject(proxy)
 
-		// Replace the policy reference with an inline filter: no documents.
-		cur := &praxisv1alpha1.Proxy{}
-		if err := cl.Get(ctx, key, cur); err != nil {
-			t.Fatalf("get proxy: %v", err)
-		}
-		cur.Spec.FilterChains[0].Filters = []praxisv1alpha1.FilterEntry{{
-			Name:         "rl",
-			InlineFilter: &praxisv1alpha1.InlineFilter{Type: "rate_limit"},
-		}}
-		if err := cl.Update(ctx, cur); err != nil {
-			t.Fatalf("update proxy: %v", err)
-		}
-		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
-			t.Fatalf("reconcile: %v", err)
-		}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	deploy := &appsv1.Deployment{}
+	if err := cl.Get(ctx, key, deploy); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	vol, ok := findPolicyVolume(deploy)
+	if !ok || vol.ConfigMap == nil {
+		t.Fatalf("deployment has no policies volume: %+v", deploy.Spec.Template.Spec.Volumes)
+	}
+	policiesName := vol.ConfigMap.Name
+	fetchConfigMap(t, cl, policiesName) // exists
 
-		policies := &corev1.ConfigMap{}
-		err := cl.Get(ctx, client.ObjectKey{Namespace: "default", Name: "gw-policies"}, policies)
-		if !apierrors.IsNotFound(err) {
-			t.Errorf("policies ConfigMap must be deleted when no policies remain, got err=%v", err)
+	// Replace the policy reference with an inline filter: no documents.
+	cur := &praxisv1alpha1.Proxy{}
+	if err := cl.Get(ctx, key, cur); err != nil {
+		t.Fatalf("get proxy: %v", err)
+	}
+	cur.Spec.FilterChains[0].Filters = []praxisv1alpha1.FilterEntry{{
+		Name:         "rl",
+		InlineFilter: &praxisv1alpha1.InlineFilter{Type: "rate_limit"},
+	}}
+	if err := cl.Update(ctx, cur); err != nil {
+		t.Fatalf("update proxy: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	// The old ConfigMap is retained until the rollout that removed the volume
+	// converges. Simulate convergence, then reconcile to prune (no Deployment
+	// controller runs against the fake client).
+	rolled := &appsv1.Deployment{}
+	if err := cl.Get(ctx, key, rolled); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	if _, ok := findPolicyVolume(rolled); ok {
+		t.Errorf("policies volume must be removed when no policies remain")
+	}
+	rolled.Status = appsv1.DeploymentStatus{
+		ObservedGeneration: rolled.Generation,
+		Replicas:           1,
+		UpdatedReplicas:    1,
+		AvailableReplicas:  1,
+	}
+	if err := cl.Status().Update(ctx, rolled); err != nil {
+		if err := cl.Update(ctx, rolled); err != nil {
+			t.Fatalf("update deployment status: %v", err)
 		}
-		deploy := &appsv1.Deployment{}
-		if err := cl.Get(ctx, key, deploy); err != nil {
-			t.Fatalf("get deployment: %v", err)
-		}
-		if _, ok := findPolicyVolume(deploy); ok {
-			t.Errorf("policies volume must be removed when no policies remain")
-		}
-	})
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	policies := &corev1.ConfigMap{}
+	err := cl.Get(ctx, client.ObjectKey{Namespace: "default", Name: policiesName}, policies)
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("policies ConfigMap must be deleted after the removal rollout converges, got err=%v", err)
+	}
 }
 
 // TestReconcileProxy_PolicyFiles covers Policy.spec.files reference resolution: a
