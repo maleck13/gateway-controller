@@ -385,7 +385,7 @@ func TestMountLayoutKey(t *testing.T) {
 	t.Run("no projections yields the empty key", func(t *testing.T) {
 		t.Parallel()
 
-		got, err := mountLayoutKey(nil)
+		got, err := mountLayoutKey(nil, false)
 		if err != nil {
 			t.Fatalf("mountLayoutKey() unexpected error: %v", err)
 		}
@@ -406,11 +406,11 @@ func TestMountLayoutKey(t *testing.T) {
 			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds"},
 		}
 
-		keyA, err := mountLayoutKey(projsA)
+		keyA, err := mountLayoutKey(projsA, false)
 		if err != nil {
 			t.Fatalf("mountLayoutKey(a) unexpected error: %v", err)
 		}
-		keyB, err := mountLayoutKey(projsB)
+		keyB, err := mountLayoutKey(projsB, false)
 		if err != nil {
 			t.Fatalf("mountLayoutKey(b) unexpected error: %v", err)
 		}
@@ -429,11 +429,11 @@ func TestMountLayoutKey(t *testing.T) {
 			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "other-creds"},
 		}
 
-		keyA, err := mountLayoutKey(projsA)
+		keyA, err := mountLayoutKey(projsA, false)
 		if err != nil {
 			t.Fatalf("mountLayoutKey(a) unexpected error: %v", err)
 		}
-		keyB, err := mountLayoutKey(projsB)
+		keyB, err := mountLayoutKey(projsB, false)
 		if err != nil {
 			t.Fatalf("mountLayoutKey(b) unexpected error: %v", err)
 		}
@@ -456,11 +456,11 @@ func TestMountLayoutKey(t *testing.T) {
 			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds", Keys: []string{"secret"}},
 		}
 
-		keyA, err := mountLayoutKey(projsA)
+		keyA, err := mountLayoutKey(projsA, false)
 		if err != nil {
 			t.Fatalf("mountLayoutKey(a) unexpected error: %v", err)
 		}
-		keyB, err := mountLayoutKey(projsB)
+		keyB, err := mountLayoutKey(projsB, false)
 		if err != nil {
 			t.Fatalf("mountLayoutKey(b) unexpected error: %v", err)
 		}
@@ -482,16 +482,74 @@ func TestMountLayoutKey(t *testing.T) {
 			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds", WholeSource: true},
 		}
 
-		keyedKey, err := mountLayoutKey(keyed)
+		keyedKey, err := mountLayoutKey(keyed, false)
 		if err != nil {
-			t.Fatalf("mountLayoutKey(keyed) unexpected error: %v", err)
+			t.Fatalf("mountLayoutKey(keyed, false) unexpected error: %v", err)
 		}
-		wholeKey, err := mountLayoutKey(whole)
+		wholeKey, err := mountLayoutKey(whole, false)
 		if err != nil {
-			t.Fatalf("mountLayoutKey(whole) unexpected error: %v", err)
+			t.Fatalf("mountLayoutKey(whole, false) unexpected error: %v", err)
 		}
 		if keyedKey == wholeKey {
 			t.Errorf("mountLayoutKey() = %q for both, want distinct keys for keyed vs whole-source", keyedKey)
+		}
+	})
+
+	// A file-less Policy adds no projections but makes the pod mount the
+	// policy-documents volume, so its presence must give a non-empty key
+	// distinct from the no-mount case; otherwise the config ConfigMap is
+	// overwritten in place while pods that predate the volume still run.
+	t.Run("policy documents present yields a non-empty key with no projections", func(t *testing.T) {
+		t.Parallel()
+
+		got, err := mountLayoutKey(nil, true)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(nil, true) unexpected error: %v", err)
+		}
+		if got == "" {
+			t.Errorf("mountLayoutKey(nil, true) = %q, want non-empty", got)
+		}
+	})
+
+	// Adding or removing the policy-documents mount must change the key for a
+	// given projection set, so the transition rolls onto a fresh ConfigMap name.
+	t.Run("policy-documents presence changes the key", func(t *testing.T) {
+		t.Parallel()
+
+		projs := []sourceProjection{
+			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds"},
+		}
+		without, err := mountLayoutKey(projs, false)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(projs, false) unexpected error: %v", err)
+		}
+		with, err := mountLayoutKey(projs, true)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(projs, true) unexpected error: %v", err)
+		}
+		if without == with {
+			t.Errorf("mountLayoutKey() = %q with and without policy documents, want distinct keys", without)
+		}
+	})
+
+	// A file-only proxy's key must not change now that the policy mount
+	// participates, so existing proxies do not churn their ConfigMap on upgrade.
+	t.Run("file-only key is unaffected by the policy dimension", func(t *testing.T) {
+		t.Parallel()
+
+		projs := []sourceProjection{
+			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds"},
+		}
+		got, err := mountLayoutKey(projs, false)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(projs, false) unexpected error: %v", err)
+		}
+		want, err := computeRevision(projs)
+		if err != nil {
+			t.Fatalf("computeRevision(projs) unexpected error: %v", err)
+		}
+		if got != want {
+			t.Errorf("mountLayoutKey(projs, false) = %q, want %q (unchanged file-only hash)", got, want)
 		}
 	})
 }

@@ -83,6 +83,23 @@ func expectKubernetesServiceFamily(ctx context.Context, family corev1.IPFamily) 
 	return nil
 }
 
+// configCMName returns the config ConfigMap name the proxy's Deployment mounts.
+// The name carries the mount-layout key when the proxy mounts files or policy
+// documents, so a policy-referencing proxy's config ConfigMap is not the
+// historical "<proxy>-config"; resolve it from the volume the Deployment wires.
+func configCMName(ctx context.Context, proxy *praxisv1alpha1.Proxy) (string, error) {
+	deploy := &appsv1.Deployment{}
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), deploy); err != nil {
+		return "", err
+	}
+	for _, v := range deploy.Spec.Template.Spec.Volumes {
+		if v.Name == "praxis-config" && v.ConfigMap != nil {
+			return v.ConfigMap.Name, nil
+		}
+	}
+	return "", fmt.Errorf("deployment %s mounts no praxis-config volume", proxy.Name)
+}
+
 // policyRefEntry returns a filter entry referencing a Policy in the
 // proxy's namespace.
 func policyRefEntry(name string) praxisv1alpha1.FilterEntry {
@@ -1134,9 +1151,14 @@ var _ = Describe("Proxy Controller", func() {
 				gom.Expect(condition).NotTo(BeNil())
 				gom.Expect(condition.Status).To(Equal(metav1.ConditionTrue))
 			}
+			// A policy proxy mounts the policy-documents volume, so the config
+			// ConfigMap name is mount-layout keyed; resolve it from the
+			// Deployment's config volume rather than the historical stable name.
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
 			cm := &corev1.ConfigMap{}
 			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name: proxy.Name + "-config", Namespace: proxy.Namespace,
+				Name: name, Namespace: proxy.Namespace,
 			}, cm)).To(Succeed())
 			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("filter: policy"))
 			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring(
@@ -1165,8 +1187,14 @@ var _ = Describe("Proxy Controller", func() {
 		proxy.Spec.FilterChains[0].Filters[0] = policyRefEntry(policy.Name)
 		createProxy(ctx, proxy)
 
-		configMapKey := types.NamespacedName{Name: proxy.Name + "-config", Namespace: proxy.Namespace}
+		// The config ConfigMap name is mount-layout keyed for a policy proxy;
+		// resolve it from the Deployment. Policy presence is stable across this
+		// test, so the name does not change when the policy's filter config flips.
+		var configMapKey types.NamespacedName
 		Eventually(func(gom Gomega, ctx context.Context) {
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			configMapKey = types.NamespacedName{Name: name, Namespace: proxy.Namespace}
 			cm := &corev1.ConfigMap{}
 			gom.Expect(k8sClient.Get(ctx, configMapKey, cm)).To(Succeed())
 			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("body_access: read_write"))
@@ -1210,7 +1238,10 @@ var _ = Describe("Proxy Controller", func() {
 		proxy.Spec.FilterChains[0].Filters[0] = policyRefEntry(policy.Name)
 		createProxy(ctx, proxy)
 
-		configMapKey := types.NamespacedName{Name: proxy.Name + "-config", Namespace: proxy.Namespace}
+		// The config ConfigMap name is mount-layout keyed for a policy proxy;
+		// resolve it from the Deployment. A later policy deletion fails the render
+		// and publishes nothing, so this keyed ConfigMap persists unchanged.
+		var configMapKey types.NamespacedName
 		var published string
 		Eventually(func(gom Gomega, ctx context.Context) {
 			got := &praxisv1alpha1.Proxy{}
@@ -1219,6 +1250,9 @@ var _ = Describe("Proxy Controller", func() {
 			gom.Expect(condition).NotTo(BeNil())
 			gom.Expect(condition.Status).To(Equal(metav1.ConditionTrue))
 
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			configMapKey = types.NamespacedName{Name: name, Namespace: proxy.Namespace}
 			cm := &corev1.ConfigMap{}
 			gom.Expect(k8sClient.Get(ctx, configMapKey, cm)).To(Succeed())
 			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("body_access: read_write"))
