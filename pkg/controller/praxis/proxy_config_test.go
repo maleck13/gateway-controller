@@ -499,6 +499,51 @@ func TestRenderFilterEntry_InlineFiles(t *testing.T) {
 		}
 	})
 
+	t.Run("errors when config references the chain root but no files are declared", func(t *testing.T) {
+		t.Parallel()
+		entry := &praxisv1alpha1.FilterEntry{
+			Name: "rl",
+			InlineFilter: &praxisv1alpha1.InlineFilter{
+				Type:   "rate_limiter",
+				Config: &runtime.RawExtension{Raw: []byte(`{"dir":"praxis://files"}`)},
+				// No Files declared: the chain-root form has nothing mounted
+				// beneath it, so resolution must fail rather than publish a
+				// config pointing at an unmounted directory (PR #137 item B).
+			},
+		}
+		rendered := &renderedConfig{PolicyDocuments: map[string]string{}, RenderedPolicies: map[types.NamespacedName]renderedPolicy{}}
+		_, err := renderFilterEntry(t.Context(), newRenderReader(t), entry, "default", "main", rendered)
+		if err == nil {
+			t.Fatal("expected error for chain-root reference with no declared files")
+		}
+		if !strings.Contains(err.Error(), "no files") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("resolves the chain root when at least one file is declared", func(t *testing.T) {
+		t.Parallel()
+		entry := &praxisv1alpha1.FilterEntry{
+			Name: "rl",
+			InlineFilter: &praxisv1alpha1.InlineFilter{
+				Type:   "rate_limiter",
+				Config: &runtime.RawExtension{Raw: []byte(`{"dir":"praxis://files"}`)},
+				Files: []praxisv1alpha1.FileReference{{
+					Name:         "overlay",
+					ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "overlay-cm"},
+				}},
+			},
+		}
+		rendered := &renderedConfig{PolicyDocuments: map[string]string{}, RenderedPolicies: map[types.NamespacedName]renderedPolicy{}}
+		filter, err := renderFilterEntry(t.Context(), newRenderReader(t), entry, "default", "main", rendered)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if want := chainFilesRoot("main"); filter["dir"] != want {
+			t.Errorf("dir = %v, want the chain files root %v", filter["dir"], want)
+		}
+	})
+
 }
 
 // projectionFor returns the projection with the given source, for assertion.

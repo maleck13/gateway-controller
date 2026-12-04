@@ -186,6 +186,13 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return ctrl.Result{}, outcomeRenderError, nil
 	}
 
+	// Canonicalise the projection order once so reference resolution, the
+	// mount-layout key, and the rendered volumes all see a stable ordering.
+	// planProjections preserves declaration order, so without this a pure
+	// reordering of file declarations — identical mount layout — would
+	// reorder the pod template's volumes and roll the Deployment for nothing.
+	sortProjections(rendered.Projections)
+
 	// Reference resolution completes before anything is published.
 	// Rendering resolved the policy references — their documents are
 	// part of the rendered config — and the Secrets the Deployment
@@ -503,10 +510,13 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 		}
 	}
 	// File projections resolve against same-namespace Secrets/ConfigMaps.
-	// A keyed projection requires each selected key; a whole-source
-	// projection tolerates missing keys because it mounts the entire
-	// source. Messages name only the kind, source and key — never values —
-	// so an unresolved reference never leaks Secret contents.
+	// Every key a reference explicitly requested (proj.RequiredKeys) must be
+	// present, even when the whole source is mounted — a sibling reference
+	// may mount the whole source while another names a specific key, and
+	// that key is still required. A projection that requests no explicit key
+	// (pure whole-source) has no RequiredKeys and so tolerates any contents.
+	// Messages name only the kind, source and key — never values — so an
+	// unresolved reference never leaks Secret contents.
 	for _, proj := range projections {
 		switch proj.Kind {
 		case sourceKindSecret:
@@ -517,8 +527,8 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 				unresolved = append(unresolved, fmt.Sprintf("filter chain %q: file secret %q not found", proj.Chain, proj.Source))
 			case err != nil:
 				unresolved = append(unresolved, fmt.Sprintf("filter chain %q: get file secret %q: %v", proj.Chain, proj.Source, err))
-			case !proj.WholeSource:
-				for _, key := range proj.Keys {
+			default:
+				for _, key := range proj.RequiredKeys {
 					if _, ok := secret.Data[key]; !ok {
 						unresolved = append(unresolved, fmt.Sprintf("filter chain %q: file secret %q lacks key %q", proj.Chain, proj.Source, key))
 					}
@@ -532,8 +542,8 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 				unresolved = append(unresolved, fmt.Sprintf("filter chain %q: file configmap %q not found", proj.Chain, proj.Source))
 			case err != nil:
 				unresolved = append(unresolved, fmt.Sprintf("filter chain %q: get file configmap %q: %v", proj.Chain, proj.Source, err))
-			case !proj.WholeSource:
-				for _, key := range proj.Keys {
+			default:
+				for _, key := range proj.RequiredKeys {
 					_, inData := cm.Data[key]
 					_, inBinary := cm.BinaryData[key]
 					if !inData && !inBinary {

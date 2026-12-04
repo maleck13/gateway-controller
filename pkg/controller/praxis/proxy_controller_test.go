@@ -914,7 +914,7 @@ func TestResolveReferences(t *testing.T) {
 			name:  "file secret source not found",
 			proxy: guardTestProxy(),
 			projections: []sourceProjection{
-				{Chain: "main", Kind: sourceKindSecret, Namespace: "default", Source: "creds", Keys: []string{"token"}},
+				{Chain: "main", Kind: sourceKindSecret, Namespace: "default", Source: "creds", Keys: []string{"token"}, RequiredKeys: []string{"token"}},
 			},
 			want: []string{`filter chain "main": file secret "creds" not found`},
 		},
@@ -922,7 +922,7 @@ func TestResolveReferences(t *testing.T) {
 			name:  "file secret lacking the selected key",
 			proxy: guardTestProxy(),
 			projections: []sourceProjection{
-				{Chain: "main", Kind: sourceKindSecret, Namespace: "default", Source: "creds", Keys: []string{"token"}},
+				{Chain: "main", Kind: sourceKindSecret, Namespace: "default", Source: "creds", Keys: []string{"token"}, RequiredKeys: []string{"token"}},
 			},
 			objects: []client.Object{certSecret("creds", "other")},
 			want:    []string{`filter chain "main": file secret "creds" lacks key "token"`},
@@ -936,10 +936,34 @@ func TestResolveReferences(t *testing.T) {
 			objects: []client.Object{certSecret("creds", "other")},
 		},
 		{
+			// A sibling keyed reference to the same source records the key
+			// in RequiredKeys even though the whole source is mounted, so
+			// an absent explicit key is still reported (PR #137 finding 2).
+			name:  "whole-source file secret still validates an explicitly required key",
+			proxy: guardTestProxy(),
+			projections: []sourceProjection{
+				{Chain: "main", Kind: sourceKindSecret, Namespace: "default", Source: "creds", WholeSource: true, RequiredKeys: []string{"token"}},
+			},
+			objects: []client.Object{certSecret("creds", "other")},
+			want:    []string{`filter chain "main": file secret "creds" lacks key "token"`},
+		},
+		{
+			name:  "whole-source file configmap still validates an explicitly required key",
+			proxy: guardTestProxy(),
+			projections: []sourceProjection{
+				{Chain: "main", Kind: sourceKindConfigMap, Namespace: "default", Source: "cm1", WholeSource: true, RequiredKeys: []string{"overlay"}},
+			},
+			objects: []client.Object{&corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "cm1", Namespace: "default"},
+				Data:       map[string]string{"other": "x"},
+			}},
+			want: []string{`filter chain "main": file configmap "cm1" lacks key "overlay"`},
+		},
+		{
 			name:  "complete file secret resolves",
 			proxy: guardTestProxy(),
 			projections: []sourceProjection{
-				{Chain: "main", Kind: sourceKindSecret, Namespace: "default", Source: "creds", Keys: []string{"token"}},
+				{Chain: "main", Kind: sourceKindSecret, Namespace: "default", Source: "creds", Keys: []string{"token"}, RequiredKeys: []string{"token"}},
 			},
 			objects: []client.Object{certSecret("creds", "token")},
 		},
@@ -947,7 +971,7 @@ func TestResolveReferences(t *testing.T) {
 			name:  "file configmap lacking the selected key",
 			proxy: guardTestProxy(),
 			projections: []sourceProjection{
-				{Chain: "main", Kind: sourceKindConfigMap, Namespace: "default", Source: "cm1", Keys: []string{"overlay"}},
+				{Chain: "main", Kind: sourceKindConfigMap, Namespace: "default", Source: "cm1", Keys: []string{"overlay"}, RequiredKeys: []string{"overlay"}},
 			},
 			objects: []client.Object{&corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: "cm1", Namespace: "default"},
@@ -959,7 +983,7 @@ func TestResolveReferences(t *testing.T) {
 			name:  "file configmap key in binaryData resolves",
 			proxy: guardTestProxy(),
 			projections: []sourceProjection{
-				{Chain: "main", Kind: sourceKindConfigMap, Namespace: "default", Source: "cm1", Keys: []string{"cert"}},
+				{Chain: "main", Kind: sourceKindConfigMap, Namespace: "default", Source: "cm1", Keys: []string{"cert"}, RequiredKeys: []string{"cert"}},
 			},
 			objects: []client.Object{&corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: "cm1", Namespace: "default"},
@@ -1537,6 +1561,56 @@ func TestBuildVolumes_Projections(t *testing.T) {
 	}
 }
 
+// TestBuildVolumes_OrderIndependentOfDeclaration pins that reversing two
+// otherwise-identical file declarations does not change the pod template's
+// volume/mount ordering: planProjections canonicalises the order, so the
+// layout key stays equal AND the rendered volumes match, avoiding a
+// spurious Deployment rollout (PR #137 finding 4).
+func TestBuildVolumes_OrderIndependentOfDeclaration(t *testing.T) {
+	t.Parallel()
+
+	proxy := guardTestProxy()
+	refsAB := []praxisv1alpha1.FileReference{
+		{Name: "a", SecretRef: &praxisv1alpha1.FileSourceRef{Name: "sa"}},
+		{Name: "b", SecretRef: &praxisv1alpha1.FileSourceRef{Name: "sb"}},
+	}
+	refsBA := []praxisv1alpha1.FileReference{refsAB[1], refsAB[0]}
+
+	projAB, err := planProjections("main", "default", refsAB)
+	if err != nil {
+		t.Fatalf("planProjections(AB): %v", err)
+	}
+	projBA, err := planProjections("main", "default", refsBA)
+	if err != nil {
+		t.Fatalf("planProjections(BA): %v", err)
+	}
+	// Reconcile canonicalises the projection order before rendering volumes;
+	// mirror that here so the test exercises the shipped path.
+	sortProjections(projAB)
+	sortProjections(projBA)
+
+	keyAB, err := mountLayoutKey(projAB)
+	if err != nil {
+		t.Fatalf("mountLayoutKey(AB): %v", err)
+	}
+	keyBA, err := mountLayoutKey(projBA)
+	if err != nil {
+		t.Fatalf("mountLayoutKey(BA): %v", err)
+	}
+	if keyAB != keyBA {
+		t.Fatalf("layout keys differ across declaration order: %q vs %q", keyAB, keyBA)
+	}
+
+	volAB, mntAB := buildVolumes(proxy, "gw-config", projAB)
+	volBA, mntBA := buildVolumes(proxy, "gw-config", projBA)
+	if !reflect.DeepEqual(volAB, volBA) {
+		t.Errorf("volumes differ across declaration order:\n AB=%+v\n BA=%+v", volAB, volBA)
+	}
+	if !reflect.DeepEqual(mntAB, mntBA) {
+		t.Errorf("mounts differ across declaration order:\n AB=%+v\n BA=%+v", mntAB, mntBA)
+	}
+}
+
 // TestReconcileProxy_ConfigMapNaming pins the mount-layout-keyed naming
 // contract: a proxy with no file references keeps publishing the
 // historical "<proxy>-config" name (zero churn for every proxy
@@ -1698,5 +1772,179 @@ func TestReconcileProxy_OrphanConfigMapPrune(t *testing.T) {
 	}
 	if maps.Items[0].Name == "gw-config" {
 		t.Errorf("the pruned survivor must be the keyed ConfigMap, not the stale historical name")
+	}
+}
+
+// configVolumeCMName returns the ConfigMap the Deployment's config volume
+// references, failing if the config volume is absent.
+func configVolumeCMName(t *testing.T, d *appsv1.Deployment) string {
+	t.Helper()
+	for _, vol := range d.Spec.Template.Spec.Volumes {
+		if vol.Name == configVolumeName && vol.ConfigMap != nil {
+			return vol.ConfigMap.Name
+		}
+	}
+	t.Fatalf("deployment has no config volume: %+v", d.Spec.Template.Spec.Volumes)
+	return ""
+}
+
+// TestReconcileProxy_FileRefKeyEditRenamesConfigMap guards the layout-key
+// invariant end to end: editing only the KEY a file reference selects changes
+// the mounted file set, so the config ConfigMap must be renamed (keyed differs)
+// and the Deployment rewritten — not hot-reloaded in place (PR #137 item A).
+func TestReconcileProxy_FileRefKeyEditRenamesConfigMap(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	proxy := guardTestProxy()
+	tokenKey := "token"
+	proxy.Spec.FilterChains[0].Filters[0].InlineFilter.Files = []praxisv1alpha1.FileReference{{
+		Name:      "creds",
+		SecretRef: &praxisv1alpha1.FileSourceRef{Name: "api-creds", Key: &tokenKey},
+	}}
+	// Back it with a Secret holding both keys so resolution passes before
+	// and after the edit; only the selected key changes.
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "api-creds", Namespace: "default"},
+		Data:       map[string][]byte{"token": []byte("a"), "secret": []byte("b")},
+	}
+	cl := proxyTestClientBuilder(scheme).
+		WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+		WithObjects(proxy, secret).Build()
+	r := &ProxyReconciler{Client: cl, Scheme: scheme}
+	key := client.ObjectKeyFromObject(proxy)
+	reconcile := func() {
+		t.Helper()
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("reconcile proxy: %v", err)
+		}
+	}
+
+	reconcile()
+	deploy1 := &appsv1.Deployment{}
+	if err := cl.Get(ctx, key, deploy1); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	name1 := configVolumeCMName(t, deploy1)
+	rv1 := deploy1.ResourceVersion
+
+	cur := &praxisv1alpha1.Proxy{}
+	if err := cl.Get(ctx, key, cur); err != nil {
+		t.Fatalf("get proxy: %v", err)
+	}
+	secretKey := "secret"
+	cur.Spec.FilterChains[0].Filters[0].InlineFilter.Files[0].SecretRef.Key = &secretKey
+	if err := cl.Update(ctx, cur); err != nil {
+		t.Fatalf("update proxy: %v", err)
+	}
+	reconcile()
+
+	deploy2 := &appsv1.Deployment{}
+	if err := cl.Get(ctx, key, deploy2); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	name2 := configVolumeCMName(t, deploy2)
+
+	if name1 == name2 {
+		t.Errorf("editing the file ref key must rename the config ConfigMap, both are %q", name1)
+	}
+	if deploy2.ResourceVersion == rv1 {
+		t.Errorf("editing the file ref key must rewrite the Deployment, resourceVersion unchanged at %q", rv1)
+	}
+}
+
+// TestReconcileProxy_RemovingFileRefsRestoresHistoricalName guards that
+// dropping every file reference returns the config ConfigMap to the historical
+// "<proxy>-config" name and prunes the keyed revision once the rollout
+// converges (PR #137 item A).
+func TestReconcileProxy_RemovingFileRefsRestoresHistoricalName(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	proxy := guardTestProxy()
+	tokenKey := "token"
+	proxy.Spec.FilterChains[0].Filters[0].InlineFilter.Files = []praxisv1alpha1.FileReference{{
+		Name:      "creds",
+		SecretRef: &praxisv1alpha1.FileSourceRef{Name: "api-creds", Key: &tokenKey},
+	}}
+	cl := proxyTestClientBuilder(scheme).
+		WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+		WithObjects(proxy, fileRefSecret()).Build()
+	r := &ProxyReconciler{Client: cl, Scheme: scheme}
+	key := client.ObjectKeyFromObject(proxy)
+	reconcile := func() {
+		t.Helper()
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("reconcile proxy: %v", err)
+		}
+	}
+
+	reconcile()
+	deploy := &appsv1.Deployment{}
+	if err := cl.Get(ctx, key, deploy); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	keyedName := configVolumeCMName(t, deploy)
+	if keyedName == "gw-config" {
+		t.Fatalf("a file reference must key the ConfigMap name, got the historical %q", keyedName)
+	}
+
+	// Remove every file reference: the mount layout empties, so the config
+	// returns to the historical name.
+	cur := &praxisv1alpha1.Proxy{}
+	if err := cl.Get(ctx, key, cur); err != nil {
+		t.Fatalf("get proxy: %v", err)
+	}
+	cur.Spec.FilterChains[0].Filters[0].InlineFilter.Files = nil
+	if err := cl.Update(ctx, cur); err != nil {
+		t.Fatalf("update proxy: %v", err)
+	}
+	reconcile()
+
+	fetchConfigMap(t, cl, "gw-config") // historical name republished
+	if err := cl.Get(ctx, key, deploy); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	if got := configVolumeCMName(t, deploy); got != "gw-config" {
+		t.Errorf("deployment config volume = %q, want the historical %q", got, "gw-config")
+	}
+
+	// The keyed revision is an orphan now, but kept until the rollout that
+	// moved pods onto the historical name has converged.
+	var maps corev1.ConfigMapList
+	if err := cl.List(ctx, &maps, client.InNamespace("default")); err != nil {
+		t.Fatalf("list configmaps: %v", err)
+	}
+	if len(maps.Items) != 2 {
+		t.Fatalf("got %d ConfigMaps before rollout converges, want 2 (historical + keyed orphan): %+v", len(maps.Items), maps.Items)
+	}
+
+	// Simulate rollout convergence, as TestReconcileProxy_OrphanConfigMapPrune does.
+	if err := cl.Get(ctx, key, deploy); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	deploy.Status = appsv1.DeploymentStatus{
+		ObservedGeneration: deploy.Generation,
+		Replicas:           1,
+		UpdatedReplicas:    1,
+		AvailableReplicas:  1,
+	}
+	if err := cl.Status().Update(ctx, deploy); err != nil {
+		if err := cl.Update(ctx, deploy); err != nil {
+			t.Fatalf("update deployment status: %v", err)
+		}
+	}
+	reconcile()
+
+	if err := cl.List(ctx, &maps, client.InNamespace("default")); err != nil {
+		t.Fatalf("list configmaps: %v", err)
+	}
+	if len(maps.Items) != 1 {
+		t.Fatalf("got %d ConfigMaps after rollout converges, want 1 (keyed orphan pruned): %+v", len(maps.Items), maps.Items)
+	}
+	if maps.Items[0].Name != "gw-config" {
+		t.Errorf("the survivor must be the historical name, got %q", maps.Items[0].Name)
 	}
 }

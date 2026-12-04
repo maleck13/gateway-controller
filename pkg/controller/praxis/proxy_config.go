@@ -541,6 +541,15 @@ func inlineFileResolver(chain, namespace string, files []praxisv1alpha1.FileRefe
 	}
 	return func(name string, isRoot bool) (string, error) {
 		if isRoot {
+			// The chain-root form is only meaningful as the ancestor of the
+			// per-source mounts. With no declared files nothing is mounted
+			// beneath it, so resolving it to a path would publish a config
+			// pointing at an unmounted directory that reference resolution
+			// has no projection to gate on. Fail instead, surfacing a render
+			// error in status rather than a pod that cannot start.
+			if len(byName) == 0 {
+				return "", fmt.Errorf("config references the chain files root %q but filter chain %q declares no files", "praxis://files", chain)
+			}
 			return chainFilesRoot(chain), nil
 		}
 		ref, ok := byName[name]
