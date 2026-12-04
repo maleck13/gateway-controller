@@ -1969,10 +1969,11 @@ func guardPolicy(document string) *praxisv1alpha1.Policy {
 	}
 }
 
-// findVolume returns the named volume from a Deployment pod template.
-func findVolume(d *appsv1.Deployment, name string) (corev1.Volume, bool) {
+// findPolicyVolume returns the policy-documents volume from a Deployment pod
+// template.
+func findPolicyVolume(d *appsv1.Deployment) (corev1.Volume, bool) {
 	for _, v := range d.Spec.Template.Spec.Volumes {
-		if v.Name == name {
+		if v.Name == policyVolumeName {
 			return v, true
 		}
 	}
@@ -2019,7 +2020,7 @@ func TestReconcileProxy_PolicyDocuments(t *testing.T) {
 		if err := cl.Get(ctx, key, deploy); err != nil {
 			t.Fatalf("get deployment: %v", err)
 		}
-		vol, ok := findVolume(deploy, policyVolumeName)
+		vol, ok := findPolicyVolume(deploy)
 		if !ok {
 			t.Fatalf("deployment has no %q volume: %+v", policyVolumeName, deploy.Spec.Template.Spec.Volumes)
 		}
@@ -2124,8 +2125,219 @@ func TestReconcileProxy_PolicyDocuments(t *testing.T) {
 		if err := cl.Get(ctx, key, deploy); err != nil {
 			t.Fatalf("get deployment: %v", err)
 		}
-		if _, ok := findVolume(deploy, policyVolumeName); ok {
+		if _, ok := findPolicyVolume(deploy); ok {
 			t.Errorf("policies volume must be removed when no policies remain")
 		}
 	})
+}
+
+// TestReconcileProxy_PolicyFiles covers Task 1E-ii reference resolution: a
+// Policy that declares spec.files has those sources resolved in status like an
+// inline filter's, and a cross-namespace Policy declaring files is reported
+// unresolved in M1 (its files would need an M2 copy into the proxy namespace).
+func TestReconcileProxy_PolicyFiles(t *testing.T) {
+	t.Parallel()
+
+	policyDoc := "engine_settings:\n  key_file: praxis://files/keys\n"
+
+	filesPolicy := func(namespace string) *praxisv1alpha1.Policy {
+		return &praxisv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "guard"},
+			Spec: praxisv1alpha1.PolicySpec{
+				Document: policyDoc,
+				Files: []praxisv1alpha1.FileReference{{
+					Name:         "keys",
+					ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "api-keys"},
+				}},
+			},
+		}
+	}
+
+	t.Run("a missing policy file source is unresolved, then resolves", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		scheme := proxyTestScheme(t)
+		proxy := policyRefProxy()
+		cl := proxyTestClientBuilder(scheme).
+			WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+			WithObjects(proxy, filesPolicy("default")).Build()
+		r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+		key := client.ObjectKeyFromObject(proxy)
+
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		got := &praxisv1alpha1.Proxy{}
+		if err := cl.Get(ctx, key, got); err != nil {
+			t.Fatalf("get proxy: %v", err)
+		}
+		resolved := apimeta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeResolvedRefs)
+		if resolved == nil || resolved.Status != metav1.ConditionFalse || resolved.Reason != "UnresolvedRefs" {
+			t.Fatalf("ResolvedRefs = %+v, want False/UnresolvedRefs while the policy file source is missing", resolved)
+		}
+		if !strings.Contains(resolved.Message, `configmap "api-keys" not found`) {
+			t.Errorf("ResolvedRefs message %q does not name the missing policy file source", resolved.Message)
+		}
+
+		// Creating the source lets the next reconcile resolve and publish the
+		// rewritten document.
+		src := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "api-keys", Namespace: "default"},
+			Data:       map[string]string{"api-keys.json": "{}"},
+		}
+		if err := cl.Create(ctx, src); err != nil {
+			t.Fatalf("create source configmap: %v", err)
+		}
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("reconcile after source appears: %v", err)
+		}
+		got = &praxisv1alpha1.Proxy{}
+		if err := cl.Get(ctx, key, got); err != nil {
+			t.Fatalf("get proxy after source appears: %v", err)
+		}
+		resolved = apimeta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeResolvedRefs)
+		if resolved == nil || resolved.Status != metav1.ConditionTrue {
+			t.Fatalf("ResolvedRefs = %+v, want True after the policy file source appears", resolved)
+		}
+		// A file-referencing policy's documents ConfigMap is layout-keyed; read
+		// its name from the Deployment's policy volume rather than assuming the
+		// stable name.
+		deploy := &appsv1.Deployment{}
+		if err := cl.Get(ctx, key, deploy); err != nil {
+			t.Fatalf("get deployment: %v", err)
+		}
+		vol, ok := findPolicyVolume(deploy)
+		if !ok || vol.ConfigMap == nil {
+			t.Fatalf("expected a policy volume projecting from a ConfigMap, got %+v", deploy.Spec.Template.Spec.Volumes)
+		}
+		if vol.ConfigMap.Name == "gw-policies" {
+			t.Errorf("a file-referencing policy's ConfigMap must be layout-keyed, got the stable name %q", vol.ConfigMap.Name)
+		}
+		policies := &corev1.ConfigMap{}
+		if err := cl.Get(ctx, client.ObjectKey{Namespace: "default", Name: vol.ConfigMap.Name}, policies); err != nil {
+			t.Fatalf("get policies ConfigMap: %v", err)
+		}
+		doc := policies.Data["main_default_guard.yaml"]
+		wantPath, err := filePath("main", "default", "api-keys", nil)
+		if err != nil {
+			t.Fatalf("filePath: %v", err)
+		}
+		if !strings.Contains(doc, wantPath) {
+			t.Errorf("published policy document %q does not contain the resolved file path %q", doc, wantPath)
+		}
+	})
+
+	t.Run("a cross-namespace policy declaring files is unresolved in M1", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		scheme := proxyTestScheme(t)
+		proxy := policyRefProxy()
+		proxy.Spec.FilterChains[0].Filters[0].Ref.Namespace = "other-ns"
+		cl := proxyTestClientBuilder(scheme).
+			WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+			WithObjects(proxy, filesPolicy("other-ns")).Build()
+		r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+		key := client.ObjectKeyFromObject(proxy)
+
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		got := &praxisv1alpha1.Proxy{}
+		if err := cl.Get(ctx, key, got); err != nil {
+			t.Fatalf("get proxy: %v", err)
+		}
+		resolved := apimeta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeResolvedRefs)
+		if resolved == nil || resolved.Status != metav1.ConditionFalse || resolved.Reason != "UnresolvedRefs" {
+			t.Fatalf("ResolvedRefs = %+v, want False/UnresolvedRefs for a cross-namespace policy with files", resolved)
+		}
+		if !strings.Contains(resolved.Message, "other-ns/guard") ||
+			!strings.Contains(resolved.Message, "cross-namespace") {
+			t.Errorf("ResolvedRefs message %q should name the cross-namespace policy and the constraint", resolved.Message)
+		}
+	})
+}
+
+// TestReconcileProxy_PolicyDocumentRevisionIsolation covers Task 1E-ii revision
+// isolation: a file-referencing policy's documents ConfigMap is layout-keyed, so
+// a change to the policy's file source identity rolls onto a fresh name (old
+// pods keep the document matching their mounts) while a pure document edit
+// reuses the name and hot-reloads in place.
+func TestReconcileProxy_PolicyDocumentRevisionIsolation(t *testing.T) {
+	t.Parallel()
+
+	policyDoc := "engine_settings:\n  key_file: praxis://files/keys\n"
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	proxy := policyRefProxy()
+	policy := &praxisv1alpha1.Policy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "guard"},
+		Spec: praxisv1alpha1.PolicySpec{
+			Document: policyDoc,
+			Files: []praxisv1alpha1.FileReference{{
+				Name: "keys", ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "creds-v1"},
+			}},
+		},
+	}
+	cl := proxyTestClientBuilder(scheme).
+		WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+		WithObjects(proxy, policy,
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "creds-v1", Namespace: "default"}},
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "creds-v2", Namespace: "default"}}).
+		Build()
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	key := client.ObjectKeyFromObject(proxy)
+
+	policyCMName := func(t *testing.T) string {
+		t.Helper()
+		deploy := &appsv1.Deployment{}
+		if err := cl.Get(ctx, key, deploy); err != nil {
+			t.Fatalf("get deployment: %v", err)
+		}
+		vol, ok := findPolicyVolume(deploy)
+		if !ok || vol.ConfigMap == nil {
+			t.Fatalf("expected a policy volume, got %+v", deploy.Spec.Template.Spec.Volumes)
+		}
+		return vol.ConfigMap.Name
+	}
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("reconcile (v1): %v", err)
+	}
+	nameV1 := policyCMName(t)
+
+	// The policy's file source identity changes: the published document now
+	// points at creds-v2, so it must roll onto a new ConfigMap name rather
+	// than hot-reload a path the old pods do not mount (revision isolation).
+	cur := &praxisv1alpha1.Policy{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(policy), cur); err != nil {
+		t.Fatalf("get policy: %v", err)
+	}
+	cur.Spec.Files[0].ConfigMapRef.Name = "creds-v2"
+	if err := cl.Update(ctx, cur); err != nil {
+		t.Fatalf("update policy source: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("reconcile (v2): %v", err)
+	}
+	nameV2 := policyCMName(t)
+	if nameV2 == nameV1 {
+		t.Fatalf("a file-source identity change must roll onto a new policy ConfigMap name; stayed %q", nameV1)
+	}
+
+	// A pure document edit leaves the mount layout unchanged, so it reuses
+	// the same ConfigMap name and hot-reloads in place.
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(policy), cur); err != nil {
+		t.Fatalf("get policy before document edit: %v", err)
+	}
+	cur.Spec.Document = policyDoc + "# edited\n"
+	if err := cl.Update(ctx, cur); err != nil {
+		t.Fatalf("update policy document: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("reconcile (doc edit): %v", err)
+	}
+	if got := policyCMName(t); got != nameV2 {
+		t.Errorf("a pure document edit must reuse the policy ConfigMap name %q, got %q", nameV2, got)
+	}
 }

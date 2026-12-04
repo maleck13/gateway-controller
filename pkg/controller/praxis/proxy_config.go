@@ -315,10 +315,58 @@ type renderedConfig struct {
 	RenderedPolicies map[types.NamespacedName]renderedPolicy
 
 	// Projections holds the file and ConfigMap/Secret projections the
-	// render planned from every inline filter's declared files, one per
-	// distinct source per chain. Publishing and mounting them is owned
-	// by separate tasks that build on this collection.
+	// render planned from every inline filter's declared files and every
+	// same-namespace Policy's declared files, one per distinct source per
+	// chain. Publishing and mounting them is owned by separate tasks that
+	// build on this collection.
 	Projections []sourceProjection
+
+	// UnresolvedRefs holds references the render itself determined cannot
+	// resolve in M1, as opposed to a missing object (which resolveReferences
+	// reports). A cross-namespace Policy that declares spec.files is the only
+	// case today: its files would need an M2 copy into the proxy namespace, so
+	// the render reports it here and reconcile folds it into ResolvedRefs=false
+	// rather than mounting a file that does not exist.
+	UnresolvedRefs []string
+
+	// policyDocs caches each Policy the render consumed, keyed by its identity
+	// AND consuming chain, so a Policy referenced by more than one filter entry
+	// in the same chain is resolved, rewritten, and projected exactly once. The
+	// chain is part of the key because a file-referencing Policy's document and
+	// projections are chain-specific (its file URIs resolve under the chain's
+	// own root): a Policy shared by two chains must render once per chain, not
+	// reuse the first chain's paths. It is internal render bookkeeping, not
+	// consumed downstream.
+	policyDocs map[policyRenderKey]policyRender
+
+	// chainPolicyFiles accumulates the file references each same-namespace
+	// Policy contributes to a chain, keyed by chain name, so a chain's inline
+	// and policy file requirements are planned together in one planProjections
+	// call. Merging them is what makes dedup and the Secret/ConfigMap collision
+	// check span the whole chain rather than treating policy and inline sources
+	// as independent (which would project one shared source twice and build a
+	// Deployment with duplicate volumes). It is internal render bookkeeping.
+	chainPolicyFiles map[string][]praxisv1alpha1.FileReference
+}
+
+// policyRenderKey identifies a cached policyRender by the Policy's identity and
+// the chain consuming it. File-referencing Policies render per chain, so the
+// chain is part of the identity; file-less Policies render identically for every
+// chain and simply reuse the same document under their flat path.
+type policyRenderKey struct {
+	nn    types.NamespacedName
+	chain string
+}
+
+// policyRender is one Policy as a render resolved it: the document the
+// controller publishes (file URIs rewritten when the Policy declares files),
+// the path the policy filter reads it from (flat per-proxy for a file-less
+// Policy, per-chain for a file-referencing one), and the source object for its
+// filter options and ProgrammedBy bookkeeping.
+type policyRender struct {
+	policy   *praxisv1alpha1.Policy
+	path     string
+	document string
 }
 
 // renderedPolicy is the state of one Policy as a render consumed it.
@@ -337,6 +385,8 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, spec *praxisv1
 	rendered := &renderedConfig{
 		PolicyDocuments:  map[string]string{},
 		RenderedPolicies: map[types.NamespacedName]renderedPolicy{},
+		policyDocs:       map[policyRenderKey]policyRender{},
+		chainPolicyFiles: map[string][]praxisv1alpha1.FileReference{},
 	}
 
 	if spec.Admin != nil {
@@ -381,14 +431,6 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, spec *praxisv1
 	if len(spec.FilterChains) > 0 {
 		cfg.FilterChains = make([]nativeChain, 0, len(spec.FilterChains))
 		for _, chain := range spec.FilterChains {
-			// Plan file projections once for the whole chain: every inline
-			// filter's declared files share one per-chain projection tree, so
-			// the Secret/ConfigMap collision check and key-union must span the
-			// chain, not a single filter's files list. Runs before the filters
-			// so a cross-filter collision aborts before any URI is rewritten.
-			if err := planChainProjections(&chain, namespace, rendered); err != nil {
-				return nil, fmt.Errorf("chain %q: %w", chain.Name, err)
-			}
 			nc := nativeChain{
 				Name:       chain.Name,
 				Conditions: renderRequestConditions(chain.Conditions),
@@ -400,6 +442,16 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, spec *praxisv1
 					return nil, fmt.Errorf("chain %q filter %q: %w", chain.Name, entry.Name, err)
 				}
 				nc.Filters = append(nc.Filters, f)
+			}
+			// Plan file projections once for the whole chain, after its filters
+			// have rendered: a chain's inline files and the same-namespace Policy
+			// files its filters accumulated are planned together, so dedup and
+			// the Secret/ConfigMap collision check span the whole chain. Planning
+			// per-filter instead would project a source shared by an inline
+			// filter and a policy twice and build a Deployment with duplicate
+			// volumes.
+			if err := planChainProjections(&chain, namespace, rendered); err != nil {
+				return nil, fmt.Errorf("chain %q: %w", chain.Name, err)
 			}
 			cfg.FilterChains = append(cfg.FilterChains, nc)
 		}
@@ -465,6 +517,10 @@ func planChainProjections(chain *praxisv1alpha1.ProxyFilterChain, namespace stri
 			files = append(files, inline.Files...)
 		}
 	}
+	// Same-namespace Policy files renderFilterEntry accumulated for this chain
+	// join the inline files so one planProjections call merges every source
+	// requirement the chain mounts.
+	files = append(files, rendered.chainPolicyFiles[chain.Name]...)
 	if len(files) == 0 {
 		return nil
 	}
@@ -502,19 +558,18 @@ func renderFilterEntry(ctx context.Context, reader client.Reader, entry *praxisv
 			maps.Copy(filter, configMap)
 		}
 	case isPolicyRef(entry.Ref):
-		policy, err := resolvePolicy(ctx, reader, entry.Ref, namespace)
+		pr, err := renderPolicy(ctx, reader, entry.Ref, namespace, chain, rendered)
 		if err != nil {
 			return nil, err
 		}
-		path := policyConfigPath(refNamespace(entry.Ref, namespace), entry.Ref.Name)
 		filter["filter"] = policyFilterType
-		filter["config_path"] = path
-		applyPolicyFilterConfig(filter, policy.Spec.Filter)
-		rendered.PolicyDocuments[path] = policy.Spec.Document
+		filter["config_path"] = pr.path
+		applyPolicyFilterConfig(filter, pr.policy.Spec.Filter)
+		rendered.PolicyDocuments[pr.path] = pr.document
 		rendered.RenderedPolicies[types.NamespacedName{
 			Namespace: refNamespace(entry.Ref, namespace),
 			Name:      entry.Ref.Name,
-		}] = renderedPolicy{Generation: policy.Generation, UID: policy.UID}
+		}] = renderedPolicy{Generation: pr.policy.Generation, UID: pr.policy.UID}
 	default:
 		return nil, fmt.Errorf("unsupported filter: neither inline nor policy reference")
 	}
@@ -625,6 +680,119 @@ func rewriteFileURIValue(value any, resolve func(name string, isRoot bool) (stri
 	}
 }
 
+// renderPolicy resolves, rewrites, and projects the Policy a filter entry
+// references, caching the result per (Policy, chain) so a Policy referenced by
+// more than one filter entry in the same chain is handled exactly once. The
+// returned policyRender carries the document the controller publishes, the path
+// the policy filter reads it from, and the source Policy.
+//
+// How the document is handled depends on the Policy's declared files:
+//
+//   - No files: the document must not reference the praxis file scheme at all —
+//     such a URI could not resolve to a mounted path — so it is validated and,
+//     if clean, published verbatim under the flat per-proxy path. The validation
+//     holds even when spec.files is empty, so removing the declarations while
+//     leaving a URI in the document is a render error, not a silently-unresolved
+//     publication.
+//   - Same-namespace files: the document's file URIs resolve under this chain's
+//     mount root, so the document is rewritten and keyed/pathed per chain. A
+//     Policy shared by two chains therefore publishes one document per chain,
+//     each pointing at its own chain's files, and projects its sources into each
+//     consuming chain rather than only the first.
+//   - Cross-namespace files: unsupported in M1 (they would need an M2 copy into
+//     the proxy namespace), so the render records an unresolved reference and
+//     leaves the document unrewritten rather than mounting a file that does not
+//     exist.
+func renderPolicy(
+	ctx context.Context,
+	reader client.Reader,
+	ref *praxisv1alpha1.FilterReference,
+	namespace, chain string,
+	rendered *renderedConfig,
+) (policyRender, error) {
+	policyNS := refNamespace(ref, namespace)
+	cacheKey := policyRenderKey{nn: types.NamespacedName{Namespace: policyNS, Name: ref.Name}, chain: chain}
+	if pr, ok := rendered.policyDocs[cacheKey]; ok {
+		return pr, nil
+	}
+
+	policy, err := resolvePolicy(ctx, reader, ref, namespace)
+	if err != nil {
+		return policyRender{}, err
+	}
+	pr := policyRender{
+		policy:   policy,
+		path:     policyConfigPath(policyNS, ref.Name),
+		document: policy.Spec.Document,
+	}
+
+	switch {
+	case len(policy.Spec.Files) == 0:
+		if err := validatePolicyDocumentFileURIs(policy, chain, namespace); err != nil {
+			return policyRender{}, err
+		}
+	case policyNS != namespace:
+		rendered.UnresolvedRefs = append(rendered.UnresolvedRefs, fmt.Sprintf(
+			"filter chain %q: policy %s/%s declares files but is cross-namespace; "+
+				"cross-namespace policy files are not supported in M1", chain, policyNS, ref.Name))
+	default:
+		// The document resolves against this chain's mount root, so it is keyed
+		// and pathed per chain. The Policy's sources are accumulated for the
+		// chain, not projected here, so planChainProjections merges them with the
+		// chain's inline files in one pass (dedup + collision check span the
+		// whole chain).
+		pr.path = policyConfigPathForChain(chain, policyNS, ref.Name)
+		if rendered.chainPolicyFiles == nil {
+			rendered.chainPolicyFiles = map[string][]praxisv1alpha1.FileReference{}
+		}
+		rendered.chainPolicyFiles[chain] = append(rendered.chainPolicyFiles[chain], policy.Spec.Files...)
+		pr.document, err = rewritePolicyDocument(policy, chain, namespace)
+		if err != nil {
+			return policyRender{}, err
+		}
+	}
+
+	if rendered.policyDocs == nil {
+		rendered.policyDocs = map[policyRenderKey]policyRender{}
+	}
+	rendered.policyDocs[cacheKey] = pr
+	return pr, nil
+}
+
+// validatePolicyDocumentFileURIs fails when a Policy that declares no files still
+// references the praxis file scheme in its document. With no declarations such a
+// URI cannot resolve to a mounted path, so it must surface as a render error
+// rather than be published verbatim for the runtime to choke on. A document with
+// no file URIs validates cleanly and is published unchanged.
+func validatePolicyDocumentFileURIs(policy *praxisv1alpha1.Policy, chain, namespace string) error {
+	// rewritePolicyDocument resolves every file URI against the Policy's declared
+	// files; with none declared, any URI returns an error. The rewritten document
+	// is discarded — a file-less Policy's document is published verbatim.
+	_, err := rewritePolicyDocument(policy, chain, namespace)
+	return err
+}
+
+// rewritePolicyDocument parses a Policy's document, rewrites every praxis://
+// file URI in it against the Policy's declared files, and re-marshals it. The
+// Policy's stored spec.document is never mutated — only the returned copy the
+// controller publishes.
+func rewritePolicyDocument(policy *praxisv1alpha1.Policy, chain, namespace string) (string, error) {
+	var doc any
+	if err := yaml.Unmarshal([]byte(policy.Spec.Document), &doc); err != nil {
+		return "", fmt.Errorf("parse policy %s/%s document: %w", namespace, policy.Name, err)
+	}
+	resolve := inlineFileResolver(chain, namespace, policy.Spec.Files)
+	rewritten, err := rewriteFileURIValue(doc, resolve)
+	if err != nil {
+		return "", fmt.Errorf("policy %s/%s document: %w", namespace, policy.Name, err)
+	}
+	out, err := yaml.Marshal(rewritten)
+	if err != nil {
+		return "", fmt.Errorf("marshal policy %s/%s document: %w", namespace, policy.Name, err)
+	}
+	return string(out), nil
+}
+
 // resolvePolicy fetches the Policy a filter entry references. The
 // reference's namespace defaults to the proxy's own namespace.
 func resolvePolicy(ctx context.Context, reader client.Reader, ref *praxisv1alpha1.FilterReference, namespace string) (*praxisv1alpha1.Policy, error) {
@@ -652,6 +820,22 @@ func policyConfigPath(namespace, name string) string {
 // cannot contain "_", so the separator is unambiguous.
 func policyDocumentKey(namespace, name string) string {
 	return fmt.Sprintf("%s_%s.yaml", namespace, name)
+}
+
+// policyConfigPathForChain is policyConfigPath for a file-referencing Policy:
+// its document resolves against the consuming chain's mount root, so the path
+// (and thus the document key and the config_path the filter reads) includes the
+// chain. A Policy shared by two chains publishes a distinct document per chain.
+func policyConfigPathForChain(chain, namespace, name string) string {
+	return policyMountPath + "/" + policyDocumentKeyForChain(chain, namespace, name)
+}
+
+// policyDocumentKeyForChain returns the per-chain ConfigMap key (and mounted
+// filename) a file-referencing Policy's document is published under. Chain,
+// namespace and name are joined with "_"; all three are DNS-1123 labels and
+// cannot contain "_", so the separator is unambiguous.
+func policyDocumentKeyForChain(chain, namespace, name string) string {
+	return fmt.Sprintf("%s_%s_%s.yaml", chain, namespace, name)
 }
 
 // applyPolicyFilterConfig copies the Policy's typed filter options into

@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
@@ -134,7 +135,195 @@ var _ = Describe("Proxy file references", func() {
 				gom.Expect(config.Data["config.yaml"]).NotTo(ContainSubstring("praxis://files/creds"))
 			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
 		})
+
+	It("rolls the Proxy only when the file mount layout changes, not on content edits",
+		SpecTimeout(12*time.Minute), func(ctx context.Context) {
+			image := os.Getenv("PRAXIS_E2E_IMAGE")
+			Expect(image).NotTo(BeEmpty(), "set PRAXIS_E2E_IMAGE to a verified Praxis runtime image available to the cluster")
+
+			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "proxy-files-lifecycle-e2e-"}}
+			Expect(k8sClient.Create(ctx, namespace)).To(Succeed())
+			DeferCleanup(func(ctx context.Context) error {
+				if CurrentSpecReport().Failed() {
+					dumpProxyDiagnostics(ctx, namespace.Name)
+				}
+				return client.IgnoreNotFound(k8sClient.Delete(ctx, namespace))
+			})
+
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "api-creds", Namespace: namespace.Name},
+				Data:       map[string][]byte{"token": []byte("s3cr3t")},
+			}
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+
+			tokenKey := "token"
+			proxy := &praxisv1alpha1.Proxy{
+				ObjectMeta: metav1.ObjectMeta{Name: "files", Namespace: namespace.Name},
+				Spec: praxisv1alpha1.ProxySpec{
+					Image: image, Replicas: new(int32(1)),
+					Listeners: []praxisv1alpha1.Listener{{
+						Name: "http", Port: proxyInitialPort, FilterChains: []string{"main"},
+					}},
+					FilterChains: []praxisv1alpha1.ProxyFilterChain{{
+						Name: "main",
+						Filters: []praxisv1alpha1.FilterEntry{{
+							Name: "response",
+							InlineFilter: &praxisv1alpha1.InlineFilter{
+								Type:   "static_response",
+								Config: staticResponseFileConfig(200, "praxis://files/creds"),
+								Files: []praxisv1alpha1.FileReference{{
+									Name:      "creds",
+									SecretRef: &praxisv1alpha1.FileSourceRef{Name: "api-creds", Key: &tokenKey},
+								}},
+							},
+						}},
+					}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, proxy)).To(Succeed())
+			objKey := client.ObjectKeyFromObject(proxy)
+
+			sourceDir := fmt.Sprintf("/var/run/praxis/filter-chains/main/files/%s/api-creds", namespace.Name)
+			keyedFile := sourceDir + "/token"
+
+			var baselineConfigName string
+			var baselinePods map[types.UID]bool
+			By("waiting for the created Proxy to resolve and mount the keyed reference")
+			Eventually(func(gom Gomega, ctx context.Context) {
+				expectRuntimeReady(gom, ctx, objKey)
+				updated := &praxisv1alpha1.Proxy{}
+				gom.Expect(k8sClient.Get(ctx, objKey, updated)).To(Succeed())
+				resolved := meta.FindStatusCondition(updated.Status.Conditions, praxisv1alpha1.ConditionTypeResolvedRefs)
+				gom.Expect(resolved).NotTo(BeNil())
+				gom.Expect(resolved.Status).To(Equal(metav1.ConditionTrue))
+
+				deployment := &appsv1.Deployment{}
+				gom.Expect(k8sClient.Get(ctx, objKey, deployment)).To(Succeed())
+				baselineConfigName = configVolumeConfigMapName(deployment)
+				gom.Expect(baselineConfigName).NotTo(BeEmpty())
+
+				config := &corev1.ConfigMap{}
+				cmKey := client.ObjectKey{Namespace: namespace.Name, Name: baselineConfigName}
+				gom.Expect(k8sClient.Get(ctx, cmKey, config)).To(Succeed())
+				gom.Expect(config.Data["config.yaml"]).To(ContainSubstring(keyedFile))
+
+				var err error
+				baselinePods, err = proxyPodUIDs(ctx, namespace.Name)
+				gom.Expect(err).NotTo(HaveOccurred())
+				gom.Expect(baselinePods).To(HaveLen(1))
+			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("rotating the Secret content and editing a non-mount filter field")
+			current := &corev1.Secret{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace.Name, Name: "api-creds"}, current)).To(Succeed())
+			current.Data["token"] = []byte("r0tated")
+			Expect(k8sClient.Update(ctx, current)).To(Succeed())
+			updateProxy(ctx, objKey, func(spec *praxisv1alpha1.ProxySpec) {
+				spec.FilterChains[0].Filters[0].InlineFilter.Config = staticResponseFileConfig(418, "praxis://files/creds")
+			})
+
+			By("observing the controller republish in place without changing the mount layout")
+			Eventually(func(gom Gomega, ctx context.Context) {
+				deployment := &appsv1.Deployment{}
+				gom.Expect(k8sClient.Get(ctx, objKey, deployment)).To(Succeed())
+				gom.Expect(configVolumeConfigMapName(deployment)).To(Equal(baselineConfigName))
+				config := &corev1.ConfigMap{}
+				cmKey := client.ObjectKey{Namespace: namespace.Name, Name: baselineConfigName}
+				gom.Expect(k8sClient.Get(ctx, cmKey, config)).To(Succeed())
+				gom.Expect(config.Data["config.yaml"]).To(ContainSubstring("418"))
+			}).WithContext(ctx).WithTimeout(proxyReloadTimeout).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("confirming no rollout followed the content edits")
+			Consistently(func(gom Gomega, ctx context.Context) {
+				pods, err := proxyPodUIDs(ctx, namespace.Name)
+				gom.Expect(err).NotTo(HaveOccurred())
+				gom.Expect(pods).To(Equal(baselinePods))
+				deployment := &appsv1.Deployment{}
+				gom.Expect(k8sClient.Get(ctx, objKey, deployment)).To(Succeed())
+				gom.Expect(configVolumeConfigMapName(deployment)).To(Equal(baselineConfigName))
+			}).WithContext(ctx).WithTimeout(30 * time.Second).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("switching the reference from a single key to the whole source (a mount-layout change)")
+			updateProxy(ctx, objKey, func(spec *praxisv1alpha1.ProxySpec) {
+				spec.FilterChains[0].Filters[0].InlineFilter.Files[0].SecretRef.Key = nil
+			})
+
+			By("waiting for a rollout onto a new revision that mounts the whole source")
+			Eventually(func(gom Gomega, ctx context.Context) {
+				expectRuntimeReady(gom, ctx, objKey)
+				deployment := &appsv1.Deployment{}
+				gom.Expect(k8sClient.Get(ctx, objKey, deployment)).To(Succeed())
+
+				newConfigName := configVolumeConfigMapName(deployment)
+				gom.Expect(newConfigName).NotTo(BeEmpty())
+				gom.Expect(newConfigName).NotTo(Equal(baselineConfigName),
+					"a mount-layout change must roll onto a new config revision")
+
+				// The source still mounts at the same chain path, now as the
+				// whole source: the rewritten reference resolves to the
+				// directory, not the single-key file.
+				var mount *corev1.VolumeMount
+				for i := range deployment.Spec.Template.Spec.Containers[0].VolumeMounts {
+					m := &deployment.Spec.Template.Spec.Containers[0].VolumeMounts[i]
+					if m.MountPath == sourceDir {
+						mount = m
+					}
+				}
+				gom.Expect(mount).NotTo(BeNil(), "expected the source mounted at %q", sourceDir)
+
+				var vol *corev1.Volume
+				for i := range deployment.Spec.Template.Spec.Volumes {
+					v := &deployment.Spec.Template.Spec.Volumes[i]
+					if v.Name == mount.Name {
+						vol = v
+					}
+				}
+				gom.Expect(vol).NotTo(BeNil())
+				gom.Expect(vol.Secret).NotTo(BeNil())
+				gom.Expect(vol.Secret.Items).To(BeNil(), "whole-source projection must not select individual keys")
+
+				config := &corev1.ConfigMap{}
+				cmKey := client.ObjectKey{Namespace: namespace.Name, Name: newConfigName}
+				gom.Expect(k8sClient.Get(ctx, cmKey, config)).To(Succeed())
+				gom.Expect(config.Data["config.yaml"]).To(ContainSubstring(sourceDir))
+				gom.Expect(config.Data["config.yaml"]).NotTo(ContainSubstring(keyedFile))
+
+				// The baseline pod was replaced: the surviving pod is a fresh one.
+				pods, err := proxyPodUIDs(ctx, namespace.Name)
+				gom.Expect(err).NotTo(HaveOccurred())
+				gom.Expect(pods).To(HaveLen(1))
+				for uid := range pods {
+					gom.Expect(baselinePods).NotTo(HaveKey(uid), "expected a rolled pod, found a surviving baseline pod")
+				}
+			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
+		})
 })
+
+// staticResponseFileConfig builds a static_response filter config carrying a
+// praxis://files URI in the response body. The URI is a valid string value the
+// controller rewrites to the mounted path; the status lets a test observe an
+// in-place configuration edit.
+func staticResponseFileConfig(status int, uri string) *runtime.RawExtension {
+	GinkgoHelper()
+	raw, err := json.Marshal(map[string]any{"status": status, "body": uri})
+	Expect(err).NotTo(HaveOccurred())
+	return &runtime.RawExtension{Raw: raw}
+}
+
+// proxyPodUIDs returns the set of live Proxy pod UIDs in a namespace. A rollout
+// replaces the set; an in-place content or configuration edit leaves it
+// unchanged, so comparing sets distinguishes the two update paths.
+func proxyPodUIDs(ctx context.Context, namespace string) (map[types.UID]bool, error) {
+	restarts, err := proxyPodRestarts(ctx, namespace)
+	if err != nil {
+		return nil, err
+	}
+	uids := make(map[types.UID]bool, len(restarts))
+	for uid := range restarts {
+		uids[uid] = true
+	}
+	return uids, nil
+}
 
 // configVolumeConfigMapName returns the ConfigMap name the Deployment's config
 // volume references. The name is mount-layout-keyed when file references exist,

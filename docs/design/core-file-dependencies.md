@@ -324,10 +324,91 @@ type. Source-content changes alone do not trigger a rollout. Filters control
 when they reread files; applying an update may require a configuration reload
 or Pod restart.
 
-### File updates and removal
+### Mounts, file layout and file updates
 
-Content changes and mount changes follow different flows. These flows apply to
-both source types and to their managed copies.
+A running Proxy Pod receives every file as a read-only mount. Three kinds of
+content arrive, each in its own volume:
+
+- **Native configuration** — the rendered Praxis config.
+- **Rendered Policy documents** — one rendered copy per referenced Policy per
+  consuming chain, with its `praxis://files` URIs already resolved to paths.
+- **File sources** — the referenced Secrets and ConfigMaps themselves, mounted
+  directly (a same-namespace source) or through a managed copy (a cross-namespace
+  Policy source).
+
+```mermaid
+flowchart LR
+    subgraph sources["Cluster objects"]
+        cfg["Native configuration"]
+        pol["Rendered Policy documents"]
+        src["Secret / ConfigMap sources"]
+    end
+
+    subgraph pod["Proxy Pod (read-only mounts)"]
+        m1["/etc/praxis/config"]
+        m2["/var/run/praxis/filter-chains/&lt;chain&gt;/policies/..."]
+        m3["/var/run/praxis/filter-chains/&lt;chain&gt;/files/..."]
+    end
+
+    cfg --> m1
+    pol --> m2
+    src --> m3
+
+    m2 -. "document path points at" .-> m3
+```
+
+A rendered Policy document does not contain the file; it contains the path to the
+file source mounted alongside it. The runtime reads the document, then follows
+that path to the mounted source.
+
+#### File layout in a chain
+
+Each filter chain has its own file root. Sources sit under it keyed by their
+original namespace and name, so two chains never share a layout:
+
+```text
+/var/run/praxis/filter-chains/<chain>/
+├── files/
+│   └── <namespace>/
+│       └── <source-name>/
+│           └── <key>
+└── policies/
+    └── <policy-namespace>/
+        └── <policy-name>.yaml
+```
+
+#### How updates are applied
+
+Two kinds of change follow two different flows. The distinction is whether the
+set of mounts changes — not whether the bytes change. Both flows apply to source
+Secrets and ConfigMaps and to their managed copies.
+
+```mermaid
+flowchart TD
+    start["A referenced source or configuration changes"] --> q{"Does the mount layout change?<br/>(a source added, removed, renamed,<br/>or different keys selected)"}
+
+    q -- "No: content only" --> c1["Same mounts, same paths"]
+    c1 --> c2["Source data or document text updated in place"]
+    c2 --> c3["Kubernetes refreshes the projected files on existing Pods"]
+    c3 --> c4["No rollout. The runtime applies the change<br/>on its next reload, if it rereads files"]
+
+    q -- "Yes: layout change" --> r1["New configuration revision prepared<br/>(previous revision left intact)"]
+    r1 --> r2["Pods rolled: new Pods mount the new layout,<br/>old Pods keep the old one until replaced"]
+    r2 --> r3["Each Pod's documents always match the mounts it has"]
+```
+
+**Content-only changes** — rotating a credential, or editing a Policy document
+that still fits its existing mounts — update in place with no rollout. Whether
+the change takes effect immediately depends on whether the filter rereads its
+files; the controller guarantees only that the updated content reaches the Pod.
+
+**Layout changes** — adding, removing or renaming a source, or selecting
+different keys — produce a new configuration revision and a rollout. This keeps
+every Pod's documents consistent with the sources it actually mounts: a Pod is
+never handed a document that points at a file it has not been given.
+
+The six flows below cover these cases in detail, including failure, recovery and
+cleanup.
 
 #### 1. Create a Proxy
 
@@ -467,7 +548,7 @@ and [Secret volume updates](https://kubernetes.io/docs/concepts/configuration/se
 ## Acceptance criteria
 
 Unit tests, envtest integration tests and e2e tests must collectively validate
-the six numbered scenarios in [File updates and removal](#file-updates-and-removal),
+the six numbered scenarios in [Mounts, file layout and file updates](#mounts-file-layout-and-file-updates),
 including their defined failure, recovery and cleanup behaviour. E2E tests must
 verify file consumption and the stated update and rollout behaviour in a running
 Proxy.
