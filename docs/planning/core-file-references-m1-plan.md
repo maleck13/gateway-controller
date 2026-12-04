@@ -233,7 +233,7 @@ func buildVolumes(proxy *Proxy, projections []sourceProjection) ([]corev1.Volume
 
 - [x] **Step 6 — Write e2e** (`test/e2e/proxy_files_test.go`): Secret + Proxy whose inline filter references it; asserts the resolved path is in the mounted config and the file is readable in the Praxis container.
 
-- [ ] **Step 7 — Run e2e, verify pass:** `make test-e2e` (kind). *Not yet run — needs a kind cluster.*
+- [x] **Step 7 — Run e2e, verify pass:** `make test-e2e` (kind).
 
 - [x] **Step 8 — Commit:** split as agreed — (1D-a) render rewrite + projection *(committed `38e5678`)*, (1D-b) layout-keyed naming + prune + volumes + status + e2e *(pending commit, 2 commits)*.
 
@@ -319,9 +319,33 @@ Closes the gap where `PolicyDocuments` are rendered then discarded.
 
 ---
 
+## Task 1G — Operator usage documentation
+
+Document how an operator declares and references files, so the shipped M1
+feature is usable without reading the source. Covers inline filters and, once
+1E lands, Policy references.
+
+**Files:**
+- Add: `docs/usage/file-references.md` (operator guide)
+- Modify: `README.md` (link the guide from the feature list / docs index)
+
+**Interfaces — Consumes:** the `files` field (1A), `praxis://files/<name>` and bare `praxis://files` URIs (1B), the `ResolvedRefs` condition (1D), Policy `spec.files` (1E-ii).
+
+- [ ] **Step 1 — Write the guide:**
+  - the `files` field: `name`, `secretRef`/`configMapRef`, optional `key`.
+  - `praxis://files/<name>` (single source) and bare `praxis://files` (chain root) URI forms, where each resolves on disk (`/var/run/praxis/filter-chains/<chain>/files/<ns>/<source>[/<key>]`), and that the bare root requires at least one declared file in the chain.
+  - **same-namespace rule** for M1 (Policy cross-namespace copy is M2, out of scope); for Policy refs, note the file lives in the Policy's namespace.
+  - reading `ResolvedRefs` to confirm resolution; what a `false` condition means (missing source/key).
+  - a complete worked example: Secret + Proxy with an inline filter referencing it; and a Policy `spec.files` example once 1E-ii lands.
+- [ ] **Step 2 — Link from `README.md`.**
+- [ ] **Step 3 — Verify** examples against actual field names/CEL and the URI grammar (`parseFileURI`); no invented fields.
+- [ ] **Step 4 — Commit:** `docs: add operator guide for file references`
+
+---
+
 ## Self-review notes
 
-- **Coverage:** 1A types/validation; 1B resolution; 1C config revision isolation; 1D inline mount+status+e2e; 1E-i policy publication (gap close); 1E-ii policy files; 1F watch/retry. All M1 spec sections map to a task.
+- **Coverage:** 1A types/validation; 1B resolution; 1C config revision isolation; 1D inline mount+status+e2e; 1E-i policy publication (gap close); 1E-ii policy files; 1F watch/retry; 1G operator usage docs. All M1 spec sections map to a task.
 - **Type consistency:** `sourceProjection`, `parseFileURI`, `planProjections(chain, namespace, refs)`, `rewriteFileURIs`, `mountLayoutRevision`, `buildVolumes(proxy, projections)` used consistently 1B→1C→1D→1E.
 - **Deferred (not M1):** cross-namespace copies, revision GC/reuse semantics, reload refinements, reference-removal rollout (M2/M3). The revision-isolation *core* is in M1 (1C).
 - **LOC watch:** 1D (inline mount) is the largest; split plan noted at its commit step.

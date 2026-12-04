@@ -1777,14 +1777,14 @@ func TestReconcileProxy_OrphanConfigMapPrune(t *testing.T) {
 
 // configVolumeCMName returns the ConfigMap the Deployment's config volume
 // references, failing if the config volume is absent.
-func configVolumeCMName(t *testing.T, d *appsv1.Deployment) string {
+func configVolumeCMName(t *testing.T, deployment *appsv1.Deployment) string {
 	t.Helper()
-	for _, vol := range d.Spec.Template.Spec.Volumes {
+	for _, vol := range deployment.Spec.Template.Spec.Volumes {
 		if vol.Name == configVolumeName && vol.ConfigMap != nil {
 			return vol.ConfigMap.Name
 		}
 	}
-	t.Fatalf("deployment has no config volume: %+v", d.Spec.Template.Spec.Volumes)
+	t.Fatalf("deployment has no config volume: %+v", deployment.Spec.Template.Spec.Volumes)
 	return ""
 }
 

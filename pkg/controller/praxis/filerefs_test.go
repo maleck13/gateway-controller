@@ -1,6 +1,7 @@
 package praxis
 
 import (
+	"slices"
 	"testing"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
@@ -284,12 +285,12 @@ func TestPlanProjections(t *testing.T) {
 		if want := "/var/run/praxis/filter-chains/inference/files/grid-demo/creds"; proj.Path != want {
 			t.Errorf("Path = %q, want %q", proj.Path, want)
 		}
-		if want := []string{"a", "b"}; !equalStrSlices(proj.Keys, want) {
+		if want := []string{"a", "b"}; !slices.Equal(proj.Keys, want) {
 			t.Errorf("Keys = %v, want %v", proj.Keys, want)
 		}
 		// A keyed (non-whole-source) projection carries the same keys in
 		// RequiredKeys, since every selected key is also required present.
-		if want := []string{"a", "b"}; !equalStrSlices(proj.RequiredKeys, want) {
+		if want := []string{"a", "b"}; !slices.Equal(proj.RequiredKeys, want) {
 			t.Errorf("RequiredKeys = %v, want %v", proj.RequiredKeys, want)
 		}
 	})
@@ -324,7 +325,7 @@ func TestPlanProjections(t *testing.T) {
 		}
 		// The keyed sibling's key survives in RequiredKeys even though the
 		// whole source is mounted, so resolution still validates it.
-		if want := []string{"a"}; !equalStrSlices(proj.RequiredKeys, want) {
+		if want := []string{"a"}; !slices.Equal(proj.RequiredKeys, want) {
 			t.Errorf("RequiredKeys = %v, want %v", proj.RequiredKeys, want)
 		}
 	})
@@ -493,16 +494,4 @@ func TestMountLayoutKey(t *testing.T) {
 			t.Errorf("mountLayoutKey() = %q for both, want distinct keys for keyed vs whole-source", keyedKey)
 		}
 	})
-}
-
-func equalStrSlices(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }

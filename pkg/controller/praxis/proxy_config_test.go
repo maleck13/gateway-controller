@@ -3,6 +3,7 @@ package praxis
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -631,7 +632,7 @@ func TestRenderProxyConfig_ChainProjections(t *testing.T) {
 		if !ok || len(got.Projections) != 1 {
 			t.Fatalf("expected one projection for creds, got %+v", got.Projections)
 		}
-		if proj.WholeSource || !equalStrSlices(proj.Keys, []string{"a", "b"}) {
+		if proj.WholeSource || !slices.Equal(proj.Keys, []string{"a", "b"}) {
 			t.Errorf("expected sorted deduped keys [a b], got %+v", proj)
 		}
 	})
