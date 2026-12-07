@@ -2,6 +2,7 @@ package praxis
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -576,7 +577,7 @@ func inlineFileResolver(chain, namespace string, files []praxisv1alpha1.FileRefe
 			// has no projection to gate on. Fail instead, surfacing a render
 			// error in status rather than a pod that cannot start.
 			if len(byName) == 0 {
-				return "", fmt.Errorf("config references the chain files root %q but filter chain %q declares no files", "praxis://files", chain)
+				return "", fmt.Errorf("config references the chain files root %q but this filter or policy declares no files", "praxis://files")
 			}
 			return chainFilesRoot(chain), nil
 		}
@@ -694,7 +695,7 @@ func renderPolicy(
 
 	switch {
 	case len(policy.Spec.Files) == 0:
-		if err := validatePolicyDocumentFileURIs(policy, chain, namespace); err != nil {
+		if err := validatePolicyDocumentFileURIs(policy, chain); err != nil {
 			return policyRender{}, err
 		}
 	case policyNS != namespace:
@@ -711,7 +712,7 @@ func renderPolicy(
 			rendered.chainPolicyFiles = map[string][]praxisv1alpha1.FileReference{}
 		}
 		rendered.chainPolicyFiles[chain] = append(rendered.chainPolicyFiles[chain], policy.Spec.Files...)
-		pr.document, err = rewritePolicyDocument(policy, chain, namespace)
+		pr.document, err = rewritePolicyDocument(policy, chain)
 		if err != nil {
 			return policyRender{}, err
 		}
@@ -728,10 +729,10 @@ func renderPolicy(
 // references the praxis file scheme: with no declarations such a URI cannot
 // resolve, so it must surface as a render error rather than be published
 // verbatim. A document with no file URIs validates cleanly.
-func validatePolicyDocumentFileURIs(policy *praxisv1alpha1.Policy, chain, namespace string) error {
+func validatePolicyDocumentFileURIs(policy *praxisv1alpha1.Policy, chain string) error {
 	// With no declared files, any URI rewrite returns an error; the rewritten
 	// document is discarded (a file-less Policy is published verbatim).
-	_, err := rewritePolicyDocument(policy, chain, namespace)
+	_, err := rewritePolicyDocument(policy, chain)
 	return err
 }
 
@@ -739,19 +740,19 @@ func validatePolicyDocumentFileURIs(policy *praxisv1alpha1.Policy, chain, namesp
 // file URI in it against the Policy's declared files, and re-marshals it. The
 // Policy's stored spec.document is never mutated — only the returned copy the
 // controller publishes.
-func rewritePolicyDocument(policy *praxisv1alpha1.Policy, chain, namespace string) (string, error) {
+func rewritePolicyDocument(policy *praxisv1alpha1.Policy, chain string) (string, error) {
 	var doc any
 	if err := yaml.Unmarshal([]byte(policy.Spec.Document), &doc); err != nil {
-		return "", fmt.Errorf("parse policy %s/%s document: %w", namespace, policy.Name, err)
+		return "", fmt.Errorf("parse policy %s/%s document: %w", policy.Namespace, policy.Name, err)
 	}
-	resolve := inlineFileResolver(chain, namespace, policy.Spec.Files)
+	resolve := inlineFileResolver(chain, policy.Namespace, policy.Spec.Files)
 	rewritten, err := rewriteFileURIValue(doc, resolve)
 	if err != nil {
-		return "", fmt.Errorf("policy %s/%s document: %w", namespace, policy.Name, err)
+		return "", fmt.Errorf("policy %s/%s document: %w", policy.Namespace, policy.Name, err)
 	}
 	out, err := yaml.Marshal(rewritten)
 	if err != nil {
-		return "", fmt.Errorf("marshal policy %s/%s document: %w", namespace, policy.Name, err)
+		return "", fmt.Errorf("marshal policy %s/%s document: %w", policy.Namespace, policy.Name, err)
 	}
 	return string(out), nil
 }
@@ -779,10 +780,11 @@ func policyConfigPath(namespace, name string) string {
 
 // policyDocumentKey returns the ConfigMap key (and mounted filename) a
 // policy's document is published under. ConfigMap keys cannot contain "/",
-// so namespace and name are joined with "_"; namespaces are DNS labels and
-// cannot contain "_", so the separator is unambiguous.
+// so namespace and name are joined with "_". Namespaces are DNS labels;
+// Policy names are DNS subdomains up to 253 characters. Neither contains
+// "_", so the separator is unambiguous. Oversized keys receive a hash suffix.
 func policyDocumentKey(namespace, name string) string {
-	return fmt.Sprintf("%s_%s.yaml", namespace, name)
+	return boundedPolicyDocumentKey(fmt.Sprintf("%s_%s.yaml", namespace, name))
 }
 
 // policyConfigPathForChain is policyConfigPath for a file-referencing Policy:
@@ -795,10 +797,23 @@ func policyConfigPathForChain(chain, namespace, name string) string {
 
 // policyDocumentKeyForChain returns the per-chain ConfigMap key (and mounted
 // filename) a file-referencing Policy's document is published under. Chain,
-// namespace and name are joined with "_"; all three are DNS-1123 labels and
-// cannot contain "_", so the separator is unambiguous.
+// namespace and name are joined with "_". Chain and namespace are DNS labels;
+// Policy names are DNS subdomains. None contains "_", so the separator is
+// unambiguous. Oversized keys receive a hash suffix.
 func policyDocumentKeyForChain(chain, namespace, name string) string {
-	return fmt.Sprintf("%s_%s_%s.yaml", chain, namespace, name)
+	return boundedPolicyDocumentKey(fmt.Sprintf("%s_%s_%s.yaml", chain, namespace, name))
+}
+
+// boundedPolicyDocumentKey preserves short filenames and bounds longer ones to
+// Kubernetes' 253-byte ConfigMap key limit. The full key is hashed so names
+// differing beyond the retained prefix still produce distinct filenames.
+func boundedPolicyDocumentKey(key string) string {
+	const maxKeyLength = 253
+	if len(key) <= maxKeyLength {
+		return key
+	}
+	suffix := fmt.Sprintf("_%x.yaml", sha256.Sum256([]byte(key)))
+	return key[:maxKeyLength-len(suffix)] + suffix
 }
 
 // applyPolicyFilterConfig copies the Policy's typed filter options into
