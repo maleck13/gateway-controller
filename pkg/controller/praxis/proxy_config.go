@@ -307,9 +307,14 @@ type renderedConfig struct {
 	// ResolvedRefs=false rather than mounting a file that does not exist.
 	UnresolvedRefs []string
 
-	// policyDocs caches each Policy the render consumed, keyed by identity AND
+	// policySnapshots retains one immutable source object per Policy identity
+	// for this render. Every consuming chain uses the same generation and UID;
+	// a later render reads a fresh snapshot.
+	policySnapshots map[types.NamespacedName]*praxisv1alpha1.Policy
+
+	// policyDocs caches each Policy document, keyed by identity AND
 	// consuming chain, so a Policy used by several filter entries in one chain is
-	// resolved, rewritten, and projected once. The chain is part of the key
+	// rewritten and projected once. The chain is part of the key
 	// because a file-referencing Policy's document and projections are
 	// chain-specific (its URIs resolve under the chain's own root), so a shared
 	// Policy renders once per chain rather than reusing the first chain's paths.
@@ -361,6 +366,7 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, spec *praxisv1
 	rendered := &renderedConfig{
 		PolicyDocuments:  map[string]string{},
 		RenderedPolicies: map[types.NamespacedName]renderedPolicy{},
+		policySnapshots:  map[types.NamespacedName]*praxisv1alpha1.Policy{},
 		policyDocs:       map[policyRenderKey]policyRender{},
 		chainPolicyFiles: map[string][]praxisv1alpha1.FileReference{},
 	}
@@ -654,9 +660,10 @@ func rewriteFileURIValue(value any, resolve func(name string, isRoot bool) (stri
 }
 
 // renderPolicy resolves, rewrites, and projects the Policy a filter entry
-// references, caching per (Policy, chain) so a Policy used by several entries in
-// one chain is handled once. The returned policyRender carries the document to
-// publish, the path the filter reads it from, and the source Policy.
+// references. Source snapshots are shared per Policy for this render; rendered
+// documents are cached per (Policy, chain) so repeated entries within a chain
+// are handled once. The returned policyRender carries the document to publish,
+// the path the filter reads it from, and the immutable source Policy.
 //
 // Document handling depends on the Policy's declared files:
 //
@@ -683,9 +690,17 @@ func renderPolicy(
 		return pr, nil
 	}
 
-	policy, err := resolvePolicy(ctx, reader, ref, namespace)
-	if err != nil {
-		return policyRender{}, err
+	policy := rendered.policySnapshots[cacheKey.nn]
+	var err error
+	if policy == nil {
+		policy, err = resolvePolicy(ctx, reader, ref, namespace)
+		if err != nil {
+			return policyRender{}, err
+		}
+		if rendered.policySnapshots == nil {
+			rendered.policySnapshots = map[types.NamespacedName]*praxisv1alpha1.Policy{}
+		}
+		rendered.policySnapshots[cacheKey.nn] = policy
 	}
 	pr := policyRender{
 		policy:   policy,

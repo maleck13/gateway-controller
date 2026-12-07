@@ -45,6 +45,14 @@ var _ = Describe("Policy document cache scoping", func() {
 			before := foreign.DeepCopy()
 			createProxy(ctx, proxy)
 			waitForCache(ctx, proxy)
+			// Let the manager publish the native config first so the direct
+			// reconcile cannot race its initial ConfigMap creation.
+			Eventually(func(gom Gomega) {
+				config := &corev1.ConfigMap{}
+				key := client.ObjectKey{Namespace: proxy.Namespace, Name: proxy.Name + "-config-" + suffix}
+				gom.Expect(k8sClient.Get(ctx, key, config)).To(Succeed())
+				gom.Expect(metav1.IsControlledBy(config, proxy)).To(BeTrue())
+			}).WithTimeout(proxyReconcileTimeout).Should(Succeed())
 			err := reconcilePolicyProxy(ctx, proxy)
 			Expect(apierrors.IsConflict(err)).To(BeTrue(), "collision must report an ownership conflict: %v", err)
 			Expect(err.Error()).To(ContainSubstring("refusing to adopt or overwrite"))

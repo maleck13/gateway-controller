@@ -264,9 +264,13 @@ the provider path becomes
 `/var/run/praxis/filter-chains/inference/files/security/consumer-keys/keys.yaml`.
 The source Secret is in `security`, even if the Proxy is in another namespace.
 
-The stored document retains its URIs. Each consuming chain gets a rendered copy
-with its own resolved paths. Repeated uses of the same Policy within a chain
-share that copy.
+The stored document retains its URIs. Resolve each Policy identity
+(namespace/name) once per render and reuse that snapshot for every consuming
+chain's document, filter options and file projections. Record the generation
+and UID from that same snapshot in `RenderedPolicies` for publication
+bookkeeping. A later render resolves the Policy again; snapshots are not shared
+between renders. Each consuming chain gets a rendered copy with its own
+resolved paths. Repeated uses of the same Policy within a chain share that copy.
 
 Generated Policy documents are whole-mounted read-only from one per-proxy
 ConfigMap at `/etc/praxis/policies`, without `items` or `subPath`. A Policy with

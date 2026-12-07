@@ -356,6 +356,12 @@ required. Data-plane changes are outside this task.
   `spec.document`. File-less Policies are published verbatim after validation.
   A Policy with files renders separately for each consuming chain; repeated
   references within that chain share its rendered copy and projections.
+- **One snapshot per Policy per render:** resolve each namespace/name once and
+  reuse its document, filter options and declared files across all consuming
+  chains. Keep this source snapshot cache separate from the per-chain document
+  cache so paths still resolve under each chain's root. `RenderedPolicies` must
+  record the generation and UID of that same snapshot. A later render resolves
+  afresh; do not retain snapshots across renders or merge distinct namespaces.
 - **Fuzz preservation:** seeded fuzz tests exercise accepted and rejected YAML,
   assert no panics and no source mutation, and compare successful output with
   an expected semantic tree where only resolved URI string values differ.
