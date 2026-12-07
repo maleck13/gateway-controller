@@ -296,18 +296,31 @@ documents approaching the ConfigMap limit remains out of scope.
 
 **Interfaces — Consumes:** `rewriteFileURIs` (1D), `planProjections` (1B), 1E-i publication.
 
+**Design alternatives:** see [Alternatives considered](../design/core-file-dependencies.md#alternatives-considered)
+for literal mount paths versus `praxis://` references and the decision to retain
+URI resolution.
+
 ### Policy rendering invariants
 
 The controller treats the Policy document as opaque configuration except for
-file-reference string values. Parsing and emitting YAML must preserve its
+file-reference string values. Always parse and validate it; only modify and
+emit YAML when a reference value needs replacement. When emitting, preserve
 meaning outside those replacements; matching formatting or comments is not
-the contract. Data-plane changes are outside this task.
+required. Data-plane changes are outside this task.
 
 - **Complete string values only:** resolve a string whose entire decoded value
   is a valid `praxis://files/<name>` or `praxis://files` reference. Apply this
   through nested mappings and sequences, including quoted/escaped strings.
   Leave embedded URI text and mapping keys unchanged. Malformed references and
   undeclared names are errors, including when `spec.files` is empty.
+- **No replacement, no re-emission:** after validation, inspect decoded YAML
+  values for file references. If none require replacement, return the original
+  document byte-for-byte, preserving comments, whitespace, quotes and document
+  markers, even if `spec.files` declares unused sources. Skip scalar
+  preparation and YAML emission on that path. Do not use a raw substring check
+  to bypass parsing: escaped YAML strings can encode a reference without
+  containing literal `praxis://` text. Declaration presence alone must not
+  bypass validation of malformed or undeclared references.
 - **Preserve unrelated values:** retain scalar types and values, numeric
   precision, multiline content and trailing-newline semantics. Preserve the
   meaning of supported aliases and merge keys; rewriting a value must not
@@ -356,6 +369,14 @@ skipped test as evidence of runtime compatibility or file consumption.
   against independently specified replacement paths, checks source immutability
   and exercises arbitrary YAML. A generated valid document must also succeed
   for every fuzz input, preventing blanket rejection from satisfying the test.
+- [x] Skip scalar preparation and emission when no reference values require
+  replacement (`TestPolicyDocumentWithoutURIValuesIsVerbatim`): exact original
+  bytes are checked both directly and in collected documents, with and without
+  declared files. URI text in comments, keys, embedded text and opaque custom
+  tags does not trigger emission. `TestPolicyDocumentRejectsInvalidURIValues`
+  retains rejection of malformed and undeclared references, including escaped
+  and aliased values. Fuzzing includes a required-success document without
+  references and checks byte equality whenever no replacements are expected.
 
 Run the unit suite, race detector and a bounded fuzz session when changing the
 renderer. Keep runtime verification tracked separately in Step 5.

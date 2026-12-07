@@ -250,8 +250,17 @@ spec:
           strip: [X-API-Key]
 ```
 
-The controller parses the document and resolves references against that Policy's
-`spec.files`. In chain `inference`, the provider path becomes
+The controller parses and validates every document, but only modifies and
+re-emits YAML when an entire decoded string value is a file reference that
+needs replacement. If no values need replacement, it publishes the
+original document byte-for-byte, preserving comments, whitespace, quotes and
+document markers, even when `spec.files` declares unused sources. URI text in
+comments, mapping keys or embedded text does not trigger rewriting. Parsing
+is still required to recognise escaped URI values and reject malformed YAML,
+duplicate keys, additional documents and undeclared references.
+
+References resolve against that Policy's `spec.files`. In chain `inference`,
+the provider path becomes
 `/var/run/praxis/filter-chains/inference/files/security/consumer-keys/keys.yaml`.
 The source Secret is in `security`, even if the Proxy is in another namespace.
 
@@ -283,6 +292,21 @@ Document-only edits keep the layout key and update the current ConfigMap in
 place. Adding the first Policy, removing the last, or changing file projections
 changes the key and rolls the Deployment. Previous ConfigMaps are retained until
 the rollout converges, then pruned if owned by the Proxy.
+
+#### Alternatives considered
+
+| Approach | Pros | Cons |
+| --- | --- | --- |
+| User supplies the literal mount location, such as `/var/run/praxis/filter-chains/<chain>/files/<namespace>/<source>/<key>` | Removes URI rewriting and its YAML re-emission risks. The controller can publish the document verbatim while still validating dependencies and mounting sources. | Exposes the mount layout as a public compatibility contract. Chain-specific paths tie a reusable Policy to a deployment layout. Users must keep document paths aligned with file declarations. A layout change requires updating affected user-authored Policies and inline filter configs, or retaining the old mount paths for compatibility. |
+| User supplies `praxis://files/<name>` or the chain-root form `praxis://files` | Keeps documents independent of physical mount locations. Named dependencies resolve against declared files, and a reusable Policy can resolve in each consuming chain. The controller can change mount locations without requiring users to rewrite document paths. Documents without reference values are published byte-for-byte after validation. | When reference values need replacement, the controller must rewrite and emit YAML while preserving unrelated meaning. This requires explicit handling and tests for scalar types, aliases, merge keys and document boundaries. Policies declaring files still need a document per consuming chain. |
+
+**Decision (2026-12-07):** retain `praxis://` references. Literal paths simplify
+the controller but move mount-layout coupling and compatibility obligations to
+users. Keep the rewrite contained in the Policy rendering module and enforce
+semantic preservation with regression and fuzz tests. YAML re-emission is
+limited to documents whose reference values need replacement; declaring files
+alone does not trigger it. Data-plane URI resolution is outside the current
+scope.
 
 ### Deliver sources across namespaces
 
