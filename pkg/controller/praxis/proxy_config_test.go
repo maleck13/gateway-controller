@@ -4,9 +4,12 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+
+	yamlv3 "go.yaml.in/yaml/v3"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1163,25 +1166,25 @@ func TestRenderProxyConfig_PolicyLookupError(t *testing.T) {
 	}
 }
 
+func policyFileRefSpec(policyNS string) *praxisv1alpha1.ProxySpec {
+	ref := &praxisv1alpha1.FilterReference{
+		Group: praxisv1alpha1.Group, Kind: praxisv1alpha1.PolicyKind, Name: "guard",
+	}
+	if policyNS != "" {
+		ref.Namespace = policyNS
+	}
+	return &praxisv1alpha1.ProxySpec{
+		Image: "ghcr.io/praxis-proxy/praxis:latest",
+		FilterChains: []praxisv1alpha1.ProxyFilterChain{{
+			Name:    "main",
+			Filters: []praxisv1alpha1.FilterEntry{{Name: "guard", Ref: ref}},
+		}},
+		Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
+	}
+}
+
 func TestRenderProxyConfig_PolicyFiles(t *testing.T) {
 	t.Parallel()
-
-	policyRefSpec := func(policyNS string) *praxisv1alpha1.ProxySpec {
-		ref := &praxisv1alpha1.FilterReference{
-			Group: praxisv1alpha1.Group, Kind: praxisv1alpha1.PolicyKind, Name: "guard",
-		}
-		if policyNS != "" {
-			ref.Namespace = policyNS
-		}
-		return &praxisv1alpha1.ProxySpec{
-			Image: "ghcr.io/praxis-proxy/praxis:latest",
-			FilterChains: []praxisv1alpha1.ProxyFilterChain{{
-				Name:    "main",
-				Filters: []praxisv1alpha1.FilterEntry{{Name: "guard", Ref: ref}},
-			}},
-			Listeners: []praxisv1alpha1.Listener{{Name: "http", Port: 8080}},
-		}
-	}
 
 	t.Run("rewrites a document file URI and projects the source", func(t *testing.T) {
 		t.Parallel()
@@ -1195,7 +1198,7 @@ func TestRenderProxyConfig_PolicyFiles(t *testing.T) {
 				}},
 			},
 		}
-		got, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), policyRefSpec(""), "default", "")
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), policyFileRefSpec(""), "default", "")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1236,7 +1239,7 @@ func TestRenderProxyConfig_PolicyFiles(t *testing.T) {
 				}},
 			},
 		}
-		got, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), policyRefSpec("other-ns"), "default", "")
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), policyFileRefSpec("other-ns"), "default", "")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1257,7 +1260,7 @@ func TestRenderProxyConfig_PolicyFiles(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Namespace: "other-ns", Name: "guard"},
 			Spec:       praxisv1alpha1.PolicySpec{Document: "kind: plain"},
 		}
-		got, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), policyRefSpec("other-ns"), "default", "")
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), policyFileRefSpec("other-ns"), "default", "")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1282,7 +1285,7 @@ func TestRenderProxyConfig_PolicyFiles(t *testing.T) {
 				}},
 			},
 		}
-		_, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), policyRefSpec(""), "default", "")
+		_, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), policyFileRefSpec(""), "default", "")
 		if err == nil {
 			t.Fatal("expected a render error for an undeclared file URI in the policy document")
 		}
@@ -1338,7 +1341,7 @@ func TestRenderProxyConfig_PolicyFiles(t *testing.T) {
 
 	t.Run("a policy referenced twice in one chain shares one copy", func(t *testing.T) {
 		t.Parallel()
-		spec := policyRefSpec("")
+		spec := policyFileRefSpec("")
 		spec.FilterChains[0].Filters = append(spec.FilterChains[0].Filters, praxisv1alpha1.FilterEntry{
 			Name: "guard-2",
 			Ref: &praxisv1alpha1.FilterReference{
@@ -1365,6 +1368,111 @@ func TestRenderProxyConfig_PolicyFiles(t *testing.T) {
 			t.Errorf("expected one shared projection, got %+v", got.Projections)
 		}
 	})
+}
+
+func TestRenderProxyConfig_PolicyDocumentScalars(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, scalar, tag, value string
+	}{
+		{name: "boolean-like string", scalar: "on", tag: "!!str", value: "on"},
+		{name: "large integer", scalar: "9007199254740993", tag: "!!int", value: "9007199254740993"},
+		{name: "quoted number", scalar: `"9007199254740993"`, tag: "!!str", value: "9007199254740993"},
+		{name: "boolean", scalar: "true", tag: "!!bool", value: "true"},
+		{name: "null", scalar: "null", tag: "!!null", value: "null"},
+		{name: "precise decimal", scalar: "0.1234567890123456789", tag: "!!float", value: "0.1234567890123456789"},
+		{name: "timestamp", scalar: "2026-12-07T09:10:11Z", tag: "!!timestamp", value: "2026-12-07T09:10:11Z"},
+		{name: "explicit string", scalar: "!!str on", tag: "!!str", value: "on"},
+	} {
+		t.Run("preserves "+tc.name+" while rewriting files", func(t *testing.T) {
+			t.Parallel()
+			document := "name: " + tc.scalar + "\nfile: praxis://files/keys\n"
+			policy := &praxisv1alpha1.Policy{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "guard"},
+				Spec: praxisv1alpha1.PolicySpec{
+					Document: document,
+					Files: []praxisv1alpha1.FileReference{{
+						Name: "keys", SecretRef: &praxisv1alpha1.FileSourceRef{Name: "api-keys"},
+					}},
+				},
+			}
+			got, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), policyFileRefSpec(""), "default", "")
+			if err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			published := got.PolicyDocuments["/etc/praxis/policies/main_default_guard.yaml"]
+			var doc yamlv3.Node
+			if err := yamlv3.Unmarshal([]byte(published), &doc); err != nil {
+				t.Fatalf("parse published document: %v", err)
+			}
+			if len(doc.Content) != 1 || doc.Content[0].Kind != yamlv3.MappingNode {
+				t.Fatalf("expected a mapping, got %q", published)
+			}
+			values := map[string]*yamlv3.Node{}
+			for i := 0; i < len(doc.Content[0].Content); i += 2 {
+				values[doc.Content[0].Content[i].Value] = doc.Content[0].Content[i+1]
+			}
+			name := values["name"]
+			if name == nil || name.Tag != tc.tag || name.Value != tc.value {
+				t.Errorf("unrelated scalar changed: want %s %q; published %q", tc.tag, tc.value, published)
+			}
+			file := values["file"]
+			wantPath := "/var/run/praxis/filter-chains/main/files/default/api-keys"
+			if file == nil || file.Tag != "!!str" || file.Value != wantPath {
+				t.Errorf("file URI was not resolved to %q: %q", wantPath, published)
+			}
+			if policy.Spec.Document != document {
+				t.Errorf("stored policy document changed: %q", policy.Spec.Document)
+			}
+		})
+	}
+
+	t.Run("rewrites nested string values and scalar aliases but preserves keys", func(t *testing.T) {
+		t.Parallel()
+		document := `&key praxis://files/keys: unchanged
+nested:
+  - *key
+  - source: &root praxis://files
+? *root
+: root-key
+alias: *root
+literal: prefix praxis://files/keys
+`
+		policy := &praxisv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "guard"},
+			Spec: praxisv1alpha1.PolicySpec{
+				Document: document,
+				Files: []praxisv1alpha1.FileReference{{
+					Name: "keys", SecretRef: &praxisv1alpha1.FileSourceRef{Name: "api-keys"},
+				}},
+			},
+		}
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), policyFileRefSpec(""), "default", "")
+		if err != nil {
+			t.Fatalf("render: %v", err)
+		}
+		published := got.PolicyDocuments["/etc/praxis/policies/main_default_guard.yaml"]
+		var decoded map[string]any
+		if err := yamlv3.Unmarshal([]byte(published), &decoded); err != nil {
+			t.Fatalf("parse published document: %v", err)
+		}
+		root := "/var/run/praxis/filter-chains/main/files"
+		want := map[string]any{
+			"praxis://files/keys": "unchanged",
+			"nested":              []any{root + "/default/api-keys", map[string]any{"source": root}},
+			"praxis://files":      "root-key",
+			"alias":               root,
+			"literal":             "prefix praxis://files/keys",
+		}
+		if !reflect.DeepEqual(decoded, want) {
+			t.Errorf("unexpected rewritten document: got %#v; want %#v", decoded, want)
+		}
+		if policy.Spec.Document != document {
+			t.Errorf("stored policy document changed: %q", policy.Spec.Document)
+		}
+	})
+
 }
 
 // TestRenderProxyConfig_PolicyFileURIValidation covers two Task 1E-ii review
