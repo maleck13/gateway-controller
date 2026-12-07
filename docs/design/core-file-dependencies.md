@@ -2,6 +2,11 @@
 
 Status: Draft.
 
+Implementation scope: M1 supports same-namespace file sources. A cross-namespace
+Policy without `spec.files` is supported; one declaring files reports
+`ResolvedRefs=False`. Cross-namespace source copies described below are proposed
+for M2. The mounted document paths below reflect the M1 implementation.
+
 Related work: [Core filter file dependencies #93](https://github.com/praxis-proxy/gateway-controller/issues/93).
 
 ## Overview
@@ -114,8 +119,9 @@ trailing slashes, query strings and fragments are errors.
 Construct paths from the validated chain name and original source identity.
 Source object names and keys retain their Kubernetes constraints. Before
 publishing configuration, verify that generated paths remain beneath the
-consuming chain's intended `files` or `policies` directory. Reject an unsafe
-path rather than cleaning it into a different path.
+consuming chain's intended `files` directory or `/etc/praxis/policies` for
+generated Policy documents. Reject an unsafe path rather than cleaning it into a
+different path.
 
 The controller replaces complete string values in native filter configuration
 and the parsed `Policy.spec.document`. It does not interpolate references within
@@ -253,14 +259,30 @@ The stored document retains its URIs. Each consuming chain gets a rendered copy
 with its own resolved paths. Repeated uses of the same Policy within a chain
 share that copy.
 
-Generated Policy files use a separate directory:
+Generated Policy documents are whole-mounted read-only from one per-proxy
+ConfigMap at `/etc/praxis/policies`, without `items` or `subPath`. A Policy with
+files gets a document per consuming chain; a Policy without files shares one
+document across chains:
 
 ```text
-/var/run/praxis/filter-chains/<chain-name>/policies/<policy-namespace>/<policy-name>.yaml
+/etc/praxis/policies/<chain>_<namespace>_<policy-name>.yaml  # with files
+/etc/praxis/policies/<namespace>_<policy-name>.yaml          # without files
 ```
 
 For this example, the native policy filter's `config_path` is
-`/var/run/praxis/filter-chains/inference/policies/security/gateway-auth.yaml`.
+`/etc/praxis/policies/inference_security_gateway-auth.yaml`.
+Keys exceeding 253 bytes are shortened with a deterministic SHA-256 suffix;
+keys at or below that limit retain these names.
+
+Both generated ConfigMaps use the same mount-layout key:
+`<proxy>-config-<layoutKey>` and `<proxy>-policies-<layoutKey>`. The key includes
+file projections and the presence of the policy-documents volume
+(`hasPolicyDocs`), even for a Policy without files. With neither projections nor
+documents, the native config keeps its historical `<proxy>-config` name.
+Document-only edits keep the layout key and update the current ConfigMap in
+place. Adding the first Policy, removing the last, or changing file projections
+changes the key and rolls the Deployment. Previous ConfigMaps are retained until
+the rollout converges, then pruned if owned by the Proxy.
 
 ### Deliver sources across namespaces
 
@@ -331,7 +353,8 @@ content arrive, each in its own volume:
 
 - **Native configuration** — the rendered Praxis config.
 - **Rendered Policy documents** — one rendered copy per referenced Policy per
-  consuming chain, with its `praxis://files` URIs already resolved to paths.
+  consuming chain when it declares files, with its `praxis://files` URIs resolved
+  to paths. Policies without files share a document across chains.
 - **File sources** — the referenced Secrets and ConfigMaps themselves, mounted
   directly (a same-namespace source) or through a managed copy (a cross-namespace
   Policy source).
@@ -346,7 +369,7 @@ flowchart LR
 
     subgraph pod["Proxy Pod (read-only mounts)"]
         m1["/etc/praxis/config"]
-        m2["/var/run/praxis/filter-chains/&lt;chain&gt;/policies/..."]
+        m2["/etc/praxis/policies"]
         m3["/var/run/praxis/filter-chains/&lt;chain&gt;/files/..."]
     end
 
@@ -361,20 +384,19 @@ A rendered Policy document does not contain the file; it contains the path to th
 file source mounted alongside it. The runtime reads the document, then follows
 that path to the mounted source.
 
-#### File layout in a chain
+#### Mounted file layout
 
 Each filter chain has its own file root. Sources sit under it keyed by their
 original namespace and name, so two chains never share a layout:
 
 ```text
-/var/run/praxis/filter-chains/<chain>/
-├── files/
-│   └── <namespace>/
-│       └── <source-name>/
-│           └── <key>
-└── policies/
-    └── <policy-namespace>/
-        └── <policy-name>.yaml
+/etc/praxis/policies/
+├── <namespace>_<policy-name>.yaml          # Policy without files
+└── <chain>_<namespace>_<policy-name>.yaml  # Policy with files
+/var/run/praxis/filter-chains/<chain>/files/
+└── <namespace>/
+    └── <source-name>/
+        └── <key>
 ```
 
 #### How updates are applied
@@ -403,8 +425,9 @@ the change takes effect immediately depends on whether the filter rereads its
 files; the controller guarantees only that the updated content reaches the Pod.
 
 **Layout changes** — adding, removing or renaming a source, or selecting
-different keys — produce a new configuration revision and a rollout. This keeps
-every Pod's documents consistent with the sources it actually mounts: a Pod is
+different keys, or adding/removing the policy-documents volume — produce a new
+configuration revision and a rollout. This keeps every Pod's documents
+consistent with the sources it actually mounts: a Pod is
 never handed a document that points at a file it has not been given.
 
 The six flows below cover these cases in detail, including failure, recovery and

@@ -87,7 +87,7 @@ type FileSourceRef struct {
 ```go
 const filterChainsRoot = "/var/run/praxis/filter-chains"
 func chainFilesRoot(chain string) string     // <root>/<chain>/files
-// NOTE: chainPoliciesRoot is NOT in 1B (it was unused here); it is added in Task 1E-i.
+// Policy documents use /etc/praxis/policies, not a per-chain policies directory.
 
 // parseFileURI reports whether value is a praxis://files URI, the referenced
 // name ("" for the bare root), and whether it is the chain-root form.
@@ -113,7 +113,7 @@ type sourceProjection struct {
 func planProjections(chain, namespace string, refs []praxisv1alpha1.FileReference) ([]sourceProjection, error)
 ```
 
-**DONE** — shipped on `gh-issue-93-phase-1` (`filerefs.go`). `chainPoliciesRoot` deferred to 1E-i; `planProjections` takes `namespace`.
+**DONE** — shipped on `gh-issue-93-phase-1` (`filerefs.go`). `planProjections` takes `namespace`; Policy document publication is covered by 1E-i.
 
 - [x] **Step 1 — Write failing table tests:**
   - `parseFileURI`: `praxis://files/metering-auth` → (`metering-auth`,false,true); `praxis://files` → (``,true,true); rejects (`ok=false`) extra segments, trailing slash, query, fragment, non-`files` host, empty name.
@@ -132,14 +132,17 @@ func planProjections(chain, namespace string, refs []praxisv1alpha1.FileReferenc
 
 ## Task 1C — Mount-layout-keyed config revision isolation
 
-> **DECISION (folded into 1D).** The layout key is keyed on **file mounts only**,
-> not the full mount layout: TLS-listener changes already force a rollout
+> **DECISION (folded into 1D, extended by 1E).** The layout key covers file
+> projections and the presence of the policy-documents volume, not every mount:
+> TLS-listener changes already force a rollout
 > (`Listeners` is in `computeStartupRevision`) and are never hot-reloaded into
 > old pods, so TLS was never the poisoning hazard — and keying on it would rename
 > every existing TLS proxy's ConfigMap on upgrade (fleet-wide rollout). With a
-> file-only key, 1C has **no observable behaviour until file mounts exist**, so
+> file-only key at the time, 1C had no observable behaviour until file mounts
+> existed, so
 > its mechanism (layout-keyed `configMapName` defaulting to `<proxy>-config` when
-> there are no file mounts, + orphan prune) is implemented **inside Task 1D**,
+> there are no file projections or policy documents, + orphan prune) is
+> implemented **inside Task 1D**,
 > where it is testable end-to-end. This standalone 1C section is retained for the
 > design rationale only; there is no separate 1C PR.
 
@@ -154,29 +157,29 @@ old ConfigMap untouched.
 
 **Files:**
 - Modify: `pkg/controller/praxis/proxy_controller.go` (`configMapName` → incorporates a mount-layout hash; `reconcileConfigMap`; `reconcileDeployment`/`buildPodTemplate` reference the layout-keyed name; prune orphaned controller-owned config ConfigMaps)
-- Modify: `pkg/controller/praxis/helpers.go` or `filerefs.go` (`mountLayoutRevision` — stable hash of the pod mount layout, independent of config content)
+- Modify: `pkg/controller/praxis/filerefs.go` (`mountLayoutKey` — stable hash of file projections and policy volume presence, independent of document content)
 - Test: `proxy_controller_test.go`, `proxy_hot_reload_test.go`
 
 **Interfaces — Consumes:** `sourceProjection` (1B, empty in this task — fed by 1D/1E). **Produces:**
 ```go
-// mountLayoutRevision hashes the pod's mount layout (config volume + per-listener
-// TLS today; file projections once 1D/1E feed them in), independent of config content.
-func mountLayoutRevision(volumes []corev1.Volume, mounts []corev1.VolumeMount) string
+// mountLayoutKey hashes file projections and policy volume presence, independent
+// of document content. TLS layout is covered by computeStartupRevision.
+func mountLayoutKey(projections []sourceProjection, hasPolicyDocs bool) (string, error)
 // configMapName becomes layout-keyed; a stable base when the layout is the default
-// (no file mounts) so existing Proxies keep their current ConfigMap name.
+// (no file projections or policy documents).
 func configMapName(proxy *praxisv1alpha1.Proxy, layoutRev string) string
 ```
 
 - [x] **Step 1 — Write failing tests:**
   - a config-only edit (filter config change, same mounts) does **not** change the ConfigMap name and does **not** roll pods (preserves `TestReconcileProxy_RolloutTriggers`).
   - a mount-layout change (adding a file ref) produces a **new** ConfigMap name, a rollout, and prunes the previous controller-owned config ConfigMap once the rollout converges.
-  - a Proxy with no file refs keeps the existing `<proxy>-config` name (no migration churn).
+  - a Proxy with no file refs or policy documents keeps the existing `<proxy>-config` name (no migration churn).
 
   **DONE** (1D-b commit 1) — `TestMountLayoutKey`, `TestConfigMapName`, `TestDeploymentRolledOut`, `TestReconcileProxy_ConfigMapNaming`, `TestReconcileProxy_OrphanConfigMapPrune`.
 
 - [x] **Step 2 — Run, verify fail.**
 
-- [x] **Step 3 — Implement** the layout key + layout-keyed ConfigMap name + orphan prune. `mountLayoutKey` hashes the **file-mount** projection set only (order-independent sort; empty → `""` → historical `<proxy>-config` name). `pruneOrphanConfigMaps` is gated on `deploymentRolledOut` so an old ConfigMap is never deleted while a prior-template pod may still mount it; requeues otherwise.
+- [x] **Step 3 — Implement** the layout key + layout-keyed ConfigMap name + orphan prune. `mountLayoutKey` hashes the file projection set (order-independent sort) and, since 1E, `hasPolicyDocs`. With neither, the key is empty and the historical `<proxy>-config` name remains. `pruneOrphanConfigMaps` is gated on `deploymentRolledOut` so an old ConfigMap is retained until rollout convergence; requeues otherwise.
 
 - [x] **Step 4 — Run unit/integration, verify pass.** Existing hot-reload tests still green; `go vet` + `make lint` clean.
 
@@ -187,8 +190,9 @@ func configMapName(proxy *praxisv1alpha1.Proxy, layoutRev string) string
 ## Task 1D — Inline-filter steel thread + config revision isolation (end-to-end)
 
 > **Includes the folded-in 1C mechanism.** `configMapName` becomes keyed on the
-> **file-mount layout**: no file mounts → `<proxy>-config` (unchanged, zero churn);
-> file mounts present → `<proxy>-config-<layoutHash>`. A file-ref edit that changes
+> **file-mount layout and policy volume presence**: no file projections or policy
+> documents → `<proxy>-config`; either present → `<proxy>-config-<layoutHash>`.
+> A file-ref edit that changes
 > mounts yields a new ConfigMap name + rollout with the old ConfigMap left intact
 > (old pods stay consistent); a mount-compatible filter edit keeps the name and
 > hot-reloads as today. Orphaned controller-owned config ConfigMaps are pruned.
@@ -206,7 +210,7 @@ func configMapName(proxy *praxisv1alpha1.Proxy, layoutRev string) string
 - Modify: `pkg/controller/praxis/proxy_config.go` (`renderedConfig.Projections []sourceProjection`)
 - Test: `pkg/controller/praxis/proxy_config_test.go`, `proxy_controller_test.go`, `test/e2e/...`
 
-**Interfaces — Consumes:** 1B functions/types, 1C `mountLayoutRevision`/`configMapName`. **Produces:**
+**Interfaces — Consumes:** 1B functions/types, 1C `mountLayoutKey`/`configMapName`. **Produces:**
 ```go
 // on renderedConfig:
 Projections []sourceProjection
@@ -241,37 +245,36 @@ func buildVolumes(proxy *Proxy, projections []sourceProjection) ([]corev1.Volume
 
 ## Task 1E-i — Publish and mount rendered Policy documents
 
-Closes the gap where `PolicyDocuments` are rendered then discarded, so today any
-Proxy that references a Policy produces pods that crash on startup (the policy
-filter's `config_path` file is never mounted).
+Closes the earlier gap where `PolicyDocuments` were rendered then discarded,
+leaving the policy filter's `config_path` file absent from the container.
 
-**Design decision (revises the earlier per-chain/layout-key sketch):** a **single
-per-proxy** documents ConfigMap (`<proxy>-policies`), one key per referenced
-policy, **whole-mounted** (no `Items`) read-only at `policyMountPath`. The Praxis
-policy filter declares `config_path` as a `referenced_file` and re-reads it in
-`PolicyFilter::new` on each hot reload, so editing or adding a policy document
-takes effect **without a pod restart** — the documents are hot-reloadable content,
-not pod-mount layout. Therefore the policy documents are **not** keyed into the
-mount-layout hash, and a policy document edit or add/remove updates the ConfigMap
-in place (hot reload) rather than rolling the Deployment. The only rollout is
-crossing the has-policies boundary (0 ↔ ≥1 policy adds/removes the one policy
-volume). ConfigMap keys cannot contain `/`, so the mounted filename and
-`config_path` are **flat** (`<ns>_<name>.yaml`); namespaces are DNS labels (no
-`_`), so the separator is unambiguous. No per-chain duplication: a policy used in
-N chains is one key, one file. Size cap (one proxy's aggregate documents vs the
-~1 MiB ConfigMap limit) is out of scope for now.
+**Design decision:** a single per-proxy documents ConfigMap
+(`<proxy>-policies-<layoutKey>`), whole-mounted (no `Items` or `subPath`)
+read-only at `/etc/praxis/policies`. The config and documents ConfigMaps share
+the key computed by `mountLayoutKey(projections, hasPolicyDocs)`. Policy volume
+presence participates even for a file-less Policy: adding the first Policy or
+removing the last changes the key and rolls the Deployment. Projection changes
+also roll onto a fresh ConfigMap pair, retaining old objects until rollout
+convergence. Document-only edits keep the key and Pod template, permitting hot
+reload; controller integration tests verify publication, not runtime reload.
+
+ConfigMap keys cannot contain `/`, so mounted filenames and `config_path` are
+flat: `<ns>_<name>.yaml` for file-less Policies, shared across chains, and
+`<chain>_<ns>_<name>.yaml` for Policies with files (1E-ii). Names exceeding 253
+bytes receive a deterministic SHA-256 suffix. Size handling for aggregate
+documents approaching the ConfigMap limit remains out of scope.
 
 **Files:**
 - Modify: `pkg/controller/praxis/proxy_config.go` (`policyConfigPath` → flat `policyMountPath/<ns>_<name>.yaml`; a `policyDocumentKey(ns, name)` helper for the valid ConfigMap key; `PolicyDocuments` continues to key by the rendered `config_path`)
-- Modify: `pkg/controller/praxis/proxy_controller.go` (reconcile the `<proxy>-policies` ConfigMap from `rendered.PolicyDocuments`, owned via `ensureControlledBy` + `CreateOrUpdate` + managed-by label; delete it when no documents; add a read-only whole-mount policy volume at `policyMountPath` in `buildVolumes` when documents exist, threaded like `projections`)
+- Modify: `pkg/controller/praxis/proxy_controller.go` (reconcile the layout-keyed policies ConfigMap from `rendered.PolicyDocuments`, owned via `ensureControlledBy` + `CreateOrUpdate` + managed-by label; add a read-only whole-mount policy volume when documents exist; prune obsolete owned ConfigMaps after rollout convergence)
 - Test: `proxy_config_test.go`, `proxy_controller_test.go`, `test/e2e/...`
 
-**Interfaces — Consumes:** `renderedConfig.PolicyDocuments` (keyed by `config_path`). **Does not** touch `mountLayoutKey`.
+**Interfaces — Consumes:** `renderedConfig.PolicyDocuments` (keyed by `config_path`). Its presence supplies `hasPolicyDocs` to `mountLayoutKey`.
 
 - [x] **Step 1 — Write failing tests:**
   - `policyConfigPath` returns the flat path; `policyDocumentKey` is a valid ConfigMap key (no `/`); the same Policy in two chains yields one key/one file.
-  - reconcile publishes `<proxy>-policies` containing each rendered document at its flat key and whole-mounts it read-only at `policyMountPath` so the `config_path` file exists.
-  - a policy **document edit** keeps the same ConfigMap name and does **not** roll the Deployment (hot reload); removing all policies deletes the ConfigMap and the volume.
+  - reconcile publishes `<proxy>-policies-<layoutKey>` containing each rendered document at its flat key and whole-mounts it read-only at `policyMountPath` so the `config_path` file exists.
+  - a policy **document edit** keeps the same ConfigMap name and does **not** roll the Deployment; removing all policies removes the volume, changes the config ConfigMap name, and prunes the old pair after rollout convergence.
 
 - [x] **Step 2 — Run, verify fail.**
 
@@ -306,7 +309,7 @@ N chains is one key, one file. Size cap (one proxy's aggregate documents vs the
 - [x] **Step 3 — Implement** document parse+rewrite; gate only on *files-declaring* cross-ns Policies (leave no-files cross-ns resolution untouched); Policy `spec.files` sources flow into the chain projections `resolveReferences` already validates. *Implemented as `renderPolicy`/`rewritePolicyDocument` (self-contained in `renderFilterEntry`, with a per-render dedupe cache for the shared rendered copy); render-time cross-ns unresolved refs merge into the reconcile `ResolvedRefs=false` message.*
   - **Review fixes (post-implementation):**
     - *Finding 1 — shared sources:* a chain's inline **and** same-namespace policy files are now merged into one `planProjections` call per chain (`renderPolicy` accumulates into `chainPolicyFiles`; `planChainProjections` runs after the filter loop and merges), so a source shared by an inline filter and a policy yields one projection — no duplicate Deployment volumes — and cross-boundary Secret/ConfigMap collisions are caught.
-    - *Finding 2 — revision isolation:* the policy-documents ConfigMap is now layout-keyed (`policiesConfigMapName(proxy, layoutKey)`): a policy whose file source identity changes rolls onto a fresh name (old pods keep the document matching their mounts); a pure document edit keeps the name and hot-reloads in place. `pruneOrphanConfigMaps` reclaims stale `<proxy>-policies-*`. File-less policies keep the stable `<proxy>-policies` name (layout key empty), preserving 1E-i hot-reload.
+    - *Finding 2 — revision isolation:* the policy-documents ConfigMap is layout-keyed (`policiesConfigMapName(proxy, layoutKey)`): a policy whose file source identity changes rolls onto a fresh name (old pods keep the document matching their mounts); a pure document edit keeps the name for in-place updates. `pruneOrphanConfigMaps` reclaims stale `<proxy>-policies-*` after rollout convergence. File-less policies also have a non-empty key because `hasPolicyDocs` participates, preserving content updates without a rollout while isolating policy-volume additions/removals.
     - *Finding 3 — chain context:* ~~subsumed by the per-chain projection merge; the shared document points at the owning chain's paths and mounts are container-global.~~ **Superseded — this was wrong** (see second review round below): a policy shared by two chains got one document carrying the *first* chain's paths.
   - **Review fixes (second round):**
     - *Finding 2b — empty-files validation:* `renderPolicy` now validates the document's file URIs even when `spec.files` is empty (`validatePolicyDocumentFileURIs`). Removing all declarations while a `praxis://files` URI remains in the document is a render error, not a silent publication of the unresolved URI with `ResolvedRefs=True`. A file-less document with no URIs is still published verbatim.
@@ -425,6 +428,6 @@ paths) — not that Praxis reads the file.
 ## Self-review notes
 
 - **Coverage:** 1A types/validation; 1B resolution; 1C config revision isolation; 1D inline mount+status+e2e; 1E-i policy publication (gap close); 1E-ii policy files; 1F watch/retry; 1G operator usage docs. All M1 spec sections map to a task.
-- **Type consistency:** `sourceProjection`, `parseFileURI`, `planProjections(chain, namespace, refs)`, `rewriteFileURIs`, `mountLayoutRevision`, `buildVolumes(proxy, projections)` used consistently 1B→1C→1D→1E.
-- **Deferred (not M1):** cross-namespace copies, revision GC/reuse semantics, reload refinements, reference-removal rollout (M2/M3). The revision-isolation *core* is in M1 (1C).
+- **Type consistency:** `sourceProjection`, `parseFileURI`, `planProjections(chain, namespace, refs)`, `rewriteFileURIs` and `mountLayoutKey(projections, hasPolicyDocs)` connect 1B→1C→1D→1E.
+- **Deferred (not M1):** cross-namespace copies and runtime reload acknowledgement. Layout-keyed revision reuse, reference-removal rollout and post-rollout ConfigMap pruning are implemented in M1.
 - **LOC watch:** 1D (inline mount) is the largest; split plan noted at its commit step.
