@@ -23,6 +23,11 @@ import (
 // controller's internal constant because the e2e suite is a separate package.
 const policyMountDir = "/etc/praxis/policies"
 
+// policyResponseBody is the body the chain's terminal static_response filter
+// returns, used to prove a request traverses the policy chain and the pod
+// serves traffic.
+const policyResponseBody = "guarded"
+
 // filterChainsRoot is where the controller projects per-chain file references
 // (a Policy's spec.files included): <root>/<chain>/files/<namespace>/<source>.
 // It duplicates the controller's internal constant because the e2e suite is a
@@ -59,14 +64,20 @@ var _ = Describe("Proxy policy documents", func() {
 					}},
 					FilterChains: []praxisv1alpha1.ProxyFilterChain{{
 						Name: "main",
-						Filters: []praxisv1alpha1.FilterEntry{{
-							Name: "guard",
-							Ref: &praxisv1alpha1.FilterReference{
-								Group: praxisv1alpha1.Group,
-								Kind:  praxisv1alpha1.PolicyKind,
-								Name:  "guard",
+						Filters: []praxisv1alpha1.FilterEntry{
+							{
+								Name: "guard",
+								Ref: &praxisv1alpha1.FilterReference{
+									Group: praxisv1alpha1.Group,
+									Kind:  praxisv1alpha1.PolicyKind,
+									Name:  "guard",
+								},
 							},
-						}},
+							// Terminal filter so a request through the policy
+							// chain produces a response, proving the pod booted
+							// the mounted policy document and serves traffic.
+							{Name: "response", InlineFilter: staticResponse(policyResponseBody)},
+						},
 					}},
 				},
 			}
@@ -85,13 +96,6 @@ var _ = Describe("Proxy policy documents", func() {
 				resolved := meta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeResolvedRefs)
 				gom.Expect(resolved).NotTo(BeNil())
 				gom.Expect(resolved.Status).To(Equal(metav1.ConditionTrue))
-
-				// The per-proxy policies ConfigMap carries the document under
-				// the flat key the filter's config_path resolves to.
-				policies := &corev1.ConfigMap{}
-				policiesKey := client.ObjectKey{Namespace: namespace.Name, Name: "policy-policies"}
-				gom.Expect(k8sClient.Get(ctx, policiesKey, policies)).To(Succeed())
-				gom.Expect(policies.Data).To(HaveKey(documentKey))
 
 				deployment := &appsv1.Deployment{}
 				gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
@@ -118,8 +122,19 @@ var _ = Describe("Proxy policy documents", func() {
 				}
 				gom.Expect(vol).NotTo(BeNil())
 				gom.Expect(vol.ConfigMap).NotTo(BeNil(), "policy documents must project from a ConfigMap")
-				gom.Expect(vol.ConfigMap.Name).To(Equal("policy-policies"))
+				// The policies ConfigMap carries the mount-layout key suffix
+				// (policiesConfigMapName): a Proxy that mounts any policy
+				// document always keys the name, so resolve it from the volume
+				// rather than assuming the unkeyed "<proxy>-policies".
+				gom.Expect(vol.ConfigMap.Name).To(HavePrefix("policy-policies-"))
 				gom.Expect(vol.ConfigMap.Items).To(BeNil(), "the policies ConfigMap must be whole-mounted")
+
+				// The per-proxy policies ConfigMap carries the document under
+				// the flat key the filter's config_path resolves to.
+				policies := &corev1.ConfigMap{}
+				policiesKey := client.ObjectKey{Namespace: namespace.Name, Name: vol.ConfigMap.Name}
+				gom.Expect(k8sClient.Get(ctx, policiesKey, policies)).To(Succeed())
+				gom.Expect(policies.Data).To(HaveKeyWithValue(documentKey, ContainSubstring("dispatch: policy")))
 
 				// The published config points the policy filter at the mounted
 				// document path.
@@ -128,6 +143,21 @@ var _ = Describe("Proxy policy documents", func() {
 				config := &corev1.ConfigMap{}
 				gom.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace.Name, Name: configName}, config)).To(Succeed())
 				gom.Expect(config.Data["config.yaml"]).To(ContainSubstring(wantPath))
+
+				// The running pod booted the mounted policy document and serves
+				// traffic: a request through the policy chain reaches the
+				// terminal filter, and the pod stayed up (no container restarts).
+				body, err := proxyServiceBody(ctx, key, proxyInitialPort)
+				gom.Expect(err).NotTo(HaveOccurred())
+				gom.Expect(body).To(Equal(policyResponseBody))
+
+				restarts, err := proxyPodRestarts(ctx, namespace.Name)
+				gom.Expect(err).NotTo(HaveOccurred())
+				for uid, containers := range restarts {
+					for name, count := range containers {
+						gom.Expect(count).To(BeZero(), "container %q in pod %s restarted", name, uid)
+					}
+				}
 			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
 		})
 
