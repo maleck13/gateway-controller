@@ -49,7 +49,7 @@ var _ = Describe("Proxy deletion", func() {
 			policy := &praxisv1alpha1.Policy{
 				ObjectMeta: metav1.ObjectMeta{Name: "tracked", Namespace: namespace.Name},
 				Spec: praxisv1alpha1.PolicySpec{
-					Document: "engine_settings:\n  log_level: info\n",
+					Document: "engine_settings:\n  dispatch: policy\n",
 				},
 			}
 			Expect(k8sClient.Create(ctx, policy)).To(Succeed())
@@ -63,27 +63,54 @@ var _ = Describe("Proxy deletion", func() {
 					}},
 					FilterChains: []praxisv1alpha1.ProxyFilterChain{{
 						Name: "main",
-						Filters: []praxisv1alpha1.FilterEntry{{
-							Name: "policy",
-							Ref: &praxisv1alpha1.FilterReference{
-								Group: praxisv1alpha1.Group,
-								Kind:  praxisv1alpha1.PolicyKind,
-								Name:  policy.Name,
+						Filters: []praxisv1alpha1.FilterEntry{
+							{
+								Name: "policy",
+								Ref: &praxisv1alpha1.FilterReference{
+									Group: praxisv1alpha1.Group,
+									Kind:  praxisv1alpha1.PolicyKind,
+									Name:  policy.Name,
+								},
 							},
-						}},
+							{Name: "response", InlineFilter: staticResponse(policyResponseBody)},
+						},
 					}},
 				},
 			}
 			Expect(k8sClient.Create(ctx, proxy)).To(Succeed())
 			key := client.ObjectKeyFromObject(proxy)
 
-			// The ConfigMap gets a derived name; the others the proxy's own.
+			// Pin both mounted ConfigMap names before deletion so the GC check
+			// below verifies these exact objects were collected.
+			var configName, policiesName string
+			Eventually(func(gom Gomega, ctx context.Context) {
+				deployment := &appsv1.Deployment{}
+				gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
+				configName = configVolumeConfigMapName(deployment)
+				gom.Expect(configName).NotTo(BeEmpty())
+				gom.Expect(deployment.Spec.Template.Spec.Containers).NotTo(BeEmpty())
+				policiesName = ""
+				for _, mount := range deployment.Spec.Template.Spec.Containers[0].VolumeMounts {
+					if mount.MountPath != policyMountDir {
+						continue
+					}
+					for _, volume := range deployment.Spec.Template.Spec.Volumes {
+						if volume.Name == mount.Name && volume.ConfigMap != nil {
+							policiesName = volume.ConfigMap.Name
+						}
+					}
+				}
+				gom.Expect(policiesName).NotTo(BeEmpty())
+				gom.Expect(policiesName).NotTo(Equal(configName))
+			}).WithContext(ctx).WithTimeout(publishTimeout).WithPolling(deletionPoll).Should(Succeed())
+
 			children := []struct {
 				kind string
 				obj  client.Object
 				key  client.ObjectKey
 			}{
-				{"ConfigMap", &corev1.ConfigMap{}, client.ObjectKey{Namespace: key.Namespace, Name: key.Name + "-config"}},
+				{"config ConfigMap", &corev1.ConfigMap{}, client.ObjectKey{Namespace: key.Namespace, Name: configName}},
+				{"policies ConfigMap", &corev1.ConfigMap{}, client.ObjectKey{Namespace: key.Namespace, Name: policiesName}},
 				{"Deployment", &appsv1.Deployment{}, key},
 				{"Service", &corev1.Service{}, key},
 			}
