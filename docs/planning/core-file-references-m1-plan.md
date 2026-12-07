@@ -271,8 +271,17 @@ the existing policy-only key when there are no file projections.
 ConfigMap keys cannot contain `/`, so mounted filenames and `config_path` are
 flat: `<ns>_<name>.yaml` for file-less Policies, shared across chains, and
 `<chain>_<ns>_<name>.yaml` for Policies with files (1E-ii). Names exceeding 253
-bytes receive a deterministic SHA-256 suffix. Size handling for aggregate
-documents approaching the ConfigMap limit remains out of scope.
+bytes receive a deterministic SHA-256 suffix. Retain one documents ConfigMap
+with an aggregate rendered-data limit of 1,048,576 bytes (1 MiB). The native
+configuration has the same independent limit. Validate both outputs before
+publishing either ConfigMap; equality is allowed, and counts use value bytes,
+not rune counts or the sum of two independent ConfigMaps. An oversized output
+sets Proxy `Programmed=False` / `ConfigMapSizeLimitExceeded`, with output size
+and limit in the message, while retaining the last published resources and
+revision. Policy changes can recover publication after returning below the
+limit. Test aggregate overflow from individually valid Policies, exact
+boundaries, retained resources and recovery through the Policy watch. Sharding
+is deferred.
 
 **Files:**
 - Modify: `pkg/controller/praxis/proxy_config.go` (`policyConfigPath` → flat `policyMountPath/<ns>_<name>.yaml`; a `policyDocumentKey(ns, name)` helper for the valid ConfigMap key; `PolicyDocuments` continues to key by the rendered `config_path`)

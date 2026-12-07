@@ -251,6 +251,13 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	}
 	proxy.Status.DesiredRevision = revision
 
+	// Reject oversized output before publishing either member of the ConfigMap
+	// pair, preserving the running configuration and its PublishedRevision.
+	if err := validateConfigMapSizes(configData, rendered.PolicyDocuments); err != nil {
+		outcome, patchErr := r.reportConfigMapSizeFailure(ctx, &proxy, patch, err.Error())
+		return ctrl.Result{}, outcome, patchErr
+	}
+
 	// A Service's allocated families are immutable, so a bind change
 	// that would change them — dropping a family the Service retains
 	// or adding one it lacks — can never be published while that

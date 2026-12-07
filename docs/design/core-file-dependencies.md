@@ -283,6 +283,19 @@ For this example, the native policy filter's `config_path` is
 Keys exceeding 253 bytes are shortened with a deterministic SHA-256 suffix;
 keys at or below that limit retain these names.
 
+The per-proxy Policy documents ConfigMap has an aggregate data limit of
+1,048,576 bytes (1 MiB), matching the
+[Kubernetes ConfigMap data limit](https://kubernetes.io/docs/concepts/configuration/configmap/#motivation).
+Count the UTF-8 bytes of every rendered document stored in it: shared document
+entries count once, while separate chain-specific entries each contribute their
+contents. The native configuration ConfigMap has its own independent 1 MiB
+data limit. Validate both outputs before creating or updating either ConfigMap.
+If either exceeds its limit, set Proxy `Programmed=False` with reason
+`ConfigMapSizeLimitExceeded` and a message identifying the output, byte count
+and limit. Retain the last published ConfigMaps, workload and published revision;
+a valid edit can resume publication. Sharding Policy documents across multiple
+ConfigMaps is deferred; mounted paths remain unchanged.
+
 Both generated ConfigMaps use the same mount-layout key:
 `<proxy>-config-<layoutKey>` and `<proxy>-policies-<layoutKey>`. The key includes
 file projections and the sorted generated Policy document paths, even for
