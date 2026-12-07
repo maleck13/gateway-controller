@@ -294,18 +294,21 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	}
 
 	// Publish the policy documents the Deployment mounts before it is
-	// reconciled, so the ConfigMap exists when the pod template references
-	// it. The policy-documents ConfigMap is keyed on the same mount layout as
-	// the config ConfigMap, so a policy whose documents embed file paths rolls
-	// onto a fresh name when those paths change. An empty document set deletes
-	// the ConfigMap.
-	policiesName := policiesConfigMapName(&proxy, layoutKey)
-	if err := r.reconcilePolicyDocuments(ctx, &proxy, policiesName, rendered.PolicyDocuments); err != nil {
-		r.recorder().recordPublicationFailure(stagePolicyDocuments)
-		return ctrl.Result{}, "", fmt.Errorf("reconcile policy documents: %w", err)
-	}
+	// reconciled, so the ConfigMap exists when the pod template references it.
+	// The policy-documents ConfigMap is keyed on the same mount layout as the
+	// config ConfigMap, so a policy whose documents embed file paths rolls onto
+	// a fresh name when those paths change. When a Proxy references no policy
+	// documents nothing is published: any prior <proxy>-policies-<hash>
+	// revision is reclaimed after rollout by pruneOrphanConfigMaps, never
+	// deleted eagerly here (an eager delete would also risk removing a
+	// like-named user-owned ConfigMap the controller does not own).
 	policyDocsCMName := ""
 	if len(rendered.PolicyDocuments) > 0 {
+		policiesName := policiesConfigMapName(&proxy, layoutKey)
+		if err := r.reconcilePolicyDocuments(ctx, &proxy, policiesName, rendered.PolicyDocuments); err != nil {
+			r.recorder().recordPublicationFailure(stagePolicyDocuments)
+			return ctrl.Result{}, "", fmt.Errorf("reconcile policy documents: %w", err)
+		}
 		policyDocsCMName = policiesName
 	}
 
@@ -674,13 +677,16 @@ func policiesConfigMapName(proxy *praxisv1alpha1.Proxy, layoutKey string) string
 // The Praxis policy filter re-reads config_path on hot reload, so a document
 // edit that leaves the mount layout unchanged keeps the same name (see
 // policiesConfigMapName) and updates in place without rolling the Deployment.
-// When no policies are referenced the ConfigMap is removed (ignoring NotFound).
+// When no documents are given this is a no-op: callers skip it for a Proxy with
+// no policy references, and any prior controller-owned revision is reclaimed
+// after rollout by pruneOrphanConfigMaps rather than deleted here.
 func (r *ProxyReconciler) reconcilePolicyDocuments(ctx context.Context, proxy *praxisv1alpha1.Proxy, name string, documents map[string]string) error {
 	if len(documents) == 0 {
-		existing := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: proxy.Namespace}}
-		if err := r.Delete(ctx, existing); err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
+		// Nothing to publish. A prior controller-owned revision is layout-keyed
+		// (<proxy>-policies-<hash>) and reclaimed after rollout by
+		// pruneOrphanConfigMaps; never issue a blind Delete here, which would
+		// also remove a like-named user-owned ConfigMap the controller does
+		// not own.
 		return nil
 	}
 
@@ -790,13 +796,24 @@ func (r *ProxyReconciler) pruneOrphanConfigMaps(ctx context.Context, proxy *prax
 	// ConfigMaps leave a prior-revision name behind when the mount layout
 	// changes; both are reclaimed here once the rollout onto the kept names has
 	// converged.
-	prefixes := []string{proxy.Name + "-config", proxy.Name + "-policies"}
+	bases := []string{proxy.Name + "-config", proxy.Name + "-policies"}
+	belongsToBase := func(name string) bool {
+		for _, base := range bases {
+			// Match the exact base and its layout-keyed revisions
+			// (<base>-<hash>) only, never <base>foo (e.g. "-configmap-"
+			// from M2 cross-namespace copies) which shares a prefix.
+			if name == base || strings.HasPrefix(name, base+"-") {
+				return true
+			}
+		}
+		return false
+	}
 	var orphans []corev1.ConfigMap
 	for _, cm := range configMaps.Items {
 		if keep[cm.Name] {
 			continue
 		}
-		if !strings.HasPrefix(cm.Name, prefixes[0]) && !strings.HasPrefix(cm.Name, prefixes[1]) {
+		if !belongsToBase(cm.Name) {
 			continue
 		}
 		if !metav1.IsControlledBy(&cm, proxy) {

@@ -535,10 +535,26 @@ func TestReconcileProxyRecordsPublicationFailureStages(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		stage publicationStage
+		// objects seeds the fake client; nil defaults to a lone
+		// guardTestProxy with no policy references.
+		objects []client.Object
 		// failing rejects writes to one child type and passes
 		// everything else through.
 		failing func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error
 	}{
+		{
+			name:    "policydocuments",
+			stage:   stagePolicyDocuments,
+			objects: []client.Object{policyRefProxy(), guardPolicy("kind: guard")},
+			failing: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				// The config ConfigMap is written first and must succeed;
+				// only the -policies ConfigMap write fails.
+				if cm, ok := obj.(*corev1.ConfigMap); ok && strings.Contains(cm.Name, "-policies") {
+					return errors.New("injected policy documents write failure")
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		},
 		{
 			name:  "deployment",
 			stage: stageDeployment,
@@ -566,9 +582,13 @@ func TestReconcileProxyRecordsPublicationFailureStages(t *testing.T) {
 			scheme := proxyTestScheme(t)
 			rec := newTestMetrics()
 
+			objects := tc.objects
+			if objects == nil {
+				objects = []client.Object{guardTestProxy()}
+			}
 			cl := proxyTestClientBuilder(scheme).
 				WithStatusSubresource(&praxisv1alpha1.Proxy{}).
-				WithObjects(guardTestProxy()).
+				WithObjects(objects...).
 				WithInterceptorFuncs(interceptor.Funcs{Create: tc.failing}).
 				Build()
 			r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme, metrics: rec}
@@ -581,7 +601,7 @@ func TestReconcileProxyRecordsPublicationFailureStages(t *testing.T) {
 			if got := metricsPublicationFailures(t, rec, tc.stage); got != 1 {
 				t.Errorf("%s publication failures = %v, want 1", tc.stage, got)
 			}
-			for _, other := range []publicationStage{stageConfigMap, stageDeployment, stageService} {
+			for _, other := range []publicationStage{stageConfigMap, stagePolicyDocuments, stageDeployment, stageService} {
 				if other == tc.stage {
 					continue
 				}
