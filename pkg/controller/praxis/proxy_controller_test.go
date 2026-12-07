@@ -14,10 +14,12 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
@@ -1733,7 +1735,7 @@ func TestReconcileProxy_ConfigMapNaming(t *testing.T) {
 		cl := proxyTestClientBuilder(scheme).
 			WithStatusSubresource(&praxisv1alpha1.Proxy{}).
 			WithObjects(proxy).Build()
-		r := &ProxyReconciler{Client: cl, Scheme: scheme}
+		r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 		key := client.ObjectKeyFromObject(proxy)
 
 		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
@@ -1759,7 +1761,7 @@ func TestReconcileProxy_ConfigMapNaming(t *testing.T) {
 		cl := proxyTestClientBuilder(scheme).
 			WithStatusSubresource(&praxisv1alpha1.Proxy{}).
 			WithObjects(proxy, fileRefSecret()).Build()
-		r := &ProxyReconciler{Client: cl, Scheme: scheme}
+		r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 		key := client.ObjectKeyFromObject(proxy)
 
 		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
@@ -1808,7 +1810,7 @@ func TestReconcileProxy_OrphanConfigMapPrune(t *testing.T) {
 	cl := proxyTestClientBuilder(scheme).
 		WithStatusSubresource(&praxisv1alpha1.Proxy{}).
 		WithObjects(proxy, fileRefSecret()).Build()
-	r := &ProxyReconciler{Client: cl, Scheme: scheme}
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 	key := client.ObjectKeyFromObject(proxy)
 	reconcile := func() ctrl.Result {
 		t.Helper()
@@ -1917,7 +1919,7 @@ func TestReconcileProxy_FileRefKeyEditRenamesConfigMap(t *testing.T) {
 	cl := proxyTestClientBuilder(scheme).
 		WithStatusSubresource(&praxisv1alpha1.Proxy{}).
 		WithObjects(proxy, secret).Build()
-	r := &ProxyReconciler{Client: cl, Scheme: scheme}
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 	key := client.ObjectKeyFromObject(proxy)
 	reconcile := func() {
 		t.Helper()
@@ -1977,7 +1979,7 @@ func TestReconcileProxy_RemovingFileRefsRestoresHistoricalName(t *testing.T) {
 	cl := proxyTestClientBuilder(scheme).
 		WithStatusSubresource(&praxisv1alpha1.Proxy{}).
 		WithObjects(proxy, fileRefSecret()).Build()
-	r := &ProxyReconciler{Client: cl, Scheme: scheme}
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 	key := client.ObjectKeyFromObject(proxy)
 	reconcile := func() {
 		t.Helper()
@@ -2109,7 +2111,7 @@ func TestReconcileProxy_PolicyDocuments(t *testing.T) {
 		cl := proxyTestClientBuilder(scheme).
 			WithStatusSubresource(&praxisv1alpha1.Proxy{}).
 			WithObjects(proxy, guardPolicy("kind: guard\nv: 1")).Build()
-		r := &ProxyReconciler{Client: cl, Scheme: scheme}
+		r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 		key := client.ObjectKeyFromObject(proxy)
 
 		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
@@ -2157,7 +2159,7 @@ func TestReconcileProxy_PolicyDocuments(t *testing.T) {
 		cl := proxyTestClientBuilder(scheme).
 			WithStatusSubresource(&praxisv1alpha1.Proxy{}).
 			WithObjects(proxy, guardPolicy("kind: guard\nv: 1")).Build()
-		r := &ProxyReconciler{Client: cl, Scheme: scheme}
+		r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 		key := client.ObjectKeyFromObject(proxy)
 
 		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
@@ -2214,7 +2216,7 @@ func TestReconcileProxy_PolicyDocumentRemovalPrunesAfterRollout(t *testing.T) {
 	cl := proxyTestClientBuilder(scheme).
 		WithStatusSubresource(&praxisv1alpha1.Proxy{}).
 		WithObjects(proxy, guardPolicy("kind: guard")).Build()
-	r := &ProxyReconciler{Client: cl, Scheme: scheme}
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 	key := client.ObjectKeyFromObject(proxy)
 
 	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
@@ -2416,6 +2418,58 @@ func TestReconcileProxy_PolicyFiles(t *testing.T) {
 			t.Errorf("ResolvedRefs message %q should name the cross-namespace policy and the constraint", resolved.Message)
 		}
 	})
+
+}
+
+// TestReconcileProxy_PolicyFileMissingKey covers a Policy.spec.files entry that
+// selects a key absent from an existing source: the reference is unresolved and
+// the status message names the key without leaking the source's values.
+func TestReconcileProxy_PolicyFileMissingKey(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	proxy := policyRefProxy()
+
+	wantKey := "missing-key"
+	policy := &praxisv1alpha1.Policy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "guard"},
+		Spec: praxisv1alpha1.PolicySpec{
+			Document: "engine_settings:\n  key_file: praxis://files/keys\n",
+			Files: []praxisv1alpha1.FileReference{{
+				Name:         "keys",
+				ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "api-keys", Key: &wantKey},
+			}},
+		},
+	}
+	// The source exists but lacks the selected key; its present value must
+	// never surface in the status message.
+	source := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "api-keys", Namespace: "default"},
+		Data:       map[string]string{"present-key": "s3cr3t-value"},
+	}
+	cl := proxyTestClientBuilder(scheme).
+		WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+		WithObjects(proxy, policy, source).Build()
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	key := client.ObjectKeyFromObject(proxy)
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	got := &praxisv1alpha1.Proxy{}
+	if err := cl.Get(ctx, key, got); err != nil {
+		t.Fatalf("get proxy: %v", err)
+	}
+	resolved := apimeta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeResolvedRefs)
+	if resolved == nil || resolved.Status != metav1.ConditionFalse || resolved.Reason != "UnresolvedRefs" {
+		t.Fatalf("ResolvedRefs = %+v, want False/UnresolvedRefs when the selected policy file key is missing", resolved)
+	}
+	if !strings.Contains(resolved.Message, wantKey) {
+		t.Errorf("ResolvedRefs message %q should name the missing key", resolved.Message)
+	}
+	if strings.Contains(resolved.Message, "s3cr3t-value") || strings.Contains(resolved.Message, "present-key") {
+		t.Errorf("ResolvedRefs message %q leaked source contents", resolved.Message)
+	}
 }
 
 // TestReconcileProxy_PolicyDocumentRevisionIsolation covers Task 1E-ii revision
@@ -2534,5 +2588,104 @@ func TestReconcileProxy_PolicyDocumentRevisionIsolation(t *testing.T) {
 	}
 	if got := policyCMName(t); got != nameV2 {
 		t.Errorf("a pure document edit must reuse the policy ConfigMap name %q, got %q", nameV2, got)
+	}
+}
+
+// TestResolveReferences_UsesAPIReaderForFileProjections proves file-projection
+// Secrets and ConfigMaps are read uncached through APIReader, not the cached
+// Client. The Client is wrapped to fail (and count) any Get of the file-source
+// Secret or user-owned ConfigMap — simulating RBAC-denied Secret list/watch and
+// the managed-by-scoped ConfigMap cache hiding unlabeled sources. Resolution
+// must still succeed via APIReader, and no such read may hit the Client.
+func TestResolveReferences_UsesAPIReaderForFileProjections(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+
+	const (
+		fileSecret    = "api-creds"
+		fileConfigMap = "api-keys"
+	)
+	tokenKey := "token"
+
+	// Chain "main": a Policy ref whose document references a ConfigMap file
+	// source, plus an inline filter projecting a Secret file source.
+	proxy := policyRefProxy()
+	proxy.Spec.FilterChains[0].Filters = append(proxy.Spec.FilterChains[0].Filters, praxisv1alpha1.FilterEntry{
+		Name: "rl",
+		InlineFilter: &praxisv1alpha1.InlineFilter{
+			Type: "rate_limit",
+			Files: []praxisv1alpha1.FileReference{{
+				Name:      "creds",
+				SecretRef: &praxisv1alpha1.FileSourceRef{Name: fileSecret, Key: &tokenKey},
+			}},
+		},
+	})
+	policy := &praxisv1alpha1.Policy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "guard"},
+		Spec: praxisv1alpha1.PolicySpec{
+			Document: "engine_settings:\n  key_file: praxis://files/keys\n",
+			Files: []praxisv1alpha1.FileReference{{
+				Name:         "keys",
+				ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: fileConfigMap},
+			}},
+		},
+	}
+	// The sources are unlabeled, user-owned objects: absent from the
+	// managed-by-scoped informer cache.
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: fileSecret},
+		Data:       map[string][]byte{tokenKey: []byte("s3cr3t")},
+	}
+	configMap := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: fileConfigMap},
+		Data:       map[string]string{"api-keys.json": "{}"},
+	}
+
+	base := proxyTestClientBuilder(scheme).
+		WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+		WithObjects(proxy, policy, secret, configMap).
+		Build()
+
+	// Client fails (and counts) Gets of the file sources; APIReader is the
+	// underlying store that holds them.
+	var clientSourceReads int
+	wrapped := interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			switch obj.(type) {
+			case *corev1.Secret:
+				if key.Name == fileSecret {
+					clientSourceReads++
+					// Simulate the RBAC get-only Secret path: a cached read
+					// would start a denied list/watch informer.
+					return apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, key.Name, nil)
+				}
+			case *corev1.ConfigMap:
+				if key.Name == fileConfigMap {
+					clientSourceReads++
+					// Simulate the managed-by-scoped cache: an unlabeled
+					// user ConfigMap reads back as NotFound.
+					return apierrors.NewNotFound(schema.GroupResource{Resource: "configmaps"}, key.Name)
+				}
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	r := &ProxyReconciler{Client: wrapped, APIReader: base, Scheme: scheme}
+	key := client.ObjectKeyFromObject(proxy)
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	got := &praxisv1alpha1.Proxy{}
+	if err := base.Get(ctx, key, got); err != nil {
+		t.Fatalf("get proxy: %v", err)
+	}
+	resolved := apimeta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeResolvedRefs)
+	if resolved == nil || resolved.Status != metav1.ConditionTrue {
+		t.Fatalf("ResolvedRefs = %+v, want True: file sources must resolve via APIReader", resolved)
+	}
+	if clientSourceReads != 0 {
+		t.Errorf("file-source reads hit the cached Client %d times, want 0 (must use APIReader)", clientSourceReads)
 	}
 }

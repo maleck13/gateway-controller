@@ -48,8 +48,8 @@ const (
 	tlsCertificateKey = "tls.crt"
 	tlsPrivateKeyKey  = "tls.key"
 	// unresolvedRefRequeueInterval polls for referenced objects that do
-	// not exist yet: referenced Secrets are not owned by the proxy, so
-	// their creation does not trigger a reconcile.
+	// not exist yet: referenced Secrets and user-owned ConfigMaps are not
+	// owned by the proxy, so their creation does not trigger a reconcile.
 	unresolvedRefRequeueInterval = 30 * time.Second
 	// configMapPruneRequeueInterval backstops the prune of an orphaned
 	// config ConfigMap that survived a reconcile because its Deployment
@@ -210,9 +210,9 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	// mounts and projects are resolved here. An unresolved reference
 	// is reported in status rather than published as a pod that can
 	// never start: the Deployment would block on a missing Secret
-	// volume or env key. Referenced Secrets are not owned by the
-	// proxy, so their creation cannot trigger a reconcile; the
-	// unresolved path requeues to poll for them.
+	// volume or env key. Referenced Secrets and user-owned ConfigMaps
+	// are not owned by the proxy, so their creation cannot trigger a
+	// reconcile; the unresolved path requeues to poll for them.
 	// Render-time unresolved references (a cross-namespace Policy declaring
 	// files, which needs an M2 copy) join the missing-object references the
 	// resolver finds, so both surface in one ResolvedRefs=false message.
@@ -545,18 +545,23 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 		}
 	}
 	// File projections resolve against same-namespace Secrets/ConfigMaps.
-	// Every key a reference explicitly requested (proj.RequiredKeys) must be
-	// present, even when the whole source is mounted — a sibling reference
-	// may mount the whole source while another names a specific key, and
-	// that key is still required. A projection that requests no explicit key
-	// (pure whole-source) has no RequiredKeys and so tolerates any contents.
-	// Messages name only the kind, source and key — never values — so an
-	// unresolved reference never leaks Secret contents.
+	// Both are read uncached via APIReader, like the TLS and SecretEnv
+	// Secrets above: the controller requests only get on Secrets (a cached
+	// read would start a denied list/watch informer), and the ConfigMap
+	// informer cache is scoped to managed-by=gateway-controller, so a cached
+	// read would miss unlabeled user-owned ConfigMap sources. Every key a
+	// reference explicitly requested (proj.RequiredKeys) must be present, even
+	// when the whole source is mounted — a sibling reference may mount the
+	// whole source while another names a specific key, and that key is still
+	// required. A projection that requests no explicit key (pure whole-source)
+	// has no RequiredKeys and so tolerates any contents. Messages name only the
+	// kind, source and key — never values — so an unresolved reference never
+	// leaks Secret contents.
 	for _, proj := range projections {
 		switch proj.Kind {
 		case sourceKindSecret:
 			secret := &corev1.Secret{}
-			err := r.Get(ctx, client.ObjectKey{Namespace: proj.Namespace, Name: proj.Source}, secret)
+			err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: proj.Namespace, Name: proj.Source}, secret)
 			switch {
 			case apierrors.IsNotFound(err):
 				unresolved = append(unresolved, fmt.Sprintf("filter chain %q: file secret %q not found", proj.Chain, proj.Source))
@@ -571,7 +576,7 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 			}
 		case sourceKindConfigMap:
 			cm := &corev1.ConfigMap{}
-			err := r.Get(ctx, client.ObjectKey{Namespace: proj.Namespace, Name: proj.Source}, cm)
+			err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: proj.Namespace, Name: proj.Source}, cm)
 			switch {
 			case apierrors.IsNotFound(err):
 				unresolved = append(unresolved, fmt.Sprintf("filter chain %q: file configmap %q not found", proj.Chain, proj.Source))
