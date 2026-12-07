@@ -538,7 +538,7 @@ func TestMountLayoutKey(t *testing.T) {
 		t.Parallel()
 
 		projs := []sourceProjection{
-			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds"},
+			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds", WholeSource: true, RequiredKeys: []string{"token"}},
 		}
 		got, err := mountLayoutKey(projs, nil)
 		if err != nil {

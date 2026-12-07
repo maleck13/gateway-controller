@@ -241,7 +241,8 @@ func planProjections(chain, namespace string, refs []praxisv1alpha1.FileReferenc
 // A filename change publishes a new config/documents pair so running pods cannot
 // reload a config_path before the independently updated documents volume has it.
 // Document contents are excluded: editing an existing document still hot-reloads
-// through the same ConfigMap pair without rolling the Deployment.
+// through the same ConfigMap pair without rolling the Deployment. For layouts
+// with policy documents, validation-only RequiredKeys are excluded as well.
 //
 // TLS mounts are deliberately excluded: they already force a rollout through
 // Listeners in computeStartupRevision, so keying on them here would rename every
@@ -261,9 +262,29 @@ func mountLayoutKey(projections []sourceProjection, policyDocumentNames []string
 	sorted := slices.Clone(projections)
 	slices.SortFunc(sorted, compareProjections)
 	if len(policyDocumentNames) > 0 {
+		type mountedProjection struct {
+			Chain       string
+			Kind        sourceKind
+			Namespace   string
+			Source      string
+			Keys        []string
+			WholeSource bool
+			Path        string
+		}
+		var mounts []mountedProjection
+		if sorted != nil {
+			mounts = make([]mountedProjection, len(sorted))
+		}
+		for index, projection := range sorted {
+			mounts[index] = mountedProjection{
+				Chain: projection.Chain, Kind: projection.Kind, Namespace: projection.Namespace,
+				Source: projection.Source, Keys: projection.Keys, WholeSource: projection.WholeSource,
+				Path: projection.Path,
+			}
+		}
 		names := slices.Clone(policyDocumentNames)
 		slices.Sort(names)
-		return computeRevision(sorted, names)
+		return computeRevision(mounts, names)
 	}
 	return computeRevision(sorted)
 }

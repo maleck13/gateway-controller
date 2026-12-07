@@ -11,11 +11,179 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 )
+
+func TestMountLayoutKey_PolicyMountIdentity(t *testing.T) {
+	t.Parallel()
+	names := []string{"/etc/praxis/policies/main_default_guard.yaml"}
+	projection := sourceProjection{
+		Chain: "main", Kind: sourceKindSecret, Namespace: "default", Source: "keys",
+		WholeSource: true, Path: "/var/run/praxis/filter-chains/main/files/default/keys",
+	}
+	want, err := mountLayoutKey([]sourceProjection{projection}, names)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range [][]string{nil, {"a"}, {"b"}} {
+		projection.RequiredKeys = required
+		input := []sourceProjection{projection}
+		original := []sourceProjection{projection}
+		original[0].RequiredKeys = slices.Clone(required)
+		got, err := mountLayoutKey(input, names)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("validation-only RequiredKeys %v changed the key: got %q, want %q", required, got, want)
+		}
+		if !reflect.DeepEqual(input, original) {
+			t.Errorf("hashing modified the original projection: got %+v, want %+v", input, original)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*sourceProjection)
+	}{
+		{"chain", func(p *sourceProjection) { p.Chain = "other" }},
+		{"kind", func(p *sourceProjection) { p.Kind = sourceKindConfigMap }},
+		{"namespace", func(p *sourceProjection) { p.Namespace = "other" }},
+		{"source", func(p *sourceProjection) { p.Source = "other" }},
+		{"selected keys", func(p *sourceProjection) { p.Keys = []string{"b"} }},
+		{"whole source", func(p *sourceProjection) { p.WholeSource = true }},
+		{"path", func(p *sourceProjection) { p.Path = "/different/mount/path" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			before := projection
+			before.WholeSource = false
+			before.Keys = []string{"a"}
+			after := before
+			tc.change(&after)
+			beforeKey, err := mountLayoutKey([]sourceProjection{before}, names)
+			if err != nil {
+				t.Fatal(err)
+			}
+			afterKey, err := mountLayoutKey([]sourceProjection{after}, names)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if beforeKey == afterKey {
+				t.Fatalf("changed mount field %s must change the layout key", tc.name)
+			}
+		})
+	}
+
+	t.Run("policy-only keys preserve nil and empty projection encoding", func(t *testing.T) {
+		t.Parallel()
+		for _, projections := range [][]sourceProjection{nil, {}} {
+			got, err := mountLayoutKey(projections, names)
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacy, err := computeRevision(projections, names)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != legacy {
+				t.Errorf("policy-only key changed: got %q, want %q", got, legacy)
+			}
+		}
+	})
+}
+
+func TestReconcileProxy_WholeSourcePolicyRequiredKeyDoesNotRoll(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	proxy := policyRefProxy()
+	policy := guardPolicy("file: praxis://files/all\n")
+	required := "a"
+	policy.Spec.Files = []praxisv1alpha1.FileReference{
+		{Name: "all", ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "keys"}},
+		{Name: "required", ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "keys", Key: &required}},
+	}
+	source := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "keys", Namespace: "default"},
+		Data:       map[string]string{"a": "first", "b": "second"},
+	}
+	cl := proxyTestClientBuilder(scheme).
+		WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+		WithObjects(proxy, policy, source).Build()
+	reconciler := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	key := client.ObjectKeyFromObject(proxy)
+	reconcile := func() {
+		t.Helper()
+		if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+	}
+	reconcile()
+	before := &appsv1.Deployment{}
+	if err := cl.Get(ctx, key, before); err != nil {
+		t.Fatal(err)
+	}
+	volume, found := findPolicyVolume(before)
+	if !found || volume.ConfigMap == nil {
+		t.Fatal("deployment must mount policy documents")
+	}
+	config := fetchConfigMap(t, cl, configVolumeCMName(t, before))
+	documents := fetchConfigMap(t, cl, volume.ConfigMap.Name)
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(policy), policy); err != nil {
+		t.Fatal(err)
+	}
+	required = "b"
+	policy.Spec.Files[1].ConfigMapRef.Key = &required
+	if err := cl.Update(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	after := &appsv1.Deployment{}
+	if err := cl.Get(ctx, key, after); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before.Spec.Template, after.Spec.Template) {
+		t.Error("changing validation-only required keys must not change the ConfigMap pair or PodTemplate")
+	}
+	afterVolume, found := findPolicyVolume(after)
+	if !found || afterVolume.ConfigMap == nil || afterVolume.ConfigMap.Name != documents.Name || configVolumeCMName(t, after) != config.Name {
+		t.Error("changing validation-only required keys must keep both ConfigMap names")
+	}
+	for _, original := range []*corev1.ConfigMap{config, documents} {
+		if got := fetchConfigMap(t, cl, original.Name); !maps.Equal(got.Data, original.Data) {
+			t.Errorf("ConfigMap %q content unexpectedly changed", original.Name)
+		}
+	}
+
+	// RequiredKeys still validates explicitly named keys even though the entire
+	// source is mounted; removing b must gate publication, not silently succeed.
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(source), source); err != nil {
+		t.Fatal(err)
+	}
+	delete(source.Data, "b")
+	if err := cl.Update(ctx, source); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	current := &praxisv1alpha1.Proxy{}
+	if err := cl.Get(ctx, key, current); err != nil {
+		t.Fatal(err)
+	}
+	condition := apimeta.FindStatusCondition(current.Status.Conditions, praxisv1alpha1.ConditionTypeResolvedRefs)
+	if condition == nil || condition.Status != metav1.ConditionFalse || !strings.Contains(condition.Message, `lacks key "b"`) {
+		t.Errorf("missing required key must be unresolved: %+v", condition)
+	}
+	for _, original := range []*corev1.ConfigMap{config, documents} {
+		if got := fetchConfigMap(t, cl, original.Name); !maps.Equal(got.Data, original.Data) || got.ResourceVersion != original.ResourceVersion {
+			t.Errorf("ConfigMap %q changed while references were unresolved", original.Name)
+		}
+	}
+}
 
 func TestMountLayoutKey_PolicyDocumentNames(t *testing.T) {
 	t.Parallel()

@@ -294,6 +294,14 @@ file projections, changes the key and rolls the Deployment. Previous ConfigMaps
 are retained unchanged until the rollout converges, then pruned if owned by the
 Proxy.
 
+For layouts with Policy documents, each file projection contributes `Chain`,
+`Kind`, `Namespace`, `Source`, `Keys`, `WholeSource` and `Path` to the key.
+`RequiredKeys` is validation-only and is excluded: changing which keys must
+exist in an already whole-mounted source does not change its mount identity.
+Missing required keys still prevent publication. Selected-key projections
+remain distinguished by `Keys`. File-only layouts retain their existing hash
+calculation for compatibility.
+
 The document set participates because native configuration and Policy documents
 arrive through separate volumes. Updating them in place could expose a new
 `config_path` before its document arrives, or remove a document while the old

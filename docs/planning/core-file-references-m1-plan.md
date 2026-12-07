@@ -261,6 +261,13 @@ tests verify publication, not runtime reload. The paired revision avoids new
 configuration referencing a document before its separate volume updates, or old
 configuration losing a document while it is still in use.
 
+For layouts with Policy documents, hash only each projection's mounted fields:
+`Chain`, `Kind`, `Namespace`, `Source`, `Keys`, `WholeSource` and `Path`.
+Exclude validation-only `RequiredKeys` without changing reference validation.
+Changing required keys in a whole-source mount must not roll the Deployment;
+changing selected `Keys` still must. Preserve the legacy file-only hash and
+the existing policy-only key when there are no file projections.
+
 ConfigMap keys cannot contain `/`, so mounted filenames and `config_path` are
 flat: `<ns>_<name>.yaml` for file-less Policies, shared across chains, and
 `<chain>_<ns>_<name>.yaml` for Policies with files (1E-ii). Names exceeding 253
