@@ -296,6 +296,70 @@ documents approaching the ConfigMap limit remains out of scope.
 
 **Interfaces — Consumes:** `rewriteFileURIs` (1D), `planProjections` (1B), 1E-i publication.
 
+### Policy rendering invariants
+
+The controller treats the Policy document as opaque configuration except for
+file-reference string values. Parsing and emitting YAML must preserve its
+meaning outside those replacements; matching formatting or comments is not
+the contract. Data-plane changes are outside this task.
+
+- **Complete string values only:** resolve a string whose entire decoded value
+  is a valid `praxis://files/<name>` or `praxis://files` reference. Apply this
+  through nested mappings and sequences, including quoted/escaped strings.
+  Leave embedded URI text and mapping keys unchanged. Malformed references and
+  undeclared names are errors, including when `spec.files` is empty.
+- **Preserve unrelated values:** retain scalar types and values, numeric
+  precision, multiline content and trailing-newline semantics. Preserve the
+  meaning of supported aliases and merge keys; rewriting a value must not
+  change a mapping key that shares an anchor. Custom tags must either retain
+  their meaning unchanged or produce an explicit error when safe handling is
+  unsupported; they must not silently become ordinary strings.
+- **One unambiguous document:** reject additional YAML documents, malformed
+  trailing YAML and duplicate mapping keys. Never publish only the first
+  document or silently choose between duplicate keys. Mapping keys must be
+  scalars (including scalar aliases); reject collection-valued keys explicitly
+  rather than rewriting a container shared between a key and a value. Standard
+  merge keys remain supported, including explicit overrides of merged fields.
+- **Immutable source and chain isolation:** never mutate the stored
+  `spec.document`. File-less Policies are published verbatim after validation.
+  A Policy with files renders separately for each consuming chain; repeated
+  references within that chain share its rendered copy and projections.
+- **Fuzz preservation:** seeded fuzz tests exercise accepted and rejected YAML,
+  assert no panics and no source mutation, and compare successful output with
+  an expected semantic tree where only resolved URI string values differ.
+  Include scalar types, block strings, quoting/escaping, aliases, merge keys,
+  duplicate keys, tags and document boundaries in the seed corpus.
+
+Unit tests enforce these controller-side invariants. Integration tests verify
+publication and mounting. Parsing output with the same Go YAML library does
+not establish equivalent interpretation by Praxis: the file-reference E2E
+test remains skipped pending a suitable runtime plugin. Do not count that
+skipped test as evidence of runtime compatibility or file consumption.
+
+**Verification follow-up (2026-12-07):** tests in
+`pkg/controller/praxis/policy_document_test.go` cover the following contracts:
+
+- [x] Document-boundary, trailing-content and duplicate-key rejection, both
+  with and without declared files (`TestPolicyDocumentRejectsAmbiguousYAML`).
+  Tests exposed silent document truncation and duplicate-key acceptance before
+  the decoder and retained-node validation fixes.
+- [x] Multiline content, trailing newlines and quoted/escaped URI values
+  (`TestPolicyDocumentPreservesYAMLSemantics`). Fuzzing also exposed implicit
+  nulls in flow mappings being emitted as empty strings; empty null scalars
+  now receive explicit YAML null tags before emission. Regression fixtures
+  and the saved fuzz corpus check both null type and scalar text.
+- [x] Container aliases, scalar key aliases, merge keys with overrides, custom
+  tags and explicit rejection of collection-valued mapping keys (both table
+  tests above). Unrelated tag, scalar value and structure assertions compare
+  retained YAML nodes without converting numbers through Go values.
+- [x] Seeded fuzzing (`FuzzPolicyDocumentRendering`) compares accepted output
+  against independently specified replacement paths, checks source immutability
+  and exercises arbitrary YAML. A generated valid document must also succeed
+  for every fuzz input, preventing blanket rejection from satisfying the test.
+
+Run the unit suite, race detector and a bounded fuzz session when changing the
+renderer. Keep runtime verification tracked separately in Step 5.
+
 - [x] **Step 1 — Write failing tests:**
   - document with `path: praxis://files/api-keys` is rewritten to the resolved per-chain path in the rendered copy; the **stored** `spec.document` is unchanged. *(`TestRenderProxyConfig_PolicyFiles`)*
   - the Policy's Secret/ConfigMap sources are added to the chain projection.
