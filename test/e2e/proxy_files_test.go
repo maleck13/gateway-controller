@@ -187,7 +187,7 @@ var _ = Describe("Proxy file references", func() {
 			keyedFile := sourceDir + "/token"
 
 			var baselineConfigName string
-			var baselinePods map[types.UID]bool
+			var baselinePods map[types.UID]map[string]int32
 			By("waiting for the created Proxy to resolve and mount the keyed reference")
 			Eventually(func(gom Gomega, ctx context.Context) {
 				expectRuntimeReady(gom, ctx, objKey)
@@ -208,7 +208,7 @@ var _ = Describe("Proxy file references", func() {
 				gom.Expect(config.Data["config.yaml"]).To(ContainSubstring(keyedFile))
 
 				var err error
-				baselinePods, err = proxyPodUIDs(ctx, namespace.Name)
+				baselinePods, err = proxyPodRestarts(ctx, namespace.Name)
 				gom.Expect(err).NotTo(HaveOccurred())
 				gom.Expect(baselinePods).To(HaveLen(1))
 			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
@@ -233,11 +233,12 @@ var _ = Describe("Proxy file references", func() {
 				gom.Expect(config.Data["config.yaml"]).To(ContainSubstring("418"))
 			}).WithContext(ctx).WithTimeout(proxyReloadTimeout).WithPolling(proxyPollInterval).Should(Succeed())
 
-			By("confirming no rollout followed the content edits")
+			By("confirming no rollout or container restart followed the content edits")
 			Consistently(func(gom Gomega, ctx context.Context) {
-				pods, err := proxyPodUIDs(ctx, namespace.Name)
+				pods, err := proxyPodRestarts(ctx, namespace.Name)
 				gom.Expect(err).NotTo(HaveOccurred())
-				gom.Expect(pods).To(Equal(baselinePods))
+				gom.Expect(pods).To(Equal(baselinePods),
+					"content edits must preserve pod UIDs and container restart counts")
 				deployment := &appsv1.Deployment{}
 				gom.Expect(k8sClient.Get(ctx, objKey, deployment)).To(Succeed())
 				gom.Expect(configVolumeConfigMapName(deployment)).To(Equal(baselineConfigName))
@@ -289,7 +290,7 @@ var _ = Describe("Proxy file references", func() {
 				gom.Expect(config.Data["config.yaml"]).NotTo(ContainSubstring(keyedFile))
 
 				// The baseline pod was replaced: the surviving pod is a fresh one.
-				pods, err := proxyPodUIDs(ctx, namespace.Name)
+				pods, err := proxyPodRestarts(ctx, namespace.Name)
 				gom.Expect(err).NotTo(HaveOccurred())
 				gom.Expect(pods).To(HaveLen(1))
 				for uid := range pods {
@@ -308,21 +309,6 @@ func staticResponseFileConfig(status int, uri string) *runtime.RawExtension {
 	raw, err := json.Marshal(map[string]any{"status": status, "body": uri})
 	Expect(err).NotTo(HaveOccurred())
 	return &runtime.RawExtension{Raw: raw}
-}
-
-// proxyPodUIDs returns the set of live Proxy pod UIDs in a namespace. A rollout
-// replaces the set; an in-place content or configuration edit leaves it
-// unchanged, so comparing sets distinguishes the two update paths.
-func proxyPodUIDs(ctx context.Context, namespace string) (map[types.UID]bool, error) {
-	restarts, err := proxyPodRestarts(ctx, namespace)
-	if err != nil {
-		return nil, err
-	}
-	uids := make(map[types.UID]bool, len(restarts))
-	for uid := range restarts {
-		uids[uid] = true
-	}
-	return uids, nil
 }
 
 // configVolumeConfigMapName returns the ConfigMap name the Deployment's config
