@@ -25,6 +25,72 @@ func policyDocumentFixture(document string) *praxisv1alpha1.Policy {
 	}
 }
 
+func TestPolicyDocumentWithoutURIValuesIsVerbatim(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, document string }{
+		{"formatting", "# header\n---\nsettings:\n    name: 'quoted' # inline comment\n    other: \"double quoted\"\n...\n# trailer\n"},
+		{"URI only in comment", "mode: 'unchanged' # praxis://files/keys\n"},
+		{"URI only in key", "'praxis://files/keys': unchanged\n"},
+		{"URI embedded in text", "text: 'prefix praxis://files/keys suffix'\n"},
+		{"scalar aliases", "name: &name 'unchanged'\ncopy: *name\n"},
+		{"URI key and ordinary scalar key alias", "name: &key 'unchanged'\n? *key\n: untouched\n'praxis://files/keys': unchanged\n"},
+		{"custom tags", "value: !opaque 'praxis://files/keys'\nrecord: !record {name: 'unchanged'}\n"},
+		{"implicit null", "values: {unset}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, withFiles := range []bool{false, true} {
+				policy := policyDocumentFixture(tc.document)
+				path := "/etc/praxis/policies/main_default_guard.yaml"
+				if !withFiles {
+					policy.Spec.Files = nil
+					path = "/etc/praxis/policies/default_guard.yaml"
+				}
+				published, err := rewritePolicyDocument(policy, "main")
+				if err != nil {
+					t.Fatalf("withFiles=%v: validate document: %v", withFiles, err)
+				}
+				if published != tc.document {
+					t.Errorf("withFiles=%v: document without URI values changed: got %q, want %q", withFiles, published, tc.document)
+				}
+				got, err := renderProxyConfig(t.Context(), newRenderReader(t, policy), policyFileRefSpec(""), "default", "")
+				if err != nil {
+					t.Fatalf("withFiles=%v: render document: %v", withFiles, err)
+				}
+				if got.PolicyDocuments[path] != tc.document {
+					t.Errorf("withFiles=%v: collected document changed: got %q, want %q", withFiles, got.PolicyDocuments[path], tc.document)
+				}
+				if policy.Spec.Document != tc.document {
+					t.Fatal("rendering mutated the original Policy document")
+				}
+			}
+		})
+	}
+}
+
+func TestPolicyDocumentRejectsInvalidURIValues(t *testing.T) {
+	t.Parallel()
+	for _, document := range []string{
+		"file: praxis://files/missing\n",
+		"file: praxis://files/keys/extra\n",
+		"file: \"praxis:\\x2f\\u002ffiles/missing\"\n",
+		"&key praxis://files/missing: untouched\nfile: *key\n",
+	} {
+		t.Run(document, func(t *testing.T) {
+			t.Parallel()
+			for _, withFiles := range []bool{false, true} {
+				policy := policyDocumentFixture(document)
+				if !withFiles {
+					policy.Spec.Files = nil
+				}
+				if _, err := rewritePolicyDocument(policy, "main"); err == nil {
+					t.Errorf("withFiles=%v: expected invalid or undeclared URI value to fail", withFiles)
+				}
+			}
+		})
+	}
+}
+
 func TestPolicyDocumentRejectsAmbiguousYAML(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ name, document string }{
@@ -132,14 +198,25 @@ func FuzzPolicyDocumentRendering(f *testing.F) {
 			t.Fatal(err)
 		}
 		structured := string(generated)
-		for _, input := range []string{structured, document} {
+		generated, err = yamlv3.Marshal(map[string]any{"text": "literal " + document})
+		if err != nil {
+			t.Fatal(err)
+		}
+		verbatim := "# original formatting\n---\n" + string(generated) + "...\n# trailing comment\n"
+		for _, tc := range []struct {
+			input       string
+			mustSucceed bool
+		}{
+			{structured, true}, {verbatim, true}, {document, false},
+		} {
+			input := tc.input
 			policy := policyDocumentFixture(input)
 			published, err := rewritePolicyDocument(policy, "main")
 			if policy.Spec.Document != input {
 				t.Fatal("rendering mutated the original Policy document")
 			}
 			if err != nil {
-				if input == structured {
+				if tc.mustSucceed {
 					t.Fatalf("rejected generated valid YAML: %v", err)
 				}
 				continue
@@ -173,6 +250,7 @@ func assertPolicyDocumentSemantics(t testing.TB, original, published string) {
 		key           bool
 	}
 	seen := make(map[pair]bool)
+	rewritten := false
 	var compare func(*yamlv3.Node, *yamlv3.Node, bool)
 	compare = func(before, after *yamlv3.Node, key bool) {
 		t.Helper()
@@ -207,10 +285,16 @@ func assertPolicyDocumentSemantics(t testing.TB, original, published string) {
 			if after.Value != want {
 				t.Fatalf("scalar changed incorrectly (mapping key=%v): got %q, want %q; original=%q; published=%q", key, after.Value, want, original, published)
 			}
+			if want != before.Value {
+				rewritten = true
+			}
 		}
 		for i, child := range before.Content {
 			compare(child, after.Content[i], key || before.Kind == yamlv3.MappingNode && i%2 == 0)
 		}
 	}
 	compare(parse(original), parse(published), false)
+	if !rewritten && published != original {
+		t.Fatalf("document without URI substitutions changed: got %q, want %q", published, original)
+	}
 }

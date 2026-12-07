@@ -730,8 +730,8 @@ func renderPolicy(
 // resolve, so it must surface as a render error rather than be published
 // verbatim. A document with no file URIs validates cleanly.
 func validatePolicyDocumentFileURIs(policy *praxisv1alpha1.Policy, chain string) error {
-	// With no declared files, any URI rewrite returns an error; the rewritten
-	// document is discarded (a file-less Policy is published verbatim).
+	// With no declared files, any URI value returns an error. The renderer
+	// validates the YAML and returns its original bytes when no values resolve.
 	_, err := rewritePolicyDocument(policy, chain)
 	return err
 }
