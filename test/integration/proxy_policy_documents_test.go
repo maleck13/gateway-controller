@@ -71,6 +71,19 @@ func reconcilePolicyProxy(ctx context.Context, proxy *praxisv1alpha1.Proxy) erro
 	return err
 }
 
+// enqueuePolicyFileRecovery changes test-owned metadata so dependency recovery
+// runs through the manager's queue, serialised with any pending reconciliation.
+func enqueuePolicyFileRecovery(ctx context.Context, proxy *praxisv1alpha1.Proxy, stage string) {
+	got := &praxisv1alpha1.Proxy{}
+	Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got)).To(Succeed())
+	patch := client.MergeFrom(got.DeepCopy())
+	if got.Annotations == nil {
+		got.Annotations = make(map[string]string)
+	}
+	got.Annotations["test.praxis.io/file-source-stage"] = stage
+	Expect(k8sClient.Patch(ctx, got, patch)).To(Succeed())
+}
+
 func expectUnresolvedPolicyFiles(ctx context.Context, proxy *praxisv1alpha1.Proxy, message string) {
 	Eventually(func(gom Gomega) {
 		got := &praxisv1alpha1.Proxy{}
@@ -201,13 +214,13 @@ var _ = Describe("Policy document publication", func() {
 		}
 		Expect(k8sClient.Create(ctx, secret)).To(Succeed())
 		DeferCleanup(func(ctx context.Context) error { return client.IgnoreNotFound(k8sClient.Delete(ctx, secret)) })
-		// Sources are polled every 30s rather than watched. Invoke the same
-		// reconciler to exercise recovery without adding a 30s delay per stage.
-		Expect(reconcilePolicyProxy(ctx, proxy)).To(Succeed())
+		// Sources are polled every 30s rather than watched. A metadata update
+		// enqueues recovery without bypassing the manager's serialisation.
+		enqueuePolicyFileRecovery(ctx, proxy, "secret-created")
 		expectUnresolvedPolicyFiles(ctx, proxy, `lacks key "token"`)
 		secret.Data[key] = []byte("private-value")
 		Expect(k8sClient.Update(ctx, secret)).To(Succeed())
-		Expect(reconcilePolicyProxy(ctx, proxy)).To(Succeed())
+		enqueuePolicyFileRecovery(ctx, proxy, "key-added")
 		deploy, documents := publishedPolicyDocuments(ctx, proxy)
 		documentKey := "main_" + policy.Namespace + "_" + policy.Name + ".yaml"
 		root := "/var/run/praxis/filter-chains/main/files/" + policy.Namespace + "/"
