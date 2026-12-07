@@ -1696,11 +1696,11 @@ func TestBuildVolumes_OrderIndependentOfDeclaration(t *testing.T) {
 	sortProjections(projAB)
 	sortProjections(projBA)
 
-	keyAB, err := mountLayoutKey(projAB, false)
+	keyAB, err := mountLayoutKey(projAB, nil)
 	if err != nil {
 		t.Fatalf("mountLayoutKey(AB): %v", err)
 	}
-	keyBA, err := mountLayoutKey(projBA, false)
+	keyBA, err := mountLayoutKey(projBA, nil)
 	if err != nil {
 		t.Fatalf("mountLayoutKey(BA): %v", err)
 	}

@@ -285,13 +285,22 @@ keys at or below that limit retain these names.
 
 Both generated ConfigMaps use the same mount-layout key:
 `<proxy>-config-<layoutKey>` and `<proxy>-policies-<layoutKey>`. The key includes
-file projections and the presence of the policy-documents volume
-(`hasPolicyDocs`), even for a Policy without files. With neither projections nor
-documents, the native config keeps its historical `<proxy>-config` name.
-Document-only edits keep the layout key and update the current ConfigMap in
-place. Adding the first Policy, removing the last, or changing file projections
-changes the key and rolls the Deployment. Previous ConfigMaps are retained until
-the rollout converges, then pruned if owned by the Proxy.
+file projections and the sorted generated Policy document paths, even for
+Policies without files. Document contents are excluded. With neither
+projections nor documents, the native config keeps its historical
+`<proxy>-config` name. Content-only edits keep the layout key and update the
+current ConfigMap in place. Adding, removing or renaming a document, or changing
+file projections, changes the key and rolls the Deployment. Previous ConfigMaps
+are retained unchanged until the rollout converges, then pruned if owned by the
+Proxy.
+
+The document set participates because native configuration and Policy documents
+arrive through separate volumes. Updating them in place could expose a new
+`config_path` before its document arrives, or remove a document while the old
+configuration still references it. A fresh ConfigMap pair preserves the old
+paths for existing Pods while new Pods start with the matching pair. Adopting
+document-set keying changes existing Policy-using Proxies' ConfigMap names and
+causes a rollout; file-only layout keys remain unchanged.
 
 #### Alternatives considered
 
@@ -494,9 +503,9 @@ before changed contents take effect.
 3. Otherwise, update the current native configuration and rendered Policy files
    for Praxis to reload.
 
-Policy document edits use this flow when their file requirements fit the
-existing mounts. Mounted source data remain live while an invalid edit is
-pending.
+Policy document content edits use this flow when their file requirements fit
+the existing mounts and the set of generated document paths is unchanged.
+Mounted source data remain live while an invalid edit is pending.
 
 **Reason:** compatible edits can hot reload. An unresolved edit must not
 partially replace a working configuration.
@@ -505,8 +514,10 @@ partially replace a working configuration.
 
 Use this flow when the rendered volume or mount definitions change: adding a
 source, changing projected keys or paths, or switching between selected-key and
-whole-source projection. References already satisfied by existing mounts do not
-require it.
+whole-source projection. Also use it when generated Policy document paths are
+added, removed or renamed, even when the policy-documents volume is already
+mounted. Source references already satisfied by existing mounts do not require
+it unless they also change the generated document set.
 
 A configuration revision contains the generated native configuration and
 rendered Policy files for a mount layout.

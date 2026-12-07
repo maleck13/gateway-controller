@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"path"
 	"slices"
@@ -279,10 +280,10 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	// the existing ConfigMap, but one that changes which paths a pod must mount
 	// can only take effect in a fresh pod, so it must publish under a new name
 	// and roll the Deployment rather than mutate the ConfigMap pods have already
-	// mounted. The layout covers both file projections and the policy-documents
-	// volume: a file-less Policy adds no projections but still makes the pod
-	// mount that volume and the config reference a path under it.
-	layoutKey, err := mountLayoutKey(rendered.Projections, len(rendered.PolicyDocuments) > 0)
+	// mounted. The layout covers file projections and the generated policy
+	// document names: changing a config_path must publish a fresh pair so it
+	// cannot race independent ConfigMap volume updates in running pods.
+	layoutKey, err := mountLayoutKey(rendered.Projections, slices.Collect(maps.Keys(rendered.PolicyDocuments)))
 	if err != nil {
 		return ctrl.Result{}, "", err
 	}
@@ -296,8 +297,8 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	// Publish the policy documents the Deployment mounts before it is
 	// reconciled, so the ConfigMap exists when the pod template references it.
 	// The policy-documents ConfigMap is keyed on the same mount layout as the
-	// config ConfigMap, so a policy whose documents embed file paths rolls onto
-	// a fresh name when those paths change. When a Proxy references no policy
+	// config ConfigMap, so a changed document filename or file projection rolls
+	// onto a fresh pair. When a Proxy references no policy
 	// documents nothing is published: any prior <proxy>-policies-<hash>
 	// revision is reclaimed after rollout by pruneOrphanConfigMaps, never
 	// deleted eagerly here (an eager delete would also risk removing a
@@ -598,7 +599,7 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 
 // configMapName returns the name the config ConfigMap publishes under.
 // layoutKey is the mount-layout key mountLayoutKey derives from the proxy's
-// planned file projections and whether it mounts policy documents: empty for a
+// planned file projections and generated policy document names: empty for a
 // proxy that mounts neither, preserving the historical "<proxy>-config" name
 // with no churn, or a hash suffix that changes exactly when the pod-local mount
 // layout does, forcing a fresh ConfigMap (and the rollout that follows from
@@ -662,11 +663,10 @@ func (r *ProxyReconciler) reconcileConfigMap(ctx context.Context, proxy *praxisv
 // policiesConfigMapName returns the name the per-proxy policy-documents
 // ConfigMap publishes under. Like configMapName it carries the mount-layout key
 // (mountLayoutKey). The key is non-empty whenever the proxy mounts any policy
-// documents, so the name moves onto a fresh suffix when the policy-documents
-// volume appears or disappears, or when a policy's file sources change which
-// paths a pod mounts; old pods keep reading the documents that match their
-// mounts rather than hot-reloading a path they do not mount. A pure document
-// edit leaves the key unchanged, so it updates in place and hot-reloads.
+// documents, so a filename or file-projection change publishes a fresh pair.
+// Old pods keep reading the matching config and documents while their volumes
+// update independently. A document-content edit leaves the key unchanged,
+// so it updates in place and hot-reloads.
 func policiesConfigMapName(proxy *praxisv1alpha1.Proxy, layoutKey string) string {
 	base := proxy.Name + "-policies"
 	if layoutKey == "" {

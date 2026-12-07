@@ -237,14 +237,11 @@ func planProjections(chain, namespace string, refs []praxisv1alpha1.FileReferenc
 // Deployment rolls to pick it up), while an edit that leaves the mount layout
 // untouched keeps publishing the same name, which Praxis hot-reloads in place.
 //
-// The layout covers two mounts: the file projections, and the policy-documents
-// volume (hasPolicyDocs). The latter matters because a file-less Policy adds no
-// projections yet makes the pod mount the policy-documents volume and the config
-// reference a path under it; keying on its presence keeps the config ConfigMap
-// from being overwritten in place while pods that predate the volume still run
-// and would hot-reload a config_path they do not mount. Individual document
-// edits stay a hot reload: the volume is whole-mounted, so only its presence
-// (not which documents) is part of the key.
+// The layout includes file projections and the generated policy document names.
+// A filename change publishes a new config/documents pair so running pods cannot
+// reload a config_path before the independently updated documents volume has it.
+// Document contents are excluded: editing an existing document still hot-reloads
+// through the same ConfigMap pair without rolling the Deployment.
 //
 // TLS mounts are deliberately excluded: they already force a rollout through
 // Listeners in computeStartupRevision, so keying on them here would rename every
@@ -254,26 +251,22 @@ func planProjections(chain, namespace string, refs []praxisv1alpha1.FileReferenc
 // with neither — every proxy predating file references — keeps publishing the
 // historical, unsuffixed ConfigMap name with zero churn. A file-only proxy's key
 // is unchanged from before policy documents participated. Projections are sorted
-// by (Chain, Kind, Namespace, Source) before hashing, so reordering filter
-// chains — which does not change the mount layout — does not change the key.
-// Keys within each projection are already sorted by planProjections.
-func mountLayoutKey(projections []sourceProjection, hasPolicyDocs bool) (string, error) {
-	if len(projections) == 0 && !hasPolicyDocs {
+// by (Chain, Kind, Namespace, Source), and document names are sorted separately,
+// so declaration order does not change the key. Keys within each projection are
+// already sorted by planProjections. Neither input slice is changed.
+func mountLayoutKey(projections []sourceProjection, policyDocumentNames []string) (string, error) {
+	if len(projections) == 0 && len(policyDocumentNames) == 0 {
 		return "", nil
 	}
 	sorted := slices.Clone(projections)
 	slices.SortFunc(sorted, compareProjections)
-	if hasPolicyDocs {
-		return computeRevision(sorted, policyMountMarker)
+	if len(policyDocumentNames) > 0 {
+		names := slices.Clone(policyDocumentNames)
+		slices.Sort(names)
+		return computeRevision(sorted, names)
 	}
 	return computeRevision(sorted)
 }
-
-// policyMountMarker distinguishes a layout that mounts the policy-documents
-// volume from one that does not. It is folded into the key only when documents
-// are present, so a file-only proxy's key is identical to before the policy
-// mount participated and does not churn on upgrade.
-const policyMountMarker = "policy-documents"
 
 // compareProjections orders projections by (Chain, Kind, Namespace, Source):
 // the identity that fixes a projection's pod-local mount path, and all that

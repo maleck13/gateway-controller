@@ -385,7 +385,7 @@ func TestMountLayoutKey(t *testing.T) {
 	t.Run("no projections yields the empty key", func(t *testing.T) {
 		t.Parallel()
 
-		got, err := mountLayoutKey(nil, false)
+		got, err := mountLayoutKey(nil, nil)
 		if err != nil {
 			t.Fatalf("mountLayoutKey() unexpected error: %v", err)
 		}
@@ -406,11 +406,11 @@ func TestMountLayoutKey(t *testing.T) {
 			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds"},
 		}
 
-		keyA, err := mountLayoutKey(projsA, false)
+		keyA, err := mountLayoutKey(projsA, nil)
 		if err != nil {
 			t.Fatalf("mountLayoutKey(a) unexpected error: %v", err)
 		}
-		keyB, err := mountLayoutKey(projsB, false)
+		keyB, err := mountLayoutKey(projsB, nil)
 		if err != nil {
 			t.Fatalf("mountLayoutKey(b) unexpected error: %v", err)
 		}
@@ -429,11 +429,11 @@ func TestMountLayoutKey(t *testing.T) {
 			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "other-creds"},
 		}
 
-		keyA, err := mountLayoutKey(projsA, false)
+		keyA, err := mountLayoutKey(projsA, nil)
 		if err != nil {
 			t.Fatalf("mountLayoutKey(a) unexpected error: %v", err)
 		}
-		keyB, err := mountLayoutKey(projsB, false)
+		keyB, err := mountLayoutKey(projsB, nil)
 		if err != nil {
 			t.Fatalf("mountLayoutKey(b) unexpected error: %v", err)
 		}
@@ -456,11 +456,11 @@ func TestMountLayoutKey(t *testing.T) {
 			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds", Keys: []string{"secret"}},
 		}
 
-		keyA, err := mountLayoutKey(projsA, false)
+		keyA, err := mountLayoutKey(projsA, nil)
 		if err != nil {
 			t.Fatalf("mountLayoutKey(a) unexpected error: %v", err)
 		}
-		keyB, err := mountLayoutKey(projsB, false)
+		keyB, err := mountLayoutKey(projsB, nil)
 		if err != nil {
 			t.Fatalf("mountLayoutKey(b) unexpected error: %v", err)
 		}
@@ -482,13 +482,13 @@ func TestMountLayoutKey(t *testing.T) {
 			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds", WholeSource: true},
 		}
 
-		keyedKey, err := mountLayoutKey(keyed, false)
+		keyedKey, err := mountLayoutKey(keyed, nil)
 		if err != nil {
-			t.Fatalf("mountLayoutKey(keyed, false) unexpected error: %v", err)
+			t.Fatalf("mountLayoutKey(keyed, nil) unexpected error: %v", err)
 		}
-		wholeKey, err := mountLayoutKey(whole, false)
+		wholeKey, err := mountLayoutKey(whole, nil)
 		if err != nil {
-			t.Fatalf("mountLayoutKey(whole, false) unexpected error: %v", err)
+			t.Fatalf("mountLayoutKey(whole, nil) unexpected error: %v", err)
 		}
 		if keyedKey == wholeKey {
 			t.Errorf("mountLayoutKey() = %q for both, want distinct keys for keyed vs whole-source", keyedKey)
@@ -502,12 +502,12 @@ func TestMountLayoutKey(t *testing.T) {
 	t.Run("policy documents present yields a non-empty key with no projections", func(t *testing.T) {
 		t.Parallel()
 
-		got, err := mountLayoutKey(nil, true)
+		got, err := mountLayoutKey(nil, []string{"default_guard.yaml"})
 		if err != nil {
-			t.Fatalf("mountLayoutKey(nil, true) unexpected error: %v", err)
+			t.Fatalf("mountLayoutKey(nil, documents) unexpected error: %v", err)
 		}
 		if got == "" {
-			t.Errorf("mountLayoutKey(nil, true) = %q, want non-empty", got)
+			t.Errorf("mountLayoutKey(nil, documents) = %q, want non-empty", got)
 		}
 	})
 
@@ -519,13 +519,13 @@ func TestMountLayoutKey(t *testing.T) {
 		projs := []sourceProjection{
 			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds"},
 		}
-		without, err := mountLayoutKey(projs, false)
+		without, err := mountLayoutKey(projs, nil)
 		if err != nil {
-			t.Fatalf("mountLayoutKey(projs, false) unexpected error: %v", err)
+			t.Fatalf("mountLayoutKey(projs, nil) unexpected error: %v", err)
 		}
-		with, err := mountLayoutKey(projs, true)
+		with, err := mountLayoutKey(projs, []string{"default_guard.yaml"})
 		if err != nil {
-			t.Fatalf("mountLayoutKey(projs, true) unexpected error: %v", err)
+			t.Fatalf("mountLayoutKey(projs, documents) unexpected error: %v", err)
 		}
 		if without == with {
 			t.Errorf("mountLayoutKey() = %q with and without policy documents, want distinct keys", without)
@@ -540,16 +540,16 @@ func TestMountLayoutKey(t *testing.T) {
 		projs := []sourceProjection{
 			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds"},
 		}
-		got, err := mountLayoutKey(projs, false)
+		got, err := mountLayoutKey(projs, nil)
 		if err != nil {
-			t.Fatalf("mountLayoutKey(projs, false) unexpected error: %v", err)
+			t.Fatalf("mountLayoutKey(projs, nil) unexpected error: %v", err)
 		}
 		want, err := computeRevision(projs)
 		if err != nil {
 			t.Fatalf("computeRevision(projs) unexpected error: %v", err)
 		}
 		if got != want {
-			t.Errorf("mountLayoutKey(projs, false) = %q, want %q (unchanged file-only hash)", got, want)
+			t.Errorf("mountLayoutKey(projs, nil) = %q, want %q (unchanged file-only hash)", got, want)
 		}
 	})
 }
