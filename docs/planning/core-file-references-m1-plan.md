@@ -460,7 +460,8 @@ Secret list/watch permissions also authorise fetching complete Secret objects.
 ### 1F-i — Share metadata-only source and owned-ConfigMap watches
 
 **Files:** `pkg/controller/praxis/manager_options.go`,
-`manager_options_test.go`, `proxy_controller.go`; generated Core RBAC.
+`manager_options_test.go`, `proxy_controller.go`,
+`docs/PRAXIS_CORE_IMPORT.md`; generated Core RBAC.
 
 - [ ] Write failing wiring tests for unlabelled source visibility, metadata-only
   events, direct full-object reads and generated ConfigMap ownership events.
@@ -470,6 +471,18 @@ Secret list/watch permissions also authorise fetching complete Secret objects.
 - [ ] Retain Secret/ConfigMap DisableFor and APIReader reads. Do not create a
   parallel full-object informer. Secret RBAC is get/list/watch only. ConfigMap
   mutation permissions remain for owned outputs, never source labelling.
+- [ ] Ensure all owned-ConfigMap content reads, including the GET inside
+  `CreateOrUpdate` for native configuration and Policy documents, bypass the
+  cache even when importers omit `ClientOptions()` and supply a cache-backed
+  manager client. Do not rely on importer `DisableFor` settings to prevent
+  `CreateOrUpdate` from starting a typed ConfigMap informer through its GET.
+  Preserve the ConfigMap `Owns` registration with the `builder.OnlyMetadata`
+  option specified above; do not remove ownership event handling.
+- [ ] Update `docs/PRAXIS_CORE_IMPORT.md` in the same change as 1F. Replace the
+  get-only/no-informer Secret guarantee: permissions include `get`, `list` and
+  `watch`, the Secret informer is metadata-only, and Secret content reads still
+  use `APIReader` independently of importer client options. Explain that owned
+  ConfigMap content reads also bypass the cache without `ClientOptions()`.
 
 **Verify:** `go test -race ./pkg/controller/praxis`; `make manifests`.
 
@@ -505,6 +518,14 @@ Secret list/watch permissions also authorise fetching complete Secret objects.
 - [ ] Verify real metadata events, direct content reads, no source label writes,
   get/list/watch Secret permissions and generated ConfigMap ownership events.
   Unrelated sources and status-only updates do not fan out to unrelated Proxies.
+- [ ] Add an envtest with a manager built without `ClientOptions()`, registered
+  through `AddToManager`. Exercise creation and update of both native-config
+  and Policy-document ConfigMaps with the manager's cache-backed client supplied
+  to the reconciler, covering the GET performed by `CreateOrUpdate`.
+  Assert that publication succeeds and no typed/full-object ConfigMap informer
+  is started, while the metadata-only ConfigMap ownership watch still delivers
+  events. Observe informer creation without requesting a typed informer from
+  the test itself.
 - [ ] Metadata-only source edits cause no rollout. Assert no Secret contents in
   generated configuration/status/events/logs. These tests do not establish
   runtime file reload; retain the existing M1 runtime checks.

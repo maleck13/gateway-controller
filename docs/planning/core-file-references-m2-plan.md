@@ -453,9 +453,16 @@ needs a seam for a scenario) under `pkg/controller/praxis`.
 - [ ] Implement a minimal HTTPS receiver binary and container build for a test
   Pod behind a Service. Validate tokens through TokenReview and return a NeMo
   response verified against runtime source. Never log incoming token bytes.
+  Provide test-only observations of the presented token's in-memory SHA-256
+  digest and TokenReview identity/audience result, correlated to the request,
+  without exposing token bytes or changing the required NeMo response format.
 - [ ] Add the new Make target `e2e-token-receiver-image` to build/load this
   local fixture using the repository's existing container engine/kind tooling.
-  This target is new work, not an existing command. Test malformed requests,
+  Invoke it as the final `kind-up` recipe step, after `hack/setup-kind.sh`
+  succeeds, so the image is built and loaded into `KIND_CLUSTER_NAME` after
+  cluster creation and before `test-e2e` runs. Use a recipe step, not a
+  prerequisite that could run before cluster creation. This target is new work,
+  not an existing command. Test malformed requests,
   TokenReview failures, audience mismatch and safe diagnostic output.
 
 **Dependencies:** checkpoint C. **Scope:** medium.
@@ -463,10 +470,14 @@ needs a seam for a scenario) under `pkg/controller/praxis`.
 (new), and `Makefile`. Verify base image and container build/load commands
 against official sources before pinning them; no guessed image tags or flags.
 **Verify:** `go test ./test/e2e/testdata/tokenreceiver/...`; after implementing
-its recipe, `make e2e-token-receiver-image`.
+the target and wiring, `make kind-up` must run `e2e-token-receiver-image` after
+`hack/setup-kind.sh` and successfully build/load the fixture image.
 
 #### Task 2D-1b — Prove a real Proxy consumes the projected token
 
+- [ ] Run `make kind-up`, including its final `e2e-token-receiver-image` step
+  from 2D-1a after `hack/setup-kind.sh`. Verify the receiver image is loaded into
+  the created kind cluster before running `make test-e2e`.
 - [ ] Verify the selected runtime image supports `ai_guardrails` NeMo token-file
   consumption and reload. Deploy the receiver fixture from 2D-1a in a test Pod
   behind a Service (do not assume Pods can reach a host test listener). Supply
@@ -482,7 +493,8 @@ its recipe, `make e2e-token-receiver-image`.
 `test/e2e/serviceaccount_receiver_test.go` (new), existing e2e helper/suite files
 only where required (maximum five handwritten files). Fixture packaging is
 owned by 2D-1a; this task owns Kubernetes fixture resources and traffic assertions.
-**Verify:** `make kind-up`; `make test-e2e`.
+**Verify:** `make kind-up` (cluster setup, then `e2e-token-receiver-image`);
+`make test-e2e` only after image loading succeeds.
 **Do not substitute:** returning a rewritten path from static_response proves
 rendering, not token consumption. If the pinned image lacks the consumer, use
 the existing verified image override and record the exact tested image.
@@ -490,9 +502,22 @@ the existing verified image override and record the exact tested image.
 #### Task 2D-2 — Prove Kubernetes rotation reaches the consumer
 
 - [ ] Use minimum supported requested lifetime, wait for an actual token change
-  in the same Pod UID, and prove requests are authenticated after the change.
-  Compare in-memory digests/issued-at metadata; never log tokens. Decode alone
-  is not authentication: use TokenReview outcomes for identity/audience.
+  in the same Pod UID, and pin the tested requests to that Pod. Record the old
+  and rotated file's in-memory SHA-256 digests and require them to differ.
+  For a request accepted by the receiver, require the presented token's digest
+  from 2D-1a to match the rotated file's digest, not the old digest, alongside a
+  successful TokenReview for the selected identity/audience. Retry observations
+  if another rotation races the comparison. Authentication after a file change
+  or issued-at metadata alone is insufficient: the old token may still be valid.
+  Never log or echo token bytes, including in assertion failures.
+- [ ] Verify the evidence would reject a consumer that keeps sending the old,
+  still-valid token after file rotation. A test-only filter compiled into the
+  test Praxis image may help read the projected file and echo only its digest;
+  verify runtime extension/build support before choosing that fixture and scope
+  any additional fixture work separately. Such a probe supplements the real
+  consumer/receiver comparison; it cannot by itself prove which token the
+  consumer sent. Record the exact test image and preserve the same-Pod-UID
+  requirement without restarting the Pod or consumer to force a reread.
 - [ ] Set a runtime test budget from the issued lifetime and observed kubelet
   behaviour, within or explicitly extending the existing 30-minute e2e suite
   limit. Record issued expiration; cluster extension may make a default-audience
