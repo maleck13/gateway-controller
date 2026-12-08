@@ -2,9 +2,9 @@
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| M1 | Same-namespace file references and Policy documents | Core implemented; metadata watches and remaining verification outstanding. |
-| M2 | Proxy-owned service account token projections | Designed, not built. |
-| M3 | Cross-namespace Secret/ConfigMap delivery | Proposed. |
+| M1 | Same-namespace file references and Policy documents | Resolution, mounting and Policy-document publication implemented (unit/integration green); metadata watches (1F), operator docs (1G) and e2e runtime verification outstanding. |
+| M2 | Proxy-owned service account token projections | Design and implementation contract finalised; not built. |
+| M3 | Cross-namespace Secret/ConfigMap delivery | Proposed; no detailed plan yet. |
 
 The current implementation supports cross-namespace Policies without file
 dependencies; those declaring files report `ResolvedRefs=False`. Detailed
