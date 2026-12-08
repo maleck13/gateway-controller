@@ -1,11 +1,14 @@
 # External file dependencies for Core API filters
 
-Status: Draft.
+| Milestone | Scope | Status |
+| --- | --- | --- |
+| M1 | Same-namespace file references and Policy documents | Core implemented; metadata watches and remaining verification outstanding. |
+| M2 | Proxy-owned service account token projections | Designed, not built. |
+| M3 | Cross-namespace Secret/ConfigMap delivery | Proposed. |
 
-Implementation scope: M1 supports same-namespace file sources. A cross-namespace
-Policy without `spec.files` is supported; one declaring files reports
-`ResolvedRefs=False`. Cross-namespace source copies described below are proposed
-for M2. The mounted document paths below reflect the M1 implementation.
+The current implementation supports cross-namespace Policies without file
+dependencies; those declaring files report `ResolvedRefs=False`. Detailed
+progress is tracked in the [milestone plans](../planning/core-file-references-plan.md).
 
 Related work: [Core filter file dependencies #93](https://github.com/praxis-proxy/gateway-controller/issues/93).
 
@@ -78,7 +81,7 @@ sources outside its own namespace.
 
 ### File references and paths
 
-The examples below use proposed Core API fields.
+The examples below show the Core API file-reference model.
 
 ```yaml
 inlineFilter:
@@ -93,8 +96,9 @@ inlineFilter:
       file: "praxis://files/metering-auth"
 ```
 
-Each entry in `files` selects exactly one source through `secretRef` or
-`configMapRef`. Both require `name` and accept an optional `key`:
+Each entry in `files` selects exactly one source through `secretRef`,
+`configMapRef` or the `serviceAccountTokenRef` described below.
+Secret and ConfigMap references require `name` and accept an optional `key`:
 
 - With `key`, project that data entry as a file.
 - Without `key`, mount all current and future keys in the source as a directory.
@@ -118,10 +122,11 @@ trailing slashes, query strings and fragments are errors.
 
 Construct paths from the validated chain name and original source identity.
 Source object names and keys retain their Kubernetes constraints. Before
-publishing configuration, verify that generated paths remain beneath the
-consuming chain's intended `files` directory or `/etc/praxis/policies` for
-generated Policy documents. Reject an unsafe path rather than cleaning it into a
-different path.
+publishing configuration, verify that Secret/ConfigMap paths remain beneath the
+consuming chain's intended `files` directory and generated Policy documents
+remain beneath `/etc/praxis/policies`. Projected token paths require a separate
+Proxy-scoped root specified in the token projection plan. Reject an unsafe path rather than
+cleaning it into a different path.
 
 The controller replaces complete string values in native filter configuration
 and the parsed `Policy.spec.document`. It does not interpolate references within
@@ -264,68 +269,22 @@ the provider path becomes
 `/var/run/praxis/filter-chains/inference/files/security/consumer-keys/keys.yaml`.
 The source Secret is in `security`, even if the Proxy is in another namespace.
 
-The stored document retains its URIs. Resolve each Policy identity
-(namespace/name) once per render and reuse that snapshot for every consuming
-chain's document, filter options and file projections. Record the generation
-and UID from that same snapshot in `RenderedPolicies` for publication
-bookkeeping. A later render resolves the Policy again; snapshots are not shared
-between renders. Each consuming chain gets a rendered copy with its own
-resolved paths. Repeated uses of the same Policy within a chain share that copy.
+The stored Policy retains its URIs. Each consuming chain receives a rendered
+document whose file paths match that chain's mounts. The controller publishes
+the native configuration and Policy documents together so new Pods receive a
+consistent set, while old Pods retain the configuration they can use.
 
-Generated Policy documents are whole-mounted read-only from one per-proxy
-ConfigMap at `/etc/praxis/policies`, without `items` or `subPath`. A Policy with
-files gets a document per consuming chain; a Policy without files shares one
-document across chains:
+Content-only changes update in place. Changes to mounted sources or the set of
+Policy document paths produce a new revision and a rollout. Previous generated
+configuration remains available until its workloads no longer need it.
 
-```text
-/etc/praxis/policies/<chain>_<namespace>_<policy-name>.yaml  # with files
-/etc/praxis/policies/<namespace>_<policy-name>.yaml          # without files
-```
+Native configuration and rendered Policy documents each have a 1 MiB ConfigMap
+limit. If either output is too large, report the failure and preserve the last
+published configuration and workload. Splitting documents across ConfigMaps is
+outside this version's scope.
 
-For this example, the native policy filter's `config_path` is
-`/etc/praxis/policies/inference_security_gateway-auth.yaml`.
-Keys exceeding 253 bytes are shortened with a deterministic SHA-256 suffix;
-keys at or below that limit retain these names.
-
-The per-proxy Policy documents ConfigMap has an aggregate data limit of
-1,048,576 bytes (1 MiB), matching the
-[Kubernetes ConfigMap data limit](https://kubernetes.io/docs/concepts/configuration/configmap/#motivation).
-Count the UTF-8 bytes of every rendered document stored in it: shared document
-entries count once, while separate chain-specific entries each contribute their
-contents. The native configuration ConfigMap has its own independent 1 MiB
-data limit. Validate both outputs before creating or updating either ConfigMap.
-If either exceeds its limit, set Proxy `Programmed=False` with reason
-`ConfigMapSizeLimitExceeded` and a message identifying the output, byte count
-and limit. Retain the last published ConfigMaps, workload and published revision;
-a valid edit can resume publication. Sharding Policy documents across multiple
-ConfigMaps is deferred; mounted paths remain unchanged.
-
-Both generated ConfigMaps use the same mount-layout key:
-`<proxy>-config-<layoutKey>` and `<proxy>-policies-<layoutKey>`. The key includes
-file projections and the sorted generated Policy document paths, even for
-Policies without files. Document contents are excluded. With neither
-projections nor documents, the native config keeps its historical
-`<proxy>-config` name. Content-only edits keep the layout key and update the
-current ConfigMap in place. Adding, removing or renaming a document, or changing
-file projections, changes the key and rolls the Deployment. Previous ConfigMaps
-are retained unchanged until the rollout converges, then pruned if owned by the
-Proxy.
-
-For layouts with Policy documents, each file projection contributes `Chain`,
-`Kind`, `Namespace`, `Source`, `Keys`, `WholeSource` and `Path` to the key.
-`RequiredKeys` is validation-only and is excluded: changing which keys must
-exist in an already whole-mounted source does not change its mount identity.
-Missing required keys still prevent publication. Selected-key projections
-remain distinguished by `Keys`. File-only layouts retain their existing hash
-calculation for compatibility.
-
-The document set participates because native configuration and Policy documents
-arrive through separate volumes. Updating them in place could expose a new
-`config_path` before its document arrives, or remove a document while the old
-configuration still references it. A fresh ConfigMap pair preserves the old
-paths for existing Pods while new Pods start with the matching pair. Adopting
-document-set keying changes existing Policy-using Proxies' ConfigMap names and
-causes a rollout; file-only layout keys remain unchanged.
+Publication naming, snapshot consistency, size accounting and revision inputs
+are defined in the [file-reference implementation plan](../planning/core-file-references-m1-plan.md#policy-publication-implementation-contract).
 
 #### Alternatives considered
 
@@ -341,6 +300,177 @@ semantic preservation with regression and fuzz tests. YAML re-emission is
 limited to documents whose reference values need replacement; declaring files
 alone does not trigger it. Data-plane URI resolution is outside the current
 scope.
+
+### Proxy-owned service-account token projections
+
+The Proxy administrator decides which service account tokens are available.
+Filter authors reference those tokens without choosing the workload's identity
+or creating additional projections. Users create the ServiceAccount and its
+RBAC bindings; Core references them without managing their lifecycle.
+
+All projected tokens use the Proxy Pod's selected ServiceAccount in the Proxy's
+namespace. Multiple declarations can request different audiences or lifetimes,
+but they do not provide different identities. The projection list is an
+auditable inventory of additional Core-managed projections: every entry is
+mounted, even if no filter references it.
+Filters share one process, so this is not filesystem isolation between filters.
+
+#### Example: declare a token and use it in an inline filter
+
+This example shows identity and token wiring; application routing is omitted.
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: praxis-caller
+  namespace: gateway-system
+---
+apiVersion: praxis.io/v1alpha1
+kind: Proxy
+metadata:
+  name: inference
+  namespace: gateway-system
+spec:
+  image: "<Praxis runtime image supporting ai_guardrails>"
+  serviceAccountName: praxis-caller
+
+  serviceAccountTokens:
+    - name: guardrails-auth
+      expirationSeconds: 3600
+      # audience omitted: use the API server's default audience.
+
+  listeners:
+    - name: http
+      port: 8080
+      filterChains: [inference]
+
+  filterChains:
+    - name: inference
+      filters:
+        - name: nemo-guardrails
+          inlineFilter:
+            type: ai_guardrails
+            files:
+              - name: nemo-token
+                serviceAccountTokenRef:
+                  name: guardrails-auth
+            config:
+              provider:
+                type: nemo
+                endpoint: https://nemo.example.com/v1/checks
+                token_file: "praxis://files/nemo-token"
+              phase:
+                request: true
+                response: false
+```
+
+| Name | Meaning |
+| --- | --- |
+| `praxis-caller` | Existing ServiceAccount used by the Proxy Pods. |
+| `guardrails-auth` | Token projection declared by the Proxy administrator. |
+| `nemo-token` | Local alias used by this filter to obtain its mounted token path. |
+
+Kubernetes issues and rotates the token. Core supplies a read-only file and
+replaces the URI with its path; it never copies token contents into generated
+configuration, status, events or logs. The consuming filter must reread the
+file when Kubernetes rotates it.
+
+A custom server CA can use an ordinary ConfigMap file reference alongside the
+token. Core needs no NeMo-specific mounting logic. Existing tokens stored in
+Secrets continue to use `secretRef`.
+
+#### Referencing the token from a Policy
+
+A Policy uses the same reference shape in its files list:
+
+```yaml
+# Policy spec fragment; the Policy document is omitted.
+spec:
+  files:
+    - name: policy-token
+      serviceAccountTokenRef:
+        name: guardrails-auth
+```
+
+The Policy document uses `praxis://files/policy-token` in a supported file-valued
+setting. A Policy contains a Policy Engine document, not an arbitrary inline
+filter configuration.
+
+`guardrails-auth` is resolved against each consuming Proxy, including when the
+Policy is in another namespace. The Policy cannot select another ServiceAccount
+or override the audience or lifetime. One Proxy can provide the declaration
+while another reports it missing. This differs from Secret/ConfigMap references,
+which resolve in the namespace of the resource declaring them.
+
+#### API rules and defaults
+
+- `serviceAccountName` must select an existing same-namespace account. It is
+  required when the token inventory is non-empty, and otherwise optional.
+- Declaration names are unique DNS labels, up to 63 characters. Each file alias
+  selects exactly one Secret, ConfigMap or declared token.
+- Audience is optional and non-empty when supplied. Omission uses the API
+  server's default audience; the receiver must accept the chosen audience.
+- Requested lifetime defaults to one hour. Kubernetes accepts 600 through
+  4294967296 seconds; cluster policy determines the lifetime actually issued.
+- Selecting a ServiceAccount preserves Kubernetes' normal automatic token
+  mounting behaviour, including with an empty projection inventory. Core leaves
+  the Pod's `automountServiceAccountToken` unset, respecting the selected
+  ServiceAccount's setting. Named projections are additional mounts; the default
+  Kubernetes mount is not part of this inventory.
+- Tokens are shared across chains through named aliases. The bare
+  `praxis://files` URI remains the chain's Secret/ConfigMap directory; a token-only
+  files list cannot use it as a token directory.
+
+#### Withdrawal while references remain
+
+> **Removing a projection is not credential revocation.** During a stalled
+> rollout, old Pods can continue using and renewing tokens without a rollout
+> completion deadline. To stop those Pods retaining access, the administrator
+> must terminate them and ensure the old template does not recreate them. The
+> controller does not force termination. Kubernetes' default token mount and
+> the ServiceAccount's permissions are unaffected by removing a named projection.
+
+Removing a declaration is an explicit action by the Proxy owner. The controller
+updates the Deployment and starts a normal rolling update even if filters still
+reference the token or another configuration edit cannot be published. Keeping
+the last working configuration must not restore the removed projection.
+
+Dependent filters remain configured with their expected file paths. Replacement
+Pods do not receive the withdrawn projection. The runtime may fail affected
+requests or fail to start; the controller does not omit filters, supply another
+credential or suspend the Proxy.
+
+Existing Pods can retain the token while a rollout is in progress or stalled.
+The controller reports progress and failure; it does not force Pod termination.
+The administrator can terminate Pods directly. Removing a projection does not
+promise immediate credential invalidation or removal of Kubernetes' default
+token mount. Only the named Core-managed projection is withdrawn.
+
+#### Dependency failures and status
+
+A missing ServiceAccount prevents normal publication and is retried when the
+account becomes available. It does not block withdrawal. A missing token
+declaration reports an unresolved reference but permits otherwise valid
+configuration to be deployed with the expected file absent.
+
+Proxy status identifies affected chains, filter entries, Policy identities and
+local aliases. Long diagnostic lists include an explicit omitted count.
+`ResolvedRefs` reports dependencies, `Programmed` reports configuration
+publication and `Ready` reports desired workload readiness.
+
+`TokenProjectionsApplied` separately reports whether the Deployment template
+matches the requested identity and projections. It does not confirm that tokens
+have been issued, consumers have reloaded them or all old Pods have terminated.
+A reusable Policy is not globally marked broken because one Proxy lacks its
+requested projection.
+
+The [token projection implementation plan](../planning/core-file-references-m2-plan.md) contains
+the precise validation, path, revision, status and reconciliation contracts,
+followed by 17 implementation tasks and their verification steps.
+
+References: [Kubernetes token projections](https://kubernetes.io/docs/concepts/storage/projected-volumes/#serviceaccounttoken-projected-volumes)
+and [ServiceAccounts for Pods](https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/).
 
 ### Deliver sources across namespaces
 
@@ -373,16 +503,18 @@ Deleting the Proxy cleans up its copies, and confirmed source deletion removes
 them too, even while references remain. The lifecycle below covers updates and
 cleanup in detail.
 
-### Cache filtering
+### Observing source changes
 
-To improve cache performance and reduce its size, the controller will label
-Secrets referenced by Proxies or Policies, including
-`inlineFilter.files[].secretRef`, for selection by a cache label filter.
+The controller watches source metadata and reads actual contents directly when
+reconciling. Source creation, updates and deletion refresh the consuming
+Proxies, including when a dependency is created after its reference. Sources
+need no extra labels and are not modified. Missing-source retry remains a
+fallback.
 
-References absent from the filtered cache are checked through uncached lookups.
-Missing Secrets are retried periodically, allowing later-created Secrets to be
-discovered and labelled without another Proxy or Policy edit. The detailed flow
-belongs in the task breakdown.
+Same-namespace references simplify identifying consumers; they do not
+automatically restrict which namespaces the controller watches. Cache wiring,
+reference indexes and event handling are detailed in
+[the source-watch task](../planning/core-file-references-m1-plan.md#task-1f--metadata-watches--late-source-retry).
 
 ### Status and runtime application
 
@@ -406,8 +538,8 @@ or Pod restart.
 
 ### Mounts, file layout and file updates
 
-A running Proxy Pod receives every file as a read-only mount. Three kinds of
-content arrive, each in its own volume:
+A running Proxy Pod receives every file as a read-only mount. Content arrives
+through separate volumes:
 
 - **Native configuration** — the rendered Praxis config.
 - **Rendered Policy documents** — one rendered copy per referenced Policy per
@@ -416,6 +548,9 @@ content arrive, each in its own volume:
 - **File sources** — the referenced Secrets and ConfigMaps themselves, mounted
   directly (a same-namespace source) or through a managed copy (a cross-namespace
   Policy source).
+- **Service-account tokens** — each Proxy-declared token is projected by
+  Kubernetes beneath `/var/run/praxis/service-account-tokens`, independently of
+  chain-local Secret/ConfigMap sources. The projection inventory is Proxy-owned.
 
 ```mermaid
 flowchart LR
@@ -425,15 +560,19 @@ flowchart LR
         src["Secret / ConfigMap sources"]
     end
 
+    token["Kubernetes-issued tokens"]
+
     subgraph pod["Proxy Pod (read-only mounts)"]
         m1["/etc/praxis/config"]
         m2["/etc/praxis/policies"]
         m3["/var/run/praxis/filter-chains/&lt;chain&gt;/files/..."]
+        m4["/var/run/praxis/service-account-tokens/&lt;name&gt;/token"]
     end
 
     cfg --> m1
     pol --> m2
     src --> m3
+    token --> m4
 
     m2 -. "document path points at" .-> m3
 ```
@@ -647,10 +786,6 @@ choice independent of the public API. Consolidation must preserve the documented
 paths and update behaviour, including adding keys to a whole-source reference
 without a Pod rollout.
 
-Projected Kubernetes service-account tokens could be another source type when
-a concrete consumer requires them. They are outside this version's scope; the
-confirmed dependencies use Secrets, ConfigMaps or generated documents.
-
 Policy-owner grants or back-references could restrict which Proxies or namespaces
 may consume a Policy and its dependencies. This is beyond this version's trust
 in Proxy authors.
@@ -658,3 +793,20 @@ in Proxy authors.
 Filter metadata identifying file-valued fields could enable validation to reject
 hard-coded paths. This would extend the discovery work proposed in
 [Praxis #1594](https://github.com/praxis-proxy/praxis/issues/1594).
+
+## Decision history
+
+- **2026-12-08:** replace automatic source labelling with metadata-only source
+  watches, reference indexes and direct content reads. Finalise Proxy-owned
+  token declarations, consuming references,
+  explicit-identity automatic-mount opt-in and normal rolling withdrawal.
+  The token projection plan records the implementation contract and tasks.
+
+- **2026-12-08:** keep user-facing behaviour and examples in this design;
+  retain publication algorithms, cache wiring and token reconciliation details
+  in the milestone implementation plans and tasks.
+
+- **2026-12-08:** supersede the earlier automatic-mount opt-in decision. Leave
+  Pod automountServiceAccountToken unset and retain Kubernetes behaviour for
+  every inventory size. The inventory and withdrawal concern additional named
+  Core-managed projections, not Kubernetes' default mount.

@@ -1,0 +1,552 @@
+# M2 — Proxy-owned service account token projections
+
+Status: Design and implementation contract finalised. Implementation not started.
+Task checkboxes are the canonical M2 task list, following the M1 convention.
+No additional GitHub issues have been created for these tasks.
+
+Tracking: [#93](https://github.com/praxis-proxy/gateway-controller/issues/93).
+Source: [design](../design/core-file-dependencies.md#proxy-owned-service-account-token-projections).
+Milestones: [overview](core-file-references-plan.md).
+
+## Outcome and boundaries
+
+The Proxy administrator selects an existing same-namespace ServiceAccount and
+declares every projected token. Inline filters and Policies consume named
+projections through local file aliases. Removing a declaration changes the
+Deployment even if its consumers remain configured. Normal rolling behaviour
+applies; the controller reports impact and stalls rather than terminating Pods.
+
+M1 mounting, Policy publication and revision isolation are prerequisites.
+Complete the outstanding M1 verification before declaring M2 complete. M2 does
+not require M3 Secret/ConfigMap copying or M4 general revision garbage collection.
+Never introduce an import from the Core layer into the AI Gateway layer.
+
+No ServiceAccount/RBAC creation, token minting by the controller, token Secrets,
+automatic rollback, per-filter filesystem isolation or receiver-specific logic.
+No changes to Go dependencies or CI are planned. Implementation uses the Go
+agent required by repository instructions; planning does not change Go code.
+Do not run git commands, commit, push or publish tracker changes without the
+user's authorisation. All generated output accompanies its API/RBAC change.
+
+## Agreed contract
+
+- Users manage ServiceAccounts and receiver authorisation. The account must be
+  in the Proxy namespace; all projections use that one workload identity.
+- `spec.serviceAccountTokens` is an inventory of additional Core-managed
+  projections, including entries with no consumers. Kubernetes' default token
+  mount is outside this inventory. Policies cannot expand or override it.
+- References in Policies resolve on each consuming Proxy, regardless of the
+  Policy namespace. Secret/ConfigMap references retain their existing rules.
+- A declaration removal overrides last-known-good workload preservation.
+  Keep dependent filters and their expected file paths; runtime failures are
+  acceptable. Another invalid edit must not prevent removing the projection.
+- Use normal Deployment rolling behaviour. Existing Pods can retain tokens
+  while replacement stalls. Report the stall; administrators decide whether to
+  terminate Pods. Mount removal is not immediate credential invalidation.
+- **Automatic mounting decision:** leave Pod `automountServiceAccountToken`
+  unset for every inventory size and with or without explicit account selection.
+  Let Kubernetes apply its normal behaviour and the selected ServiceAccount's
+  automount setting. Do not force either true or false. Selecting identity alone
+  must not suppress the default mount. Removing the last named declaration
+  withdraws only that additional projection, not the Kubernetes default mount.
+
+## Implementation contract
+
+These decisions complete the design for M2. Implement tasks against this
+contract; change the design first if implementation evidence requires a change.
+
+### API and validation
+
+- Add optional `ProxySpec.ServiceAccountName` (string). When provided it is a
+  non-empty Kubernetes ServiceAccount name, a DNS subdomain of at most 253
+  characters. Require explicit selection when the token inventory is non-empty.
+  Otherwise omission preserves current workload identity behaviour.
+- Add `ServiceAccountTokens` as a map-list keyed by DNS-label `name` (1–63
+  characters). Each entry has optional non-empty `audience` and optional int64
+  `expirationSeconds`, default 3600, minimum 600, maximum 4294967296 (2^32),
+  matching the pinned Kubernetes projection validation. Admission defaults
+  describe a requested lifetime; cluster configuration controls issued lifetime.
+- Extend `FileReference` with `serviceAccountTokenRef: {name: ...}` using the
+  projection-name constraints. Exactly one of the three source fields is set.
+  Token references have no namespace, key, audience or lifetime override.
+  A missing projection is a runtime dependency failure, not an admission rule:
+  admission must allow removing a still-referenced declaration.
+
+### Layout and revision identity
+
+- Use one read-only directory mount per declared projection, shared across
+  chains: `/var/run/praxis/service-account-tokens/<projection-name>/token`.
+  Unlike Secret/ConfigMap mounts, this is Proxy-scoped. Explicitly extend the
+  renderer's allowed path roots; validate components rather than cleaning an
+  unsafe path. Existing source paths and `praxis://files` chain-root semantics
+  remain unchanged; token files are addressed through named aliases. Token-only
+  files lists do not satisfy the bare-root requirement for a Secret/ConfigMap
+  source; reject that root URI rather than render an unmounted directory.
+- Token paths depend only on the declaration name, so dangling references
+  still render the expected absent path after removal. No undeclared token
+  volume is generated. Use `sat-` plus the first 32 hex characters of SHA-256
+  of the declaration name for a stable, valid volume name. Detect collisions
+  in the plan rather than accepting duplicate Kubernetes volume names.
+- Keep token plans separate from `sourceProjection`: token declarations are
+  Proxy-owned, not per-chain Secret/ConfigMap sources. Sort by declaration name
+  and materialise lifetime defaults before revision computation and rendering.
+  Mount mode is 0644, consistent with current readable credential mounts;
+  directory mounts use no `subPath`.
+- Incorporate the canonical inventory and selected identity into desired and
+  startup revision inputs. Token changes also extend the mount-layout key used
+  for the native/Policy ConfigMap pair, preventing a simultaneous config edit
+  from exposing new token paths to old Pods. Keep historical revision/hash
+  calculations byte-for-byte when no explicit identity or tokens are present.
+  Reference-list reordering and Kubernetes token rotation cause no rollout.
+
+### Reporting and recovery
+
+- Collect affected uses as typed internal records: chain, filter entry, local
+  file alias, projection name and optional Policy namespace/name. Collect
+  declarations even if the alias is unused in configuration. Repeated Policy
+  entries produce diagnostics for each entry, while documents remain cached.
+- Initially report affected uses through existing Proxy `ResolvedRefs`
+  condition messages; no new public per-filter status schema. Sort/deduplicate
+  deterministically and retain the existing message length bound, with an
+  explicit total/omitted count when needed. Never claim complete discovery
+  when a Policy could not be read. Do not set a reusable Policy globally
+  unresolved merely because one consuming Proxy lacks a projection.
+- Add condition `TokenProjectionsApplied` on the Proxy. True means the
+  owned Deployment Pod template matches the requested identity and additional
+  Core-managed inventory. It does not attest to Kubernetes' automatic mount or
+  mean every running Pod has lost an old
+  token. Use True/Applied when matching, False/DeploymentNotFound for no owned
+  Deployment, False/NotApplied for a known mismatch and False/ApplyFailed for a
+  failed write. On inability to read the template report Unknown/ReadFailed.
+  Omit this condition on legacy Proxies with no explicit identity or managed
+  tokens; retain it during withdrawal and remove it after successful legacy
+  publication. No new public per-filter status fields are added.
+  Define condition/reason constants in the Core API; use status MergeFrom
+  patches with current observedGeneration and normal condition timestamps.
+- ServiceAccounts use metadata-only watches, an index of explicit Proxy account
+  selections and uncached APIReader GETs. Reuse the M1 metadata-watch pattern;
+  add only get/list/watch RBAC for serviceaccounts, with no object mutation or
+  token-request permission. Account create/update/delete/recreate events enqueue
+  only same-namespace consumers. Retain the existing unresolved-reference retry
+  interval as fallback; no new polling setting or full-object cache is needed.
+  Missing accounts block new normal publication but never block withdrawal.
+  Distinguish NotFound from API errors; neither deletes the account.
+- Missing token declarations are non-blocking dependency diagnostics: retain
+  filters, publish otherwise valid configuration with absent paths and mount
+  only the inventory. `ResolvedRefs=False` can coexist with successful
+  publication. Existing missing Secret/ConfigMap behaviour remains blocking.
+
+## Integration approach and risks
+
+Current `reconcile` returns before Deployment publication on validation,
+rendering and reference errors. Add a narrow withdrawal operation immediately
+after reading the Proxy and before these exits. It reads the existing Deployment
+uncached, verifies its controller-owner UID, and removes only dedicated
+controller-managed token volumes no longer in the desired inventory, plus
+their mounts. It does not create a Deployment, add tokens, switch identity,
+rewrite configuration, change replicas or alter rollout strategy. Do not modify
+automountServiceAccountToken or remove Kubernetes' default token mounts on this
+fallback path. Normal publication subsequently
+converges all fields on the same reconcile when it can.
+
+Dedicated volumes must be recognised by both their reserved deterministic
+name and their token-only projected source shape. Refuse unowned Deployments.
+Patch from a fresh object with optimistic concurrency so a concurrent owner edit
+cannot restore a removed projection through a stale patch. Retrying is
+idempotent, including after a controller restart. No persisted in-memory token
+inventory is required; the owned Pod template records currently mounted volumes.
+
+On fallback-only withdrawal, keep publishedRevision unchanged and report normal
+publication failure independently from token projection application. Do not
+overwrite a known error with Programmed=True because one patch succeeded.
+Refresh serving replica/rollout observations on error paths too. Normal full
+publication includes token inputs in revision reporting; no partial operation
+claims to publish an otherwise invalid configuration.
+
+Preserve existing ConfigMaps and unrelated mounts on withdrawal. General GC and
+automatic rollback remain out of scope. Do not broaden the existing file-source
+early-return rules as an accidental consequence of allowing token failures.
+
+## Commands and evidence
+
+Commands below are verified against the current Makefile, not executed for this
+documentation-only change. Use red/green tests for each behaviour change.
+
+- Focused controller/unit work: `go test -race ./pkg/controller/praxis`.
+- Generated API/RBAC: `make generate manifests`.
+- Admission/controller integration: `make test-integration` (envtest; no kubelet).
+- Full unit checkpoint: `make test-unit`.
+- Build/lint checkpoint: `make build` and `make lint`.
+- Runtime checkpoint: `make kind-up`, then `make test-e2e` against that cluster.
+  The existing `PRAXIS_E2E_IMAGE` Make variable is the supported image override.
+- `make verify` invokes git status internally and expects committed generated
+  output. Run only with git permission and at the appropriate clean-checkout
+  checkpoint; do not claim it passes over uncommitted generated changes.
+
+## Task order and handoff
+
+Implement in the order below. Each task includes its own tests; runtime tasks
+add full-system evidence. API generation is part of the owning task, not a
+later cleanup. Each handoff contains this contract plus only the task's source
+files and immediate dependency tests. Re-read local source: the code graph
+indexes the parent repository and line numbers may differ in this worktree.
+If a task exceeds five handwritten files, split it before implementation;
+generated CRDs/deepcopy/RBAC must still be included in the same change.
+
+### 2A — Workload identity and inventory
+
+#### Task 2A-1 — Admit explicit identity and token declarations
+
+- [ ] Add the specified Proxy fields, comments and admission constraints; test
+  omitted/explicit identity, unique names, invalid names, default lifetime,
+  lifetime boundaries (599/600 and 4294967296/4294967297), explicit versus
+  omitted defaults and empty audience. Cover deletion of a still-used name.
+- [ ] Regenerate Proxy CRD/deepcopy output; retain the existing API shape when
+  new fields are absent. No controller validation duplicates schema rules.
+
+**Dependencies:** finalised contract above. **Scope:** medium.
+**Files:** `api/praxis/v1alpha1/proxy_types.go`,
+`test/integration/proxy_serviceaccount_crd_test.go` (new), generated outputs.
+**Verify:** `make generate manifests`; `make test-integration`.
+
+#### Task 2A-2 — Build the canonical token plan
+
+- [ ] Implement pure planning of sorted declarations, stable safe paths,
+  deterministic volume names, explicit lifetime defaults and token-only volumes.
+- [ ] Prove reordered declarations yield identical output, unused declarations
+  remain present, invalid/colliding plans fail, no `subPath` is emitted and no
+  source object or credential bytes are required.
+
+**Dependencies:** 2A-1. **Scope:** small.
+**Files:** `pkg/controller/praxis/serviceaccount_tokens.go` and
+`serviceaccount_tokens_test.go` (new).
+**Verify:** `go test -race ./pkg/controller/praxis`.
+
+#### Task 2A-3 — Publish identity and token mounts
+
+- [ ] Thread the token plan through `buildPodTemplate`/`buildVolumes` and
+  Deployment reconciliation. Emit selected identity but leave Pod
+  automountServiceAccountToken nil for empty and populated inventories. Test
+  omitted/explicit identity, including identity-only use. Keep normal rolling
+  strategy and respect the selected ServiceAccount's automatic-mount setting.
+- [ ] Extend canonical startup/desired/layout revision inputs: inventory and
+  identity changes roll onto a matching ConfigMap pair; reorder is a no-op.
+  Existing no-feature hashes, names and Pod behaviour remain unchanged.
+
+**Dependencies:** 2A-2. **Scope:** medium.
+**Files:** `proxy_controller.go`, `proxy_config.go`, `filerefs.go`,
+`serviceaccount_tokens_test.go`, `proxy_hot_reload_test.go` under
+`pkg/controller/praxis`.
+**Verify:** `go test -race ./pkg/controller/praxis`.
+
+#### Task 2A-4 — Resolve existing ServiceAccounts
+
+- [ ] Read explicit accounts through APIReader with get/list/watch RBAC. Add a
+  ServiceAccount metadata watch and Proxy selection index through layer setup.
+  Events enqueue same-namespace consumers; missing/unreadable accounts block
+  normal publication with useful status and unresolved retry as fallback.
+- [ ] Cover NotFound, Forbidden/transient error, later creation, deletion and
+  recreation, unreferenced accounts and equal names in different namespaces.
+  Assert no SA/RBAC mutation, token request or full-object informer is used.
+
+**Dependencies:** 2A-3 and M1 1F metadata-watch wiring. **Scope:** medium.
+**Files:** `serviceaccount_tokens.go`, `serviceaccount_tokens_test.go`,
+`proxy_controller.go`, `policy_controller.go`,
+`test/integration/proxy_serviceaccounts_test.go` (new),
+generated Core RBAC. Controller paths are under `pkg/controller/praxis`.
+**Verify:** focused unit command; `make manifests`; `make test-integration`.
+
+### Checkpoint A — Inventory works without consumers
+
+- [ ] `make test-unit` and `make build` pass. Envtest observes selected identity,
+  declared mounts and recovery. Existing no-feature Proxies retain behaviour.
+- [ ] Review paths/revisions and Kubernetes-default mounting before adding consumers.
+
+### 2B — Inline-filter and Policy references
+
+#### Task 2B-1 — Admit the third file source
+
+- [ ] Add `FileReference.ServiceAccountTokenRef` and three-way exactly-one
+  validation. Reuse the declaration name constraints; no override fields.
+- [ ] Test Proxy and Policy admission for all valid source choices, all
+  conflicting pairs, all three set, none set, invalid names and unknown fields
+  being rejected or pruned according to the verified generated schema.
+
+**Dependencies:** checkpoint A. **Scope:** medium.
+**Files:** `api/praxis/v1alpha1/common_types.go`,
+`test/integration/proxy_serviceaccount_crd_test.go`, generated Proxy/Policy CRDs
+and deepcopy. Keep this branch testable with the resolver slice below before
+exposing token references as usable functionality.
+**Verify:** `make generate manifests`; `make test-integration`.
+
+#### Task 2B-2 — Resolve inline token aliases
+
+- [ ] Extend local file resolution to produce the declaration's stable token
+  path. A named token reference is excluded from per-chain Secret/ConfigMap
+  projection planning and source-object resolution.
+- [ ] Missing declarations produce typed dependency diagnostics and the same
+  expected path, not fatal URI errors or implicit volumes. Unknown local aliases
+  and malformed URIs retain their existing fatal behaviour. Test bare-root URIs
+  with token-only files (rejected) and mixed files (Secret/ConfigMap root only).
+
+**Dependencies:** 2B-1. **Scope:** medium.
+**Files:** `proxy_config.go`, `filerefs.go`, `serviceaccount_tokens.go`,
+`serviceaccount_tokens_test.go`, `proxy_config_test.go` in the Core controller.
+**Verify:** `go test -race ./pkg/controller/praxis`.
+
+#### Task 2B-3 — Resolve Policy token aliases per consuming Proxy
+
+- [ ] Apply the shared resolver to Policy documents and allow cross-namespace
+  Policies whose files are token-only. Mixed cross-namespace Secret/ConfigMap
+  dependencies remain blocked until M3; no partial publication bypasses them.
+- [ ] Preserve Policy snapshot/document caching and YAML semantic-preservation
+  rules. Test one Policy used by two Proxies with different inventories, repeated
+  entries/chains, unused aliases and token-only versus mixed cross-namespace use.
+
+**Dependencies:** 2B-2. **Scope:** medium.
+**Files:** `proxy_config.go`, `policy_document.go` if required,
+`policy_document_test.go`, `proxy_policy_layout_test.go`,
+`test/integration/proxy_serviceaccounts_test.go`.
+**Verify:** focused unit command; `make test-integration`.
+
+#### Task 2B-4 — Report affected uses without blocking token-only failures
+
+- [ ] Collect affected entry identifiers, Policy identity and local aliases,
+  including repeated uses and references unused in native config. Sort and
+  format bounded messages with explicit omitted counts; clear stale diagnostics
+  on recovery and avoid global Policy failure for Proxy-specific omissions.
+- [ ] Distinguish non-blocking missing declarations from blocking SA/source/
+  render failures. Otherwise valid config publishes with absent token paths,
+  no implicit projection and `ResolvedRefs=False`; Secret/ConfigMap gates remain.
+  Existing unresolved-reference metrics must still report these failures even
+  when publication succeeds; verify this alongside condition transitions.
+
+**Dependencies:** 2B-3. **Scope:** medium.
+**Files:** `serviceaccount_tokens.go`, `serviceaccount_tokens_test.go`,
+`proxy_controller.go`, `test/integration/proxy_serviceaccounts_test.go`.
+**Verify:** focused unit command; `make test-integration`.
+
+### Checkpoint B — References have explicit authority
+
+- [ ] `make test-unit` and `make test-integration` pass. Both reference paths
+  work; Policy edits cannot expand inventories or change token parameters.
+- [ ] Inspect rendered ConfigMaps and diagnostics for token contents. Confirm
+  original Secret/ConfigMap admission, paths and preservation tests still pass.
+
+### 2C — Updates and withdrawal
+
+#### Task 2C-1 — Withdraw before publication gates
+
+- [ ] Add the narrow owned-Deployment patch described above before validation,
+  render, dependency and size gates. Remove dedicated undeclared token mounts
+  while retaining filters/configuration, unrelated resources and rollout policy.
+- [ ] Test dangling inline/Policy references, malformed Policy YAML, missing
+  Policy/source/account, invalid config, oversized output, API conflicts, retry,
+  restart, last declaration removal, last declaration plus identity removal,
+  no Deployment and an unowned Deployment occupying its name. Assert withdrawal
+  leaves automatic-mount settings and Kubernetes default volumes untouched.
+
+**Dependencies:** checkpoint B. **Scope:** medium; highest-risk slice.
+**Files:** `token_withdrawal.go`, `token_withdrawal_test.go` (new),
+`proxy_controller.go` under `pkg/controller/praxis`.
+**Verify:** `go test -race ./pkg/controller/praxis`.
+
+#### Task 2C-2 — Separate projection application from full publication
+
+- [ ] Implement `TokenProjectionsApplied` and API reason constants. Compute its
+  result from the actual owned template; do not report desired changes applied
+  on a failed patch. Keep publishedRevision unchanged on fallback-only removal.
+- [ ] Refresh readiness/serving observations on failure exits and report
+  rolling/stalled Deployment progress without forced Pod deletion. Assert that
+  patch success, desired workload readiness and credential revocation are never
+  conflated; old ready replicas cannot establish desired rollout completion.
+
+**Dependencies:** 2C-1. **Scope:** medium.
+**Files:** `api/praxis/v1alpha1/proxy_types.go` (constants),
+`pkg/controller/praxis/proxy_controller.go`, `token_withdrawal.go`,
+`token_withdrawal_test.go`, `proxy_ready_test.go` in that controller directory.
+**Verify:** `go test -race ./pkg/controller/praxis`.
+
+#### Task 2C-3 — Exercise the controller lifecycle through envtest
+
+- [ ] Verify published configuration and Deployment mounts through add, edit,
+  remove, restore and consumer removal for inline and Policy uses. Combine
+  withdrawal with an unrelated rejected edit and verify subsequent reconciles
+  never restore the projection. Reorder/default equivalence is a no-op.
+- [ ] Assert condition transitions, generation/revision handling, per-Proxy
+  diagnostics, ownership protection, stale-cache/API conflict recovery and
+  preservation of previous ConfigMaps. Envtest does not claim kubelet rotation.
+
+**Dependencies:** 2C-2. **Scope:** small.
+**Files:** `test/integration/proxy_serviceaccounts_test.go` and
+`proxy_cache_scoping_test.go` only if a cache-specific regression needs it.
+**Verify:** `make test-integration`.
+
+### Checkpoint C — Withdrawal overrides preservation
+
+- [ ] Unit and integration suites pass; `make build` and `make lint` pass.
+- [ ] Review removal under every early exit, not only the happy rendering path.
+  Prove no SA/RBAC mutation, automatic rollback or forced Pod deletion occurs.
+
+### 2D — Runtime evidence and documentation
+
+#### Task 2D-1a — Package the token-validation receiver fixture
+
+- [ ] Implement a minimal HTTPS receiver binary and container build for a test
+  Pod behind a Service. Validate tokens through TokenReview and return a NeMo
+  response verified against runtime source. Never log incoming token bytes.
+- [ ] Add the new Make target `e2e-token-receiver-image` to build/load this
+  local fixture using the repository's existing container engine/kind tooling.
+  This target is new work, not an existing command. Test malformed requests,
+  TokenReview failures, audience mismatch and safe diagnostic output.
+
+**Dependencies:** checkpoint C. **Scope:** medium.
+**Files:** `test/e2e/testdata/tokenreceiver/main.go`, `main_test.go`, `Dockerfile`
+(new), and `Makefile`. Verify base image and container build/load commands
+against official sources before pinning them; no guessed image tags or flags.
+**Verify:** `go test ./test/e2e/testdata/tokenreceiver/...`; after implementing
+its recipe, `make e2e-token-receiver-image`.
+
+#### Task 2D-1b — Prove a real Proxy consumes the projected token
+
+- [ ] Verify the selected runtime image supports `ai_guardrails` NeMo token-file
+  consumption and reload. Deploy the receiver fixture from 2D-1a in a test Pod
+  behind a Service (do not assume Pods can reach a host test listener). Supply
+  its CA through the existing ConfigMap file mechanism. Verify request/response
+  formats against runtime source first.
+- [ ] Demonstrate that a real request through the Proxy reaches this receiver
+  as `system:serviceaccount:<namespace>:<selected-name>`, with the configured
+  audience. Test fixture RBAC is confined to its namespace where possible;
+  any TokenReview cluster permission is test-only and cleaned up.
+
+**Dependencies:** 2D-1a. **Scope:** medium.
+**Files:** `test/e2e/proxy_serviceaccounts_test.go` (new),
+`test/e2e/serviceaccount_receiver_test.go` (new), existing e2e helper/suite files
+only where required (maximum five handwritten files). Fixture packaging is
+owned by 2D-1a; this task owns Kubernetes fixture resources and traffic assertions.
+**Verify:** `make kind-up`; `make test-e2e`.
+**Do not substitute:** returning a rewritten path from static_response proves
+rendering, not token consumption. If the pinned image lacks the consumer, use
+the existing verified image override and record the exact tested image.
+
+#### Task 2D-2 — Prove Kubernetes rotation reaches the consumer
+
+- [ ] Use minimum supported requested lifetime, wait for an actual token change
+  in the same Pod UID, and prove requests are authenticated after the change.
+  Compare in-memory digests/issued-at metadata; never log tokens. Decode alone
+  is not authentication: use TokenReview outcomes for identity/audience.
+- [ ] Set a runtime test budget from the issued lifetime and observed kubelet
+  behaviour, within or explicitly extending the existing 30-minute e2e suite
+  limit. Record issued expiration; cluster extension may make a default-audience
+  test unsuitable, so use a custom accepted test audience for rotation. Do not
+  replace rotation with a Secret edit or infer it from configuration alone.
+
+**Dependencies:** 2D-1b. **Scope:** small.
+**Files:** `test/e2e/proxy_serviceaccounts_test.go`,
+`test/e2e/serviceaccount_receiver_test.go`.
+**Verify:** `make test-e2e`; record runtime image and issued lifetime evidence.
+
+#### Task 2D-3 — Prove withdrawal and failure reporting on a real cluster
+
+- [ ] Remove a declaration while leaving a consumer. Observe updated Deployment
+  template and replacement Pod(s) without that mount; verify failures and
+  affected-entry diagnostics. Cover a replacement that cannot become ready and
+  the controller reporting the stall without deleting old Pods.
+- [ ] Restore the declaration or remove the consumer and verify recovery.
+  Assert no token bytes in diagnostics/configuration. Exercise default audience
+  omission separately from custom audience. Verify Kubernetes' default mount
+  remains available with explicit identity and an empty inventory; also verify
+  a ServiceAccount that disables automount is respected, while declared explicit
+  projections still work. Removing the last named declaration must not remove
+  an independently supplied Kubernetes default token mount.
+
+**Dependencies:** 2D-1b, 2C-3. **Scope:** small.
+**Files:** `test/e2e/proxy_serviceaccounts_test.go`,
+`test/e2e/serviceaccount_receiver_test.go`.
+**Verify:** `make test-e2e`. Admin Pod deletion, if needed for fixture cleanup,
+is explicitly a test action and must not be attributed to the controller.
+
+#### Task 2D-4 — Publish operator and handoff documentation
+
+- [ ] Add a complete verified inline example with SA, Proxy, projection, CA and
+  receiver prerequisites. Show Policy reference syntax separately, with an
+  explicit placeholder unless a real token-consuming PPE component is verified.
+  Never imply Policy wraps arbitrary ai_guardrails configuration.
+- [ ] Document namespace resolution, unused declarations, defaulting, automatic
+  mounting compatibility, status and normal rolling withdrawal. Link the
+  withdrawal section to the operator runbook owned by Task 2D-5.
+
+**Dependencies:** 2D-2, 2D-3. **Scope:** medium.
+**Files:** `docs/guides/file-dependencies.md`, `docs/design/example-mappings.md`,
+`docs/design/core-file-dependencies.md`, this plan and milestone overview.
+**Verify:** compare examples to generated schemas and runtime fixtures; check
+relative links and distinguish implemented behaviour from remaining limitations.
+
+#### Task 2D-5 — Document withdrawal versus credential revocation
+
+- [ ] Put a prominent warning at the start of the design and operator-guide
+  withdrawal sections: removing a declaration does not revoke credentials.
+  A stalled rollout can leave old Pods using and renewing tokens without a
+  rollout completion deadline. Administrators must terminate affected old Pods
+  to stop that access; the controller will not force termination.
+- [ ] Provide an operator runbook to identify the affected projection and old
+  Pods, inspect rollout status, terminate them when required and verify they are
+  not recreated from an old ReplicaSet/template. Distinguish manual operator
+  actions from controller behaviour. Explain that default token mounts and SA
+  permissions remain independent, and that token invalidation also depends on
+  the receiver's validation; do not promise immediate or identity-wide revocation.
+- [ ] Check the warning/runbook against the real stalled-rollout evidence from
+  2D-3. A reader must be able to determine the required operator intervention
+  without reading implementation tasks. Do not add forced termination or other
+  controller behaviour as part of this documentation task.
+
+**Dependencies:** 2D-3. **Scope:** small.
+**Files:** `docs/guides/file-dependencies.md`,
+`docs/design/core-file-dependencies.md`.
+**Verify:** walk through the runbook against the 2D-3 fixture, verify documented
+commands and observed outcomes, and review that both withdrawal sections begin
+with the warning and make the operator's responsibility explicit.
+
+### Checkpoint D — M2 complete
+
+- [ ] All 17 tasks have recorded verification evidence; unit/integration/runtime
+  checks pass. Build/lint pass; generated output accompanies source changes.
+- [ ] The prominent warning and operator runbook from 2D-5 are present and
+  verified against stalled-rollout evidence; a general lifecycle caveat is
+  insufficient to satisfy this documentation requirement.
+- [ ] Human review approves API defaults, status semantics, migration behaviour
+  and withdrawal implementation. No required claim relies only on a fake client.
+- [ ] Update #93 progress only after showing the exact public content. Commit,
+  push and clean-checkout verification require the user's git authorisation.
+
+## Scheduling and model handoff
+
+Tasks are deliberately ordered for serial implementation. After 2D-1b, rotation
+and withdrawal runtime work may run independently if their shared fixture is
+kept stable, but use separate files or coordinate edits. No parallel agent work
+is needed to execute this plan. The highest-risk decisions are the withdrawal
+fallback, revision compatibility and truthful condition semantics; review those
+at checkpoint C before handing the runtime slices to a simpler model.
+
+Each implementation handoff must state task ID, dependencies already landed,
+owned files, acceptance criteria, exact verification command, and prohibitions
+on unrelated changes. Never hand off an entire milestone as one task. The
+finalised contract above is the baseline for every handoff; do not re-decide it
+inside an implementation task without updating the design.
+
+## Source notes
+
+Inspected source boundaries: `ProxySpec`, `FileReference`, `renderedConfig`,
+`renderFilterEntry`, `inlineFileResolver`, `renderPolicy`, `planChainProjections`,
+`mountLayoutKey`, `computeStartupRevision`, `ProxyReconciler.reconcile`,
+`reconcileDeployment`, `buildVolumes` and `updateReadyStatus`.
+
+Kubernetes v0.37.2 API comments confirm default audience and requested 3600-second
+lifetime. Pinned [v1.37.2 projection validation](https://github.com/kubernetes/kubernetes/blob/v1.37.2/pkg/apis/core/validation/validation.go)
+confirms lifetime bounds of 600 through 4294967296 seconds. Core leaves Pod
+automatic mounting unset so Kubernetes respects the selected ServiceAccount's
+setting. Explicit projections are independent of automatic mounting; see the official
+[ServiceAccount configuration](https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/)
+and [projection documentation](https://kubernetes.io/docs/concepts/storage/projected-volumes/#serviceaccounttoken-projected-volumes).
+These sources do not establish that the pinned Praxis image includes the NeMo
+consumer; Task 2D-1b must verify that independently.

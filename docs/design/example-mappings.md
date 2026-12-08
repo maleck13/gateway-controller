@@ -299,8 +299,11 @@ Native reference: [anthropic_web_search](https://github.com/praxis-proxy/ai/blob
 ## ai_guardrails
 
 Supply a NeMo bearer token through a Secret and its server CA bundle through a
-ConfigMap. The token must already be supplied in the Secret; creating projected
-service-account tokens is outside this proposal.
+ConfigMap. This example uses a token already supplied in a Secret. The M2
+[Proxy-owned token extension](core-file-dependencies.md#proxy-owned-service-account-token-projections)
+also allows a filter to reference a service-account token projection explicitly
+declared by the Proxy administrator. M2 uses normal rolling updates when a
+declaration is removed, even if a filter still references it.
 
 ```yaml
 inlineFilter:
