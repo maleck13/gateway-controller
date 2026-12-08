@@ -22,6 +22,7 @@ import (
 )
 
 // ProxySpec defines the runtime image, listeners, filter chains, and service for a Praxis proxy.
+// +kubebuilder:validation:XValidation:rule="!has(self.serviceAccountTokens) || size(self.serviceAccountTokens) == 0 || has(self.serviceAccountName)",message="serviceAccountName is required when serviceAccountTokens is non-empty"
 type ProxySpec struct {
 	// image is the Praxis runtime image, subject to the operator's approved runtime policy.
 	// +kubebuilder:validation:Required
@@ -41,6 +42,19 @@ type ProxySpec struct {
 	// secretEnv projects authorized same-namespace Secret keys as environment variables.
 	// +optional
 	SecretEnv []SecretEnv `json:"secretEnv,omitempty"`
+
+	// serviceAccountName identifies an existing ServiceAccount in the Proxy's namespace.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+
+	// serviceAccountTokens declares additional projected service account tokens.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	ServiceAccountTokens []ServiceAccountToken `json:"serviceAccountTokens,omitempty"`
 
 	// filterChains defines reusable filter chains, referenced by name from listeners.
 	// +optional
@@ -62,6 +76,28 @@ type ProxySpec struct {
 	// insecureOptions configures insecure runtime options that relax safety defaults.
 	// +optional
 	InsecureOptions *InsecureOptions `json:"insecureOptions,omitempty"`
+}
+
+// ServiceAccountToken declares a projected token for the Proxy's ServiceAccount.
+type ServiceAccountToken struct {
+	// name identifies the token projection.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// audience is the intended audience of the token. When omitted, the API server's default audience is used.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	Audience *string `json:"audience,omitempty"`
+
+	// expirationSeconds is the requested token lifetime in seconds. The issued lifetime is determined by cluster configuration.
+	// +optional
+	// +kubebuilder:default=3600
+	// +kubebuilder:validation:Minimum=600
+	// +kubebuilder:validation:Maximum=4294967296
+	ExpirationSeconds *int64 `json:"expirationSeconds,omitempty"`
 }
 
 // ProxyFilterChain defines an ordered list of filter and policy uses within a proxy.

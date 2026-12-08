@@ -702,10 +702,55 @@ spec:
                     - LoadBalancer
                     type: string
                 type: object
+              serviceAccountName:
+                description: serviceAccountName identifies an existing ServiceAccount
+                  in the Proxy's namespace.
+                maxLength: 253
+                minLength: 1
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                type: string
+              serviceAccountTokens:
+                description: serviceAccountTokens declares additional projected service
+                  account tokens.
+                items:
+                  description: ServiceAccountToken declares a projected token for
+                    the Proxy's ServiceAccount.
+                  properties:
+                    audience:
+                      description: audience is the intended audience of the token.
+                        When omitted, the API server's default audience is used.
+                      minLength: 1
+                      type: string
+                    expirationSeconds:
+                      default: 3600
+                      description: expirationSeconds is the requested token lifetime
+                        in seconds. The issued lifetime is determined by cluster configuration.
+                      format: int64
+                      maximum: 4294967296
+                      minimum: 600
+                      type: integer
+                    name:
+                      description: name identifies the token projection.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
             required:
             - image
             - listeners
             type: object
+            x-kubernetes-validations:
+            - message: serviceAccountName is required when serviceAccountTokens is
+                non-empty
+              rule: '!has(self.serviceAccountTokens) || size(self.serviceAccountTokens)
+                == 0 || has(self.serviceAccountName)'
           status:
             description: ProxyStatus reports published and serving revision state.
             properties:

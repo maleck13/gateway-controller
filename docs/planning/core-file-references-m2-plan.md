@@ -1,6 +1,6 @@
 # M2 — Proxy-owned service account token projections
 
-Status: Design and implementation contract finalised. Implementation not started.
+Status: Implementation in progress. Task 2A-1 implemented and reviewed; 2A-2 is next.
 Task checkboxes are the canonical M2 task list, following the M1 convention.
 No additional GitHub issues have been created for these tasks.
 
@@ -185,8 +185,8 @@ early-return rules as an accidental consequence of allowing token failures.
 
 ## Commands and evidence
 
-Commands below are verified against the current Makefile, not executed for this
-documentation-only change. Use red/green tests for each behaviour change.
+Commands below are verified against the current Makefile. Record execution
+evidence under the owning task. Use red/green tests for each behaviour change.
 
 - Focused controller/unit work: `go test -race ./pkg/controller/praxis`.
 - Generated API/RBAC: `make generate manifests`.
@@ -213,17 +213,28 @@ generated CRDs/deepcopy/RBAC must still be included in the same change.
 
 #### Task 2A-1 — Admit explicit identity and token declarations
 
-- [ ] Add the specified Proxy fields, comments and admission constraints; test
+- [x] Add the specified Proxy fields, comments and admission constraints; test
   omitted/explicit identity, unique names, invalid names, default lifetime,
   lifetime boundaries (599/600 and 4294967296/4294967297), explicit versus
-  omitted defaults and empty audience. Cover deletion of a still-used name.
-- [ ] Regenerate Proxy CRD/deepcopy output; retain the existing API shape when
+  omitted defaults and empty audience. Cover declaration removal, including the
+  last declaration. The still-referenced removal assertion belongs to 2B-1,
+  where token references are introduced.
+- [x] Regenerate Proxy CRD/deepcopy output; retain the existing API shape when
   new fields are absent. No controller validation duplicates schema rules.
 
 **Dependencies:** finalised contract above. **Scope:** medium.
 **Files:** `api/praxis/v1alpha1/proxy_types.go`,
 `test/integration/proxy_serviceaccount_crd_test.go` (new), generated outputs.
 **Verify:** `make generate manifests`; `make test-integration`.
+
+**Review evidence (2026-12-08):** Reviewed local changes against base
+`f52053376e9ec7cef9791f909e3c961c97c25cd6`; no blocking code findings.
+`make generate manifests`, `make test-integration` (179/179 specs, race enabled)
+and `make build` passed. Generation and tests required sandbox escalation for
+Go-cache access and envtest. Temporarily bypassing the generated identity CEL
+guard made the `inventory without identity` admission test fail as expected;
+the generated schema was restored byte-for-byte. No controller functionality
+is claimed by this task. Checkpoint A and later tasks remain open.
 
 #### Task 2A-2 — Build the canonical token plan
 
@@ -286,7 +297,9 @@ generated Core RBAC. Controller paths are under `pkg/controller/praxis`.
   validation. Reuse the declaration name constraints; no override fields.
 - [ ] Test Proxy and Policy admission for all valid source choices, all
   conflicting pairs, all three set, none set, invalid names and unknown fields
-  being rejected or pruned according to the verified generated schema.
+  being rejected or pruned according to the verified generated schema. Cover
+  removal of a still-referenced declaration (deferred from 2A-1), including the
+  final declaration; admission must permit the dangling reference.
 
 **Dependencies:** checkpoint A. **Scope:** medium.
 **Files:** `api/praxis/v1alpha1/common_types.go`,
