@@ -62,7 +62,7 @@ required. Cross-namespace Policy reference handling must distinguish a token
 declaration on the consuming Proxy from a source in the Policy's namespace.
 
 The [detailed M2 plan](core-file-references-m2-plan.md) contains the finalised
-contract and 17 ordered tasks with acceptance checks and verification commands.
+contract and 18 ordered tasks with acceptance checks and verification commands.
 It defines defaults/bounds, Proxy-scoped token paths, revision rules, status and
 ServiceAccount metadata watches/direct reads. Pod automatic mounting is left to
 Kubernetes and the selected ServiceAccount, including with an empty inventory.

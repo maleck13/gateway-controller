@@ -71,6 +71,15 @@ contract; change the design first if implementation evidence requires a change.
   Token references have no namespace, key, audience or lifetime override.
   A missing projection is a runtime dependency failure, not an admission rule:
   admission must allow removing a still-referenced declaration.
+  - **Exactly-one CEL rule:** the existing two-way XOR idiom
+    (`has(self.secretRef) != has(self.configMapRef)`) does **not** extend to
+    three fields — a chained `!=` evaluates XOR-parity and admits all three
+    being set. Replace the rule and its doc comment on `FileReference` with a
+    count-based rule:
+    `[has(self.secretRef), has(self.configMapRef), has(self.serviceAccountTokenRef)].filter(x, x).size() == 1`,
+    message `exactly one of secretRef, configMapRef or serviceAccountTokenRef must be set`.
+    This is a new idiom in this API; no existing type uses it. Rewrite the
+    comment, do not append.
 
 ### Layout and revision identity
 
@@ -85,13 +94,20 @@ contract; change the design first if implementation evidence requires a change.
 - Token paths depend only on the declaration name, so dangling references
   still render the expected absent path after removal. No undeclared token
   volume is generated. Use `sat-` plus the first 32 hex characters of SHA-256
-  of the declaration name for a stable, valid volume name. Detect collisions
-  in the plan rather than accepting duplicate Kubernetes volume names.
+  of the declaration name for a stable, valid volume name (names can be up to 63
+  chars, so `sat-<name>` could exceed the 63-char volume-name limit; hashing
+  avoids that). Declaration names are already unique (map-list keyed by `name`)
+  and a 128-bit hash makes collisions cryptographically unreachable, so
+  collision detection is defensive only — a cheap guard, not a branch to invest
+  test effort in.
 - Keep token plans separate from `sourceProjection`: token declarations are
   Proxy-owned, not per-chain Secret/ConfigMap sources. Sort by declaration name
   and materialise lifetime defaults before revision computation and rendering.
-  Mount mode is 0644, consistent with current readable credential mounts;
-  directory mounts use no `subPath`.
+  Mount mode is 0644, matching the mode of existing Secret/ConfigMap credential
+  mounts: the Proxy runtime UID is not fixed by the controller, so a tighter
+  0400 could make the token unreadable by the process. Tokens are not isolated
+  between filters anyway (one shared process), so 0644 does not weaken an
+  existing boundary. Directory mounts use no `subPath`.
 - Incorporate the canonical inventory and selected identity into desired and
   startup revision inputs. Token changes also extend the mount-layout key used
   for the native/Policy ConfigMap pair, preventing a simultaneous config edit
@@ -335,20 +351,49 @@ exposing token references as usable functionality.
 
 ### 2C — Updates and withdrawal
 
-#### Task 2C-1 — Withdraw before publication gates
+> **Split rationale:** this is the highest-risk slice and its risk is in logic,
+> not file count, so the ">5 files → split" rule does not catch it. It is split
+> into the withdrawal mechanism (2C-1a) and the exhaustive early-exit scenario
+> suite (2C-1b). Implement and get 2C-1a green before starting 2C-1b. Do not
+> collapse them back into one task.
 
-- [ ] Add the narrow owned-Deployment patch described above before validation,
-  render, dependency and size gates. Remove dedicated undeclared token mounts
-  while retaining filters/configuration, unrelated resources and rollout policy.
-- [ ] Test dangling inline/Policy references, malformed Policy YAML, missing
-  Policy/source/account, invalid config, oversized output, API conflicts, retry,
-  restart, last declaration removal, last declaration plus identity removal,
-  no Deployment and an unowned Deployment occupying its name. Assert withdrawal
-  leaves automatic-mount settings and Kubernetes default volumes untouched.
+#### Task 2C-1a — Withdrawal mechanism: owned patch, concurrency, idempotency
+
+- [ ] Add the narrow owned-Deployment patch described above. Pin its exact
+  insertion point: immediately after the Proxy is read and **before** every
+  existing early return in `ProxyReconciler.reconcile` (validation, render,
+  dependency and size gates). Read the existing Deployment uncached, verify the
+  controller-owner UID, and remove only dedicated controller-managed token
+  volumes no longer in the desired inventory, plus their mounts. Patch from a
+  fresh object with optimistic concurrency so a concurrent owner edit cannot
+  restore a removed projection through a stale patch. Retrying is idempotent,
+  including after a controller restart. Refuse unowned Deployments. Do not
+  create a Deployment, add tokens, switch identity, rewrite configuration,
+  change replicas, alter rollout strategy, or touch `automountServiceAccountToken`
+  or Kubernetes default token volumes.
+- [ ] Core unit tests for the mechanism only: happy-path volume+mount removal,
+  owner-UID mismatch refused, optimistic-concurrency conflict retried, repeated
+  reconcile is a no-op, no Deployment present is a no-op. Leave the full
+  early-exit scenario matrix to 2C-1b.
 
 **Dependencies:** checkpoint B. **Scope:** medium; highest-risk slice.
 **Files:** `token_withdrawal.go`, `token_withdrawal_test.go` (new),
 `proxy_controller.go` under `pkg/controller/praxis`.
+**Verify:** `go test -race ./pkg/controller/praxis`.
+
+#### Task 2C-1b — Withdrawal early-exit scenario matrix
+
+- [ ] With the mechanism from 2C-1a in place, prove withdrawal fires on every
+  early-return path: dangling inline/Policy references, malformed Policy YAML,
+  missing Policy/source/account, invalid config, oversized output, API
+  conflicts, retry, restart, last declaration removal, last declaration plus
+  identity removal, no Deployment and an unowned Deployment occupying its name.
+  Assert withdrawal leaves automatic-mount settings and Kubernetes default
+  volumes untouched on every path.
+
+**Dependencies:** 2C-1a. **Scope:** medium.
+**Files:** `token_withdrawal_test.go`, `proxy_controller.go` (only if a gate
+needs a seam for a scenario) under `pkg/controller/praxis`.
 **Verify:** `go test -race ./pkg/controller/praxis`.
 
 #### Task 2C-2 — Separate projection application from full publication
@@ -361,7 +406,7 @@ exposing token references as usable functionality.
   patch success, desired workload readiness and credential revocation are never
   conflated; old ready replicas cannot establish desired rollout completion.
 
-**Dependencies:** 2C-1. **Scope:** medium.
+**Dependencies:** 2C-1b. **Scope:** medium.
 **Files:** `api/praxis/v1alpha1/proxy_types.go` (constants),
 `pkg/controller/praxis/proxy_controller.go`, `token_withdrawal.go`,
 `token_withdrawal_test.go`, `proxy_ready_test.go` in that controller directory.
@@ -509,7 +554,7 @@ with the warning and make the operator's responsibility explicit.
 
 ### Checkpoint D — M2 complete
 
-- [ ] All 17 tasks have recorded verification evidence; unit/integration/runtime
+- [ ] All 18 tasks have recorded verification evidence; unit/integration/runtime
   checks pass. Build/lint pass; generated output accompanies source changes.
 - [ ] The prominent warning and operator runbook from 2D-5 are present and
   verified against stalled-rollout evidence; a general lifecycle caveat is

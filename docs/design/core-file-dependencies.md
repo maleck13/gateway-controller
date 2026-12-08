@@ -467,7 +467,7 @@ requested projection.
 
 The [token projection implementation plan](../planning/core-file-references-m2-plan.md) contains
 the precise validation, path, revision, status and reconciliation contracts,
-followed by 17 implementation tasks and their verification steps.
+followed by 18 implementation tasks and their verification steps.
 
 References: [Kubernetes token projections](https://kubernetes.io/docs/concepts/storage/projected-volumes/#serviceaccounttoken-projected-volumes)
 and [ServiceAccounts for Pods](https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/).
@@ -806,7 +806,9 @@ hard-coded paths. This would extend the discovery work proposed in
   retain publication algorithms, cache wiring and token reconciliation details
   in the milestone implementation plans and tasks.
 
-- **2026-12-08:** supersede the earlier automatic-mount opt-in decision. Leave
+- **2026-12-08:** supersede the earlier automatic-mount opt-in decision (which
+  would have had Core set `automountServiceAccountToken` based on inventory size;
+  it was never implemented). Leave
   Pod automountServiceAccountToken unset and retain Kubernetes behaviour for
   every inventory size. The inventory and withdrawal concern additional named
   Core-managed projections, not Kubernetes' default mount.
