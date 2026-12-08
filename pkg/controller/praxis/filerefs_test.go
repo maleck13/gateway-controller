@@ -194,6 +194,21 @@ func TestFilePath(t *testing.T) {
 			wantErr:   true,
 		},
 		{
+			name:      "source containing backslash rejected",
+			chain:     "inference",
+			namespace: "grid-demo",
+			source:    "credentials\\path",
+			wantErr:   true,
+		},
+		{
+			name:      "key containing NUL rejected",
+			chain:     "inference",
+			namespace: "grid-demo",
+			source:    "credentials",
+			key:       new("token\x00path"),
+			wantErr:   true,
+		},
+		{
 			name:      "chain containing .. escapes root",
 			chain:     "../escape",
 			namespace: "grid-demo",
@@ -237,6 +252,21 @@ func TestFilePath(t *testing.T) {
 				t.Errorf("filePath() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestValidatePathComponent(t *testing.T) {
+	t.Parallel()
+
+	for _, component := range []string{"", ".", "..", "a/b", "a\\b", "a\x00b"} {
+		if err := validatePathComponent(component); err == nil {
+			t.Errorf("validatePathComponent(%q) succeeded, want error", component)
+		}
+	}
+	for _, component := range []string{"a", "a.b", "..data"} {
+		if err := validatePathComponent(component); err != nil {
+			t.Errorf("validatePathComponent(%q): %v", component, err)
+		}
 	}
 }
 

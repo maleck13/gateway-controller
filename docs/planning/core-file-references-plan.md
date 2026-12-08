@@ -67,8 +67,9 @@ It defines defaults/bounds, Proxy-scoped token paths, revision rules, status and
 ServiceAccount metadata watches/direct reads. Pod automatic mounting is left to
 Kubernetes and the selected ServiceAccount, including with an empty inventory.
 Named projections are additional mounts; withdrawal does not remove Kubernetes'
-default token mount. Implementation is in progress: Task 2A-1 is implemented
-and reviewed; 2A-2 is next. Later tasks and milestone checkpoints remain open.
+default token mount. Implementation is in progress: Tasks 2A-1 and 2A-2 are
+implemented and reviewed; 2A-3 is next. Later tasks and milestone checkpoints
+remain open.
 The dedicated revocation-documentation task must explain administrator action
 when a stalled rollout leaves old Pods using and renewing withdrawn tokens.
 

@@ -98,14 +98,16 @@ func filePath(chain, namespace, source string, key *string) (string, error) {
 	return cleaned, nil
 }
 
-// validatePathComponent rejects a single path element that could traverse or
-// restructure the chain files root: empty, ".", "..", or containing a "/".
+// validatePathComponent rejects empty, special or unsafe path elements.
 func validatePathComponent(c string) error {
+	// unsafePathCharacters contains path separators and the NUL byte.
+	const unsafePathCharacters = "/\\\x00"
+
 	if c == "" {
 		return fmt.Errorf("empty path component")
 	}
-	if strings.Contains(c, "/") {
-		return fmt.Errorf("path component %q must not contain %q", c, "/")
+	if strings.ContainsAny(c, unsafePathCharacters) {
+		return fmt.Errorf("path component %q contains an unsafe character", c)
 	}
 	if c == "." || c == ".." {
 		return fmt.Errorf("path component %q is not allowed", c)

@@ -1,6 +1,6 @@
 # M2 — Proxy-owned service account token projections
 
-Status: Implementation in progress. Task 2A-1 implemented and reviewed; 2A-2 is next.
+Status: Implementation in progress. Tasks 2A-1 and 2A-2 implemented and reviewed; 2A-3 is next.
 Task checkboxes are the canonical M2 task list, following the M1 convention.
 No additional GitHub issues have been created for these tasks.
 
@@ -238,9 +238,9 @@ is claimed by this task. Checkpoint A and later tasks remain open.
 
 #### Task 2A-2 — Build the canonical token plan
 
-- [ ] Implement pure planning of sorted declarations, stable safe paths,
+- [x] Implement pure planning of sorted declarations, stable safe paths,
   deterministic volume names, explicit lifetime defaults and token-only volumes.
-- [ ] Prove reordered declarations yield identical output, unused declarations
+- [x] Prove reordered declarations yield identical output, unused declarations
   remain present, invalid/colliding plans fail, no `subPath` is emitted and no
   source object or credential bytes are required.
 
@@ -248,6 +248,35 @@ is claimed by this task. Checkpoint A and later tasks remain open.
 **Files:** `pkg/controller/praxis/serviceaccount_tokens.go` and
 `serviceaccount_tokens_test.go` (new).
 **Verify:** `go test -race ./pkg/controller/praxis`.
+
+**Evidence (2026-12-08):** Tests were written first; the focused race test
+initially failed to compile because the planner did not exist. After
+implementation, `go test -race ./pkg/controller/praxis` passed (6.710s) and
+`make lint` passed with zero issues. `make tidy` passed; it moved the existing
+`k8s.io/utils` requirement from direct to indirect without changing its version
+or `go.sum`. That unrelated `go.mod` change was reverted to preserve the
+pre-task file, so a future tidy will make that same classification change.
+The planner does not access Kubernetes or wire into workloads. Hash collision
+checking is defensive; duplicate names exercise the collision guard without
+injecting a hash function. Checkpoint A and later tasks remain open.
+
+**Review evidence (2026-12-08):** Reviewed local changes against base
+`c84cf225d76961824e25a82bbc5e008e0a6df95c`; no blocking code findings.
+`go test -race -count=1 ./pkg/controller/praxis` passed (6.173s), `make lint`
+reported zero issues, and gopls reported no diagnostics on the two new files.
+Reversing the planner's sort comparator made the canonical-order test fail;
+the source was restored byte-for-byte before the uncached passing test run.
+`make tidy` reproduced only the pre-existing `k8s.io/utils` classification
+change described above; it was restored after inspection. This is not a
+tidy-clean checkout: the classification needs correction before the
+`verify-tidy` gate can pass. Task 2A-2's checkboxes are supported; Checkpoint A
+and later tasks remain open.
+
+**Tidy correction (2026-12-08):** Retained the `make tidy` correction in
+`go.mod`: `k8s.io/utils` is indirect, used through `client-go`, with no version
+or `go.sum` changes. `go mod tidy -diff` now exits successfully with no diff.
+This supersedes the earlier decision to restore the classification; the
+corrected `go.mod` must accompany the change for CI's tidy check to pass.
 
 #### Task 2A-3 — Publish identity and token mounts
 
