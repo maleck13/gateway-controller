@@ -345,9 +345,12 @@ func TestReconcileProxy_ServiceFamilyConflict(t *testing.T) {
 	if !apierrors.IsNotFound(deployErr) {
 		t.Errorf("deployment must not be published while the conflict stands, got %v", deployErr)
 	}
-	cmErr := cl.Get(ctx, client.ObjectKey{Namespace: "default", Name: "gw-config"}, &corev1.ConfigMap{})
-	if !apierrors.IsNotFound(cmErr) {
-		t.Errorf("configmap must not be published while the conflict stands, got %v", cmErr)
+	var configMaps corev1.ConfigMapList
+	if err := cl.List(ctx, &configMaps, client.InNamespace("default")); err != nil {
+		t.Fatal(err)
+	}
+	if len(configMaps.Items) != 0 {
+		t.Errorf("configmap must not be published while the conflict stands, got %+v", configMaps.Items)
 	}
 
 	// Moving the bind to the dual-stack wildcard is compatible with the

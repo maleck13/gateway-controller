@@ -1,6 +1,8 @@
 # M2 — Proxy-owned service account token projections
 
-Status: Implementation in progress. Tasks 2A-1 and 2A-2 implemented and reviewed; 2A-3 is next.
+Status: Tasks 2A-1 through 2A-3 implemented and reviewed. Task 2A-3 is committed
+as `af8dd75` after rebasing onto main. Task 2A-4 remains pending its M1 1F
+metadata-watch prerequisite; the next independent slice is M1 1F-i-a.
 Task checkboxes are the canonical M2 task list, following the M1 convention.
 No additional GitHub issues have been created for these tasks.
 
@@ -111,9 +113,10 @@ contract; change the design first if implementation evidence requires a change.
 - Incorporate the canonical inventory and selected identity into desired and
   startup revision inputs. Token changes also extend the mount-layout key used
   for the native/Policy ConfigMap pair, preventing a simultaneous config edit
-  from exposing new token paths to old Pods. Keep historical revision/hash
-  calculations byte-for-byte when no explicit identity or tokens are present.
-  Reference-list reordering and Kubernetes token rotation cause no rollout.
+  from exposing new token paths to old Pods. Revision calculations need not
+  preserve pre-release hashes or ConfigMap names; existing development
+  deployments may roll out. Reference-list reordering and Kubernetes token
+  rotation cause no rollout.
 
 ### Reporting and recovery
 
@@ -134,9 +137,10 @@ contract; change the design first if implementation evidence requires a change.
   token. Use True/Applied when matching, False/DeploymentNotFound for no owned
   Deployment, False/NotApplied for a known mismatch and False/ApplyFailed for a
   failed write. On inability to read the template report Unknown/ReadFailed.
-  Omit this condition on legacy Proxies with no explicit identity or managed
-  tokens; retain it during withdrawal and remove it after successful legacy
-  publication. No new public per-filter status fields are added.
+  Omit this condition on Proxies with no explicit identity or managed tokens;
+  retain it during withdrawal and remove it after successful publication with
+  neither explicit identity nor managed tokens. No new public per-filter status
+  fields are added.
   Define condition/reason constants in the Core API; use status MergeFrom
   patches with current observedGeneration and normal condition timestamps.
 - ServiceAccounts use metadata-only watches, an index of explicit Proxy account
@@ -193,8 +197,12 @@ evidence under the owning task. Use red/green tests for each behaviour change.
 - Admission/controller integration: `make test-integration` (envtest; no kubelet).
 - Full unit checkpoint: `make test-unit`.
 - Build/lint checkpoint: `make build` and `make lint`.
+- Dependency validation: `make tidy`, then `go mod tidy -diff`. Retain necessary
+  tidy corrections and inspect `go.mod`/`go.sum`; do not restore a known untidy
+  classification merely to keep the diff unchanged.
 - Runtime checkpoint: `make kind-up`, then `make test-e2e` against that cluster.
-  The existing `PRAXIS_E2E_IMAGE` Make variable is the supported image override.
+  The supported runtime image override is `PRAXIS_IMAGE`; without it the suite
+  uses the image pinned by the AI Gateway layer. `PRAXIS_E2E_IMAGE` was removed.
 - `make verify` invokes git status internally and expects committed generated
   output. Run only with git permission and at the appropriate clean-checkout
   checkpoint; do not claim it passes over uncommitted generated changes.
@@ -280,20 +288,69 @@ corrected `go.mod` must accompany the change for CI's tidy check to pass.
 
 #### Task 2A-3 — Publish identity and token mounts
 
-- [ ] Thread the token plan through `buildPodTemplate`/`buildVolumes` and
+- [x] Thread the token plan through `buildPodTemplate`/`buildVolumes` and
   Deployment reconciliation. Emit selected identity but leave Pod
   automountServiceAccountToken nil for empty and populated inventories. Test
   omitted/explicit identity, including identity-only use. Keep normal rolling
   strategy and respect the selected ServiceAccount's automatic-mount setting.
-- [ ] Extend canonical startup/desired/layout revision inputs: inventory and
+- [x] Extend canonical startup/desired/layout revision inputs: inventory and
   identity changes roll onto a matching ConfigMap pair; reorder is a no-op.
-  Existing no-feature hashes, names and Pod behaviour remain unchanged.
+  No-feature Proxies retain normal Pod identity and automount behaviour.
 
 **Dependencies:** 2A-2. **Scope:** medium.
 **Files:** `proxy_controller.go`, `proxy_config.go`, `filerefs.go`,
 `serviceaccount_tokens_test.go`, `proxy_hot_reload_test.go` under
 `pkg/controller/praxis`.
 **Verify:** `go test -race ./pkg/controller/praxis`.
+
+**Evidence (2026-12-08):** Behavioural tests failed before implementation for
+identity, token volumes, revisions and ConfigMap-pair isolation. Tests check
+identity and inventory edits, equivalent defaults and ordering, and
+retain the old ConfigMap pair while a new layout rolls out. Configuration-only
+edits still hot-reload with token projections present. An envtest API-server
+probe confirmed the ServiceAccount alias is mirrored on stored templates; a
+regression test covers unchanged reconciliation with that default.
+`go test -race ./pkg/controller/praxis` passed (7.109s); `make test-integration`
+passed (179/179 specs); `make lint` passed with zero issues; `make tidy` and
+`go mod tidy -diff` passed with no changes to the pre-task `go.mod` or `go.sum`.
+These checks do not prove kubelet mounting or rotation. Checkpoint A and later
+tasks remain open.
+
+**Revision simplification (2026-12-08):** Removed pre-release hash and name
+compatibility and made token-plan arguments explicit. Layout tests now check
+stable empty inputs and exclude validation-only keys. `go test -race
+./pkg/controller/praxis` and `make test-integration` (179/179 specs) passed;
+`make lint` reported zero issues. Existing development deployments can roll
+onto newly named ConfigMaps.
+
+**Review fixes (2026-12-09):** Runtime E2E reads the ConfigMap named by the
+Deployment. Post-edit tests verify the selected identity and alias, automount,
+and the complete canonical token-volume and mount inventory. Isolated Go
+overlays retaining the previous account failed both identity-change and
+identity-removal assertions; overlays retaining token parameters failed the
+audience and lifetime assertions. Unsuffixed controller-owned ConfigMaps remain
+protected until rollout and eligible for cleanup afterwards.
+
+`go test -race -count=1 ./pkg/controller/praxis` passed (6.310s);
+`make test-integration` passed (179/179 specs); `make lint` reported zero issues;
+`make tidy` and `go mod tidy -diff` passed without changing `go.mod` or
+`go.sum`. The focused `make test-e2e` hot-reload scenario passed (1/1 selected)
+on isolated kind clusters using the Makefile's pinned Praxis image: Kubernetes
+v1.31.0 (95.077s), then the repository-pinned kind v0.33.0 with Kubernetes
+v1.37.0 (78.844s). Thirteen unrelated E2E specs were not selected; both clusters
+were removed after their runs. This scenario verifies runtime configuration
+reload and listener rollout; it does not verify token projection or rotation.
+Checkpoint A and later tasks remain open.
+
+**Review and rebase closeout (2026-12-09):** Both independent follow-up reviews
+approved the 2A-3 fixes. The formerly surviving identity and token-source
+mutations now fail the stored-value assertions. After rebasing onto main at
+`e3cc51f`, commit `af8dd75` retains the task's additions/removals and main's E2E
+`praxisImage()` helper changes. Controller race tests, 187/187 integration
+specs, `make lint`, `make tidy`, tidy diff validation, manager build and E2E
+compilation passed. Runtime E2E was not rerun during the rebase. No ServiceAccount
+lookup/watch, token aliases, failure-path withdrawal or token-rotation claims
+are included in this completion status.
 
 #### Task 2A-4 — Resolve existing ServiceAccounts
 
@@ -306,6 +363,10 @@ corrected `go.mod` must accompany the change for CI's tidy check to pass.
   Assert no SA/RBAC mutation, token request or full-object informer is used.
 
 **Dependencies:** 2A-3 and M1 1F metadata-watch wiring. **Scope:** medium.
+Do not start this task from the 2A-3 status alone: complete M1 1F-i-a and
+1F-i-b before reusing their cache/watch foundation. M1 1F-ii/iii still own
+general file-source fan-out and verification; none may be marked complete
+merely because the TLS-specific PR #146 is merged.
 **Files:** `serviceaccount_tokens.go`, `serviceaccount_tokens_test.go`,
 `proxy_controller.go`, `policy_controller.go`,
 `test/integration/proxy_serviceaccounts_test.go` (new),

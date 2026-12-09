@@ -1,6 +1,8 @@
 # M1 Steel Thread — Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** Use applicable agent-skills for implementation,
+> testing and review, and follow the repository's required Go-agent workflow.
+> Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Resolve same-namespace `praxis://files/...` references on inline filters and Policies into deterministic per-chain paths, mount the backing Secrets/ConfigMaps read-only, publish+mount rendered Policy documents, and report `ResolvedRefs` — with metadata watches and direct reads that re-resolve late sources.
 
@@ -10,6 +12,14 @@
 
 **Spec:** [docs/design/core-file-dependencies.md](../design/core-file-dependencies.md), [docs/design/example-mappings.md](../design/example-mappings.md). Breakdown: [core-file-references-plan.md](core-file-references-plan.md).
 
+**Status audit (2026-12-09):** The 1A–1E controller implementation is committed
+in this checkout; remaining Policy runtime checks are still open. Task 1F is
+not implemented here. PR [#146](https://github.com/praxis-proxy/gateway-controller/pull/146)
+overlaps its Secret foundation but remains draft, so it earns no completion
+checkbox in this plan. The next independent slice is 1F-i-a. A file-dependency
+guide already exists; Task 1G records its remaining coverage and link work.
+Task 1H's skipped/unverified runtime cases remain open.
+
 ## Global Constraints
 
 - ≤750 lines production code per PR (tests/docs/generated excluded).
@@ -17,6 +27,9 @@
 - `make generate manifests verify` on any API change; commit generated output.
 - Secret values never in generated ConfigMaps, status, events or logs.
 - Same-namespace sources only in M1 (cross-namespace is M3).
+- Validation includes `make lint`, `make tidy` and `go mod tidy -diff` alongside
+  each task's focused tests. Retain necessary tidy corrections; inspect any
+  dependency changes rather than restoring a known untidy file.
 
 ## Review Focus
 
@@ -126,7 +139,8 @@ func planProjections(chain, namespace string, refs []praxisv1alpha1.FileReferenc
 
 - [x] **Step 4 — Run, verify pass:** same command. Expected: PASS.
 
-- [ ] **Step 5 — Commit:** `feat(controller): add praxis://files resolution and projection planning`
+- [x] **Step 5 — Commit:** resolution and projection planning are committed in
+  the current ancestry (including the file-mounting work merged in #137).
 
 ---
 
@@ -146,6 +160,13 @@ func planProjections(chain, namespace string, refs []praxisv1alpha1.FileReferenc
 > where it is testable end-to-end. This standalone 1C section is retained for the
 > design rationale only; there is no separate 1C PR.
 
+**Current contract (2A-3 supersedes historical naming compatibility):** every
+layout, including an empty one, has a deterministic hash suffix. The key also
+includes explicit workload identity and canonical token declarations. No
+pre-release hash/name compatibility is required. Validation-only `RequiredKeys`
+are excluded for all layouts. The historical sequencing rationale below does
+not require the old unsuffixed naming mode to be reintroduced.
+
 Behaviour-preserving refactor that lands **before** any file mount. Filter config
 hot-reloads in place today (`computeStartupRevision` excludes `FilterChains`;
 `TestReconcileProxy_RolloutTriggers` asserts "filter configuration reloads without
@@ -164,26 +185,26 @@ old ConfigMap untouched.
 ```go
 // mountLayoutKey hashes file projections and sorted policy document names, independent
 // of document content. TLS layout is covered by computeStartupRevision.
-func mountLayoutKey(projections []sourceProjection, policyDocumentNames []string) (string, error)
-// configMapName becomes layout-keyed; a stable base when the layout is the default
-// (no file projections or policy documents).
+func mountLayoutKey(projections []sourceProjection, policyDocumentNames []string, identity string, tokens []serviceAccountTokenPlan) (string, error)
+// configMapName uses the layout hash even when there are no additional mounts.
 func configMapName(proxy *praxisv1alpha1.Proxy, layoutRev string) string
 ```
 
 - [x] **Step 1 — Write failing tests:**
   - a config-only edit (filter config change, same mounts) does **not** change the ConfigMap name and does **not** roll pods (preserves `TestReconcileProxy_RolloutTriggers`).
   - a mount-layout change (adding a file ref) produces a **new** ConfigMap name, a rollout, and prunes the previous controller-owned config ConfigMap once the rollout converges.
-  - a Proxy with no file refs or policy documents keeps the existing `<proxy>-config` name (no migration churn).
+  - a Proxy with no file refs or policy documents has stable names across
+    unchanged reconciles; it need not retain a pre-release ConfigMap name.
 
   **DONE** (1D-b commit 1) — `TestMountLayoutKey`, `TestConfigMapName`, `TestDeploymentRolledOut`, `TestReconcileProxy_ConfigMapNaming`, `TestReconcileProxy_OrphanConfigMapPrune`.
 
 - [x] **Step 2 — Run, verify fail.**
 
-- [x] **Step 3 — Implement** the layout key + layout-keyed ConfigMap name + orphan prune. `mountLayoutKey` hashes the file projection set and generated Policy document names (both sorted, excluding document contents). With neither, the key is empty and the historical `<proxy>-config` name remains. `pruneOrphanConfigMaps` is gated on `deploymentRolledOut` so an old ConfigMap is retained until rollout convergence; requeues otherwise.
+- [x] **Step 3 — Implement** the layout key + layout-keyed ConfigMap name + orphan prune. `mountLayoutKey` hashes mounted file fields and generated Policy document names (both sorted, excluding document contents), plus identity/token inputs added in 2A-3. Empty inputs also produce a hash. `pruneOrphanConfigMaps` is gated on `deploymentRolledOut` so an old ConfigMap is retained until rollout convergence; requeues otherwise.
 
 - [x] **Step 4 — Run unit/integration, verify pass.** Existing hot-reload tests still green; `go vet` + `make lint` clean.
 
-- [ ] **Step 5 — Commit:** folded into 1D-b (no separate 1C PR).
+- [x] **Step 5 — Commit:** folded into the committed 1D-b work (no separate 1C PR).
 
 ---
 
@@ -201,8 +222,8 @@ func configMapName(proxy *praxisv1alpha1.Proxy, layoutRev string) string
 
 **Progress:**
 - **1D-a** (render rewrite + projection recording): DONE, committed (`38e5678`, rebased onto merged #126).
-- **1D-b commit 1** (layout-keyed `configMapName` + `mountLayoutKey` + `deploymentRolledOut` + `pruneOrphanConfigMaps`): DONE, pending commit. Covers the folded 1C mechanism (Task 1C steps 1–4) and the isolation half of Step 4 below.
-- **1D-b commit 2** (`buildVolumes` projection volumes/mounts + `resolveReferences` file-ref status + e2e spec): DONE, pending commit. File-ref resolution now gates publication (missing source/key → `ResolvedRefs=false` + requeue, nothing published). e2e spec written (`test/e2e/proxy_files_test.go`) but unrun (needs kind).
+- **1D-b commit 1** (layout-keyed `configMapName` + `mountLayoutKey` + `deploymentRolledOut` + `pruneOrphanConfigMaps`): DONE, committed. Covers the folded 1C mechanism (Task 1C steps 1–4) and the isolation half of Step 4 below.
+- **1D-b commit 2** (`buildVolumes` projection volumes/mounts + `resolveReferences` file-ref status + e2e spec): DONE, committed in the file-mounting work merged in #137. Resolution gates publication (missing source/key → `ResolvedRefs=false` + requeue, nothing published). Task 1H retains the later runtime lifecycle and consumption gaps.
 
 **Files:**
 - Modify: `pkg/controller/praxis/proxy_config.go` (`renderFilterEntry` signature gains `chain string`; resolve inline `Files`, rewrite URI values in decoded config; append to `rendered.Projections`)
@@ -239,7 +260,8 @@ func buildVolumes(proxy *Proxy, projections []sourceProjection) ([]corev1.Volume
 
 - [x] **Step 7 — Run e2e, verify pass:** `make test-e2e` (kind).
 
-- [x] **Step 8 — Commit:** split as agreed — (1D-a) render rewrite + projection *(committed `38e5678`)*, (1D-b) layout-keyed naming + prune + volumes + status + e2e *(pending commit, 2 commits)*.
+- [x] **Step 8 — Commit:** (1D-a) render rewrite + projection and (1D-b)
+  layout-keyed naming + prune + volumes + status + e2e are committed.
 
 ---
 
@@ -251,7 +273,7 @@ leaving the policy filter's `config_path` file absent from the container.
 **Design decision:** a single per-proxy documents ConfigMap
 (`<proxy>-policies-<layoutKey>`), whole-mounted (no `Items` or `subPath`)
 read-only at `/etc/praxis/policies`. The config and documents ConfigMaps share
-the key computed by `mountLayoutKey(projections, policyDocumentNames)`. Sorted
+the key computed by `mountLayoutKey` (extended with identity/token inputs in 2A-3). Sorted
 generated document names participate even for file-less Policies: adding,
 removing or renaming any document changes the key and rolls the Deployment.
 Projection changes also roll onto a fresh ConfigMap pair, retaining old objects
@@ -261,12 +283,12 @@ tests verify publication, not runtime reload. The paired revision avoids new
 configuration referencing a document before its separate volume updates, or old
 configuration losing a document while it is still in use.
 
-For layouts with Policy documents, hash only each projection's mounted fields:
+For all layouts, hash only each projection's mounted fields:
 `Chain`, `Kind`, `Namespace`, `Source`, `Keys`, `WholeSource` and `Path`.
 Exclude validation-only `RequiredKeys` without changing reference validation.
 Changing required keys in a whole-source mount must not roll the Deployment;
-changing selected `Keys` still must. Preserve the legacy file-only hash and
-the existing policy-only key when there are no file projections.
+changing selected `Keys` still must. No pre-release file-only or policy-only
+hash compatibility is required.
 
 ConfigMap keys cannot contain `/`, so mounted filenames and `config_path` are
 flat: `<ns>_<name>.yaml` for file-less Policies, shared across chains, and
@@ -303,7 +325,8 @@ is deferred.
 
 - [ ] **Step 5 — Run unit/integration/e2e, verify pass.** Unit/integration green (`go test`, `go vet`, `golangci-lint`, `gofmt` clean). e2e run under kind pending.
 
-- [ ] **Step 6 — Commit:** `feat(controller): publish and mount rendered policy documents`
+- [x] **Step 6 — Commit:** Policy-document publication is committed in #140
+  (`35abd4e`); this does not close the separate runtime-verification step.
 
 ---
 
@@ -432,8 +455,9 @@ renderer. Keep runtime verification tracked separately in Step 5.
     contents. Adding, removing or renaming documents publishes a new ConfigMap
     pair and rolls the Deployment; the old pair must remain untouched until
     rollout convergence. Content-only edits keep updating in place. Existing
-    Policy-using Proxies roll once when adopting this key; file-only keys remain
-    unchanged. `TestMountLayoutKey_PolicyDocumentNames` covers name-set changes
+    Policy-using Proxies roll once when adopting this key. The later 2A-3
+    simplification also permits file-only hashes/names to change.
+    `TestMountLayoutKey_PolicyDocumentNames` covers name-set changes
     and ordering; `TestReconcileProxy_PolicyReplacementKeepsPublishedPairUntilRollout`
     verifies the matching new pair, unchanged old data and pruning after rollout.
 
@@ -441,7 +465,8 @@ renderer. Keep runtime verification tracked separately in Step 5.
 
 - [ ] **Step 5 — Run unit/integration/e2e, verify pass.** *Unit/integration green (`go test ./pkg/controller/praxis/`, lint, vet, gofmt all clean); e2e run under kind pending (operator step).*
 
-- [ ] **Step 6 — Commit:** `feat(controller): resolve Policy.spec.files in rendered documents`
+- [x] **Step 6 — Commit:** Policy file resolution is committed in #140
+  (`35abd4e`); the Policy file-reference runtime spec remains skipped.
 
 ---
 
@@ -459,36 +484,74 @@ Secret list/watch permissions also authorise fetching complete Secret objects.
 
 ### 1F-i — Share metadata-only source and owned-ConfigMap watches
 
-**Files:** `pkg/controller/praxis/manager_options.go`,
-`manager_options_test.go`, `proxy_controller.go`,
-`docs/PRAXIS_CORE_IMPORT.md`; generated Core RBAC.
+**External overlap (checked 2026-12-09):** PR
+[#146](https://github.com/praxis-proxy/gateway-controller/pull/146), published
+head `3275ce7`, is draft and absent from this checkout. Its published patch
+adds a Secret metadata watch, get/list/watch RBAC, and TLS-specific indexes,
+mapping and tests. It does not provide general file-source/Policy fan-out,
+ConfigMap metadata wiring or importer-safe owned-ConfigMap reads. Its description
+also advertises metadata stripping and a fourth envtest that are absent from
+that published patch. Recheck the merged code before crediting either claim.
 
-- [ ] Write failing wiring tests for unlabelled source visibility, metadata-only
-  events, direct full-object reads and generated ConfigMap ownership events.
-- [ ] Use `WatchesMetadata` for Secrets/ConfigMaps. Convert ConfigMap `Owns` to
-  `builder.OnlyMetadata`, sharing the metadata informer. Remove its managed-by
-  cache selector; retain Deployment/Service selectors and owner-based mapping.
-- [ ] Retain Secret/ConfigMap DisableFor and APIReader reads. Do not create a
-  parallel full-object informer. Secret RBAC is get/list/watch only. ConfigMap
-  mutation permissions remain for owned outputs, never source labelling.
-- [ ] Ensure all owned-ConfigMap content reads, including the GET inside
-  `CreateOrUpdate` for native configuration and Policy documents, bypass the
-  cache even when importers omit `ClientOptions()` and supply a cache-backed
-  manager client. Do not rely on importer `DisableFor` settings to prevent
-  `CreateOrUpdate` from starting a typed ConfigMap informer through its GET.
-  Preserve the ConfigMap `Owns` registration with the `builder.OnlyMetadata`
-  option specified above; do not remove ownership event handling.
-- [ ] Update `docs/PRAXIS_CORE_IMPORT.md` in the same change as 1F. Replace the
-  get-only/no-informer Secret guarantee: permissions include `get`, `list` and
-  `watch`, the Secret informer is metadata-only, and Secret content reads still
-  use `APIReader` independently of importer client options. Explain that owned
-  ConfigMap content reads also bypass the cache without `ClientOptions()`.
+Implement the two slices below separately. The ConfigMap slice can proceed
+without duplicating the Secret work in #146.
 
-**Verify:** `go test -race ./pkg/controller/praxis`; `make manifests`.
+#### 1F-i-a — ConfigMap metadata cache and uncached owned-output reads
+
+**Dependencies:** implemented M1 publication; no dependency on #146.
+**Implementation/test files:** `pkg/controller/praxis/manager_options.go`,
+`manager_options_test.go`, `proxy_controller.go`, `proxy_controller_test.go`,
+`test/integration/proxy_cache_scoping_test.go`. Update the public access contract
+in `docs/PRAXIS_CORE_IMPORT.md` in the same change.
+
+- [ ] Write failing wiring tests, then convert ConfigMap `Owns` to
+  `builder.OnlyMetadata`. Remove its managed-by cache selector; retain
+  Deployment/Service selectors and owner-based mapping. Strip annotations and
+  managed fields from cached ConfigMap metadata so last-applied annotations
+  cannot retain source contents. Keep labels, owner references, identity and
+  resourceVersion needed for event mapping. General source-event mapping is
+  owned by 1F-ii; do not add a placeholder handler here.
+- [ ] Keep all ConfigMap content reads uncached, including both native and
+  Policy-document `CreateOrUpdate` GETs, even when an importer omits
+  `ClientOptions()` and supplies a cache-backed manager client. Retain direct
+  source reads and `DisableFor`; preserve foreign-owner protection, labels,
+  configuration contents and idempotent publication. Never mutate source
+  ConfigMaps or expand their existing RBAC.
+- [ ] Add an isolated-manager envtest using `AddToManager` without
+  `ClientOptions()`. Exercise creation/update of both owned ConfigMap kinds,
+  ownership-event recovery and unlabelled-source reads. Prove the informer
+  retains metadata only and that publication starts no typed ConfigMap informer;
+  the observation itself must not request/create one. Verify annotation
+  stripping. Update the import guide's ConfigMap access description without
+  prematurely claiming the future Secret permissions/watch are implemented.
+
+**Verify:** `go test -race -count=1 ./pkg/controller/praxis`;
+`make test-integration`; `make manifests`; `make lint`; `make tidy`;
+`go mod tidy -diff`.
+
+#### 1F-i-b — Reuse the Secret metadata foundation
+
+**Dependencies:** 1F-i-a and the merged #146 implementation. Do not recreate
+that PR's watch/index/RBAC work while it is still being developed separately.
+Inspect its actual merged files and tests before making changes.
+
+- [ ] Retain one metadata-only Secret informer, TLS event mapping and regression
+  tests, get/list/watch-only Secret RBAC, direct `APIReader` content reads and
+  `DisableFor`. Verify annotations/managed fields cannot retain Secret content;
+  add the cache transform and real-cache test if absent from the merged PR.
+  Do not count TLS-only indexing as file-reference or Policy event coverage.
+- [ ] Update `docs/PRAXIS_CORE_IMPORT.md` to describe the implemented Secret
+  get/list/watch permissions, metadata-only informer and importer-independent
+  `APIReader` content reads. Check manager comments and operator RBAC/upgrade
+  guidance against the same code. Close this slice only after verifying the
+  merged foundation; all boxes remain open in the current checkout.
+
+**Verify:** focused controller race tests; `make test-integration`;
+`make manifests`; `make lint`; `make tidy`; `go mod tidy -diff`.
 
 ### 1F-ii — Index references and map source events
 
-**Dependencies:** 1F-i. **Files:** new
+**Dependencies:** 1F-i-a and 1F-i-b. **Files:** new
 `pkg/controller/praxis/file_source_watches.go`, `file_source_watches_test.go`,
 `policy_controller.go`, `proxy_controller.go`.
 
@@ -498,7 +561,9 @@ Secret list/watch permissions also authorise fetching complete Secret objects.
 - [ ] Map source create/update/delete to same-namespace inline consumers and
   Policies, then use the Policy reference index to enqueue consuming Proxies.
   Deduplicate; unchanged events and unrelated sources enqueue no consumers.
-  Preserve status-only Proxy/Policy update filtering.
+  Preserve status-only Proxy/Policy update filtering. Extend the existing
+  Secret-watch routing from #146 to include these consumers while retaining
+  TLS consumers; share the ConfigMap metadata informer established in 1F-i-a.
 - [ ] Handle PartialObjectMetadata without concrete Secret/ConfigMap casts.
   Data-only updates change resourceVersion and must pass the predicate;
   generation-only filtering misses them. Retain unresolved-source retry as
@@ -525,7 +590,8 @@ Secret list/watch permissions also authorise fetching complete Secret objects.
   Assert that publication succeeds and no typed/full-object ConfigMap informer
   is started, while the metadata-only ConfigMap ownership watch still delivers
   events. Observe informer creation without requesting a typed informer from
-  the test itself.
+  the test itself. Reuse the 1F-i-a regression rather than duplicate its fixture;
+  extend it here only for the additional source/Policy event paths.
 - [ ] Metadata-only source edits cause no rollout. Assert no Secret contents in
   generated configuration/status/events/logs. These tests do not establish
   runtime file reload; retain the existing M1 runtime checks.
@@ -543,12 +609,17 @@ feature is usable without reading the source. Covers inline filters and, once
 1E lands, Policy references.
 
 **Files:**
-- Add: `docs/usage/file-references.md` (operator guide)
-- Modify: `README.md` (link the guide from the feature list / docs index)
+- Existing: `docs/guides/file-dependencies.md` (published in #140, `35abd4e`).
+- Existing link: `docs/README.md`; root `README.md` does not yet link this guide.
+
+**Current status:** the guide already documents inline TLS Secret references,
+Policy attribute files, source rules and troubleshooting. Do not create a
+second guide. The full Secret-plus-Proxy manifest, explicit mount-path examples,
+root README link and remaining example validation still need completion.
 
 **Interfaces — Consumes:** the `files` field (1A), `praxis://files/<name>` and bare `praxis://files` URIs (1B), the `ResolvedRefs` condition (1D), Policy `spec.files` (1E-ii).
 
-- [ ] **Step 1 — Write the guide:**
+- [ ] **Step 1 — Complete the existing guide:**
   - the `files` field: `name`, `secretRef`/`configMapRef`, optional `key`.
   - `praxis://files/<name>` (single source) and bare `praxis://files` (chain root) URI forms, where each resolves on disk (`/var/run/praxis/filter-chains/<chain>/files/<ns>/<source>[/<key>]`), and that the bare root requires at least one declared file in the chain.
   - **same-namespace rule** for M1 (Policy cross-namespace copy is M3, out of scope); for Policy refs, note the file lives in the Policy's namespace.
@@ -556,7 +627,8 @@ feature is usable without reading the source. Covers inline filters and, once
   - a complete worked example: Secret + Proxy with an inline filter referencing it; and a Policy `spec.files` example once 1E-ii lands.
 - [ ] **Step 2 — Link from `README.md`.**
 - [ ] **Step 3 — Verify** examples against actual field names/CEL and the URI grammar (`parseFileURI`); no invented fields.
-- [ ] **Step 4 — Commit:** `docs: add operator guide for file references`
+- [x] **Step 4 — Initial guide committed:** #140 (`35abd4e`). This does not
+  complete the remaining guide coverage, validation or root-link work above.
 
 ---
 
@@ -617,7 +689,7 @@ paths) — not that Praxis reads the file.
 ## Self-review notes
 
 - **Coverage:** 1A types/validation; 1B resolution; 1C config revision isolation; 1D inline mount+status+e2e; 1E-i policy publication (gap close); 1E-ii policy files; 1F watch/retry; 1G operator usage docs. All M1 spec sections map to a task.
-- **Type consistency:** `sourceProjection`, `parseFileURI`, `planProjections(chain, namespace, refs)`, `rewriteFileURIs` and `mountLayoutKey(projections, policyDocumentNames)` connect 1B→1C→1D→1E.
+- **Type consistency:** `sourceProjection`, `parseFileURI`, `planProjections(chain, namespace, refs)`, `rewriteFileURIs` and `mountLayoutKey(projections, policyDocumentNames, identity, tokens)` connect 1B→1C→1D→1E and M2 2A-3.
 - **Deferred (not M1):** cross-namespace copies and runtime reload acknowledgement. Layout-keyed revision reuse, reference-removal rollout and post-rollout ConfigMap pruning are implemented in M1.
 - **LOC watch:** 1D (inline mount) is the largest; split plan noted at its commit step.
 
@@ -625,7 +697,8 @@ paths) — not that Praxis reads the file.
 
 The following precise publication rules accompany Tasks 1C and 1E. They were
 moved from the design so that document can focus on user-facing behaviour.
-Existing implementation/progress records above are unchanged.
+The dated review records above preserve the decision history; the current
+2A-3 naming contract supersedes earlier hash/name compatibility requirements.
 
 The stored document retains its URIs. Resolve each Policy identity
 (namespace/name) once per render and reuse that snapshot for every consuming
@@ -666,21 +739,21 @@ ConfigMaps is deferred; mounted paths remain unchanged.
 Both generated ConfigMaps use the same mount-layout key:
 `<proxy>-config-<layoutKey>` and `<proxy>-policies-<layoutKey>`. The key includes
 file projections and the sorted generated Policy document paths, even for
-Policies without files. Document contents are excluded. With neither
-projections nor documents, the native config keeps its historical
-`<proxy>-config` name. Content-only edits keep the layout key and update the
+Policies without files, plus explicit identity and canonical token declarations
+from 2A-3. Document contents are excluded. Empty layouts also produce a hash
+suffix. Content-only edits keep the layout key and update the
 current ConfigMap in place. Adding, removing or renaming a document, or changing
 file projections, changes the key and rolls the Deployment. Previous ConfigMaps
 are retained unchanged until the rollout converges, then pruned if owned by the
 Proxy.
 
-For layouts with Policy documents, each file projection contributes `Chain`,
+For all layouts, each file projection contributes `Chain`,
 `Kind`, `Namespace`, `Source`, `Keys`, `WholeSource` and `Path` to the key.
 `RequiredKeys` is validation-only and is excluded: changing which keys must
 exist in an already whole-mounted source does not change its mount identity.
 Missing required keys still prevent publication. Selected-key projections
-remain distinguished by `Keys`. File-only layouts retain their existing hash
-calculation for compatibility.
+remain distinguished by `Keys`. The current 2A-3 contract also includes
+identity/token inputs and requires no pre-release hash compatibility.
 
 The document set participates because native configuration and Policy documents
 arrive through separate volumes. Updating them in place could expose a new
@@ -688,4 +761,4 @@ arrive through separate volumes. Updating them in place could expose a new
 configuration still references it. A fresh ConfigMap pair preserves the old
 paths for existing Pods while new Pods start with the matching pair. Adopting
 document-set keying changes existing Policy-using Proxies' ConfigMap names and
-causes a rollout; file-only layout keys remain unchanged.
+causes a rollout. Pre-release hash/name preservation is no longer required.

@@ -2,6 +2,8 @@ package praxis
 
 import (
 	"context"
+	"encoding/json"
+	"maps"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -12,10 +14,71 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
+
+// assertTokenInventory compares the published template with the canonical plan.
+// Independent planner tests pin the actual projected-volume values.
+func assertTokenInventory(t *testing.T, deploy *appsv1.Deployment, declarations []praxisv1alpha1.ServiceAccountToken) {
+	t.Helper()
+	plans, err := planServiceAccountTokens(declarations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make(map[string]serviceAccountTokenPlan, len(plans))
+	for _, plan := range plans {
+		want[plan.Volume.Name] = plan
+	}
+	volumes := make(map[string]corev1.Volume)
+	for _, volume := range deploy.Spec.Template.Spec.Volumes {
+		isToken := strings.HasPrefix(volume.Name, "sat-")
+		if volume.Projected != nil {
+			for _, source := range volume.Projected.Sources {
+				isToken = isToken || source.ServiceAccountToken != nil
+			}
+		}
+		if isToken {
+			if _, exists := volumes[volume.Name]; exists {
+				t.Errorf("duplicate token volume %q", volume.Name)
+			}
+			volumes[volume.Name] = volume
+		}
+	}
+	mounts := make(map[string]corev1.VolumeMount)
+	if len(deploy.Spec.Template.Spec.Containers) != 1 {
+		t.Fatalf("expected one container, got %d", len(deploy.Spec.Template.Spec.Containers))
+	}
+	for _, mount := range deploy.Spec.Template.Spec.Containers[0].VolumeMounts {
+		_, isVolume := volumes[mount.Name]
+		if isVolume || strings.HasPrefix(mount.Name, "sat-") ||
+			strings.HasPrefix(mount.MountPath, serviceAccountProjectionRoot+"/") {
+			if _, exists := mounts[mount.Name]; exists {
+				t.Errorf("duplicate token mount %q", mount.Name)
+			}
+			mounts[mount.Name] = mount
+		}
+	}
+	if len(volumes) != len(want) || len(mounts) != len(want) {
+		t.Errorf("token inventory: got %d volumes and %d mounts, want %d", len(volumes), len(mounts), len(want))
+	}
+	for name, plan := range want {
+		volume, found := volumes[name]
+		if !found || !reflect.DeepEqual(volume, plan.Volume) {
+			gotJSON, gotErr := json.Marshal(volume)
+			wantJSON, wantErr := json.Marshal(plan.Volume)
+			if gotErr != nil || wantErr != nil {
+				t.Fatalf("marshal token volume: got %v, want %v", gotErr, wantErr)
+			}
+			t.Errorf("token volume %q: got %s, want %s", name, gotJSON, wantJSON)
+		}
+		if mount, found := mounts[name]; !found || !reflect.DeepEqual(mount, plan.Mount) {
+			t.Errorf("token mount %q: got %+v, want %+v", name, mount, plan.Mount)
+		}
+	}
+}
 
 func TestReconcileProxy_RolloutTriggers(t *testing.T) {
 	t.Parallel()
@@ -92,7 +155,7 @@ func TestReconcileProxy_RolloutTriggers(t *testing.T) {
 			if err := cl.Get(ctx, key, &before); err != nil {
 				t.Fatalf("get original deployment: %v", err)
 			}
-			originalConfig := fetchConfigMap(t, cl, configMapName(proxy, "")).Data[configFileName]
+			originalConfig := fetchConfigMap(t, cl, configVolumeCMName(t, &before)).Data[configFileName]
 
 			if err := cl.Get(ctx, key, proxy); err != nil {
 				t.Fatalf("get proxy: %v", err)
@@ -109,7 +172,7 @@ func TestReconcileProxy_RolloutTriggers(t *testing.T) {
 			if changed := !reflect.DeepEqual(before.Spec.Template, after.Spec.Template); changed != tt.wantRollout {
 				t.Errorf("pod template changed = %t, want %t", changed, tt.wantRollout)
 			}
-			newConfig := fetchConfigMap(t, cl, configMapName(proxy, "")).Data[configFileName]
+			newConfig := fetchConfigMap(t, cl, configVolumeCMName(t, &after)).Data[configFileName]
 			if changed := newConfig != originalConfig; changed != tt.wantNewConfig {
 				t.Errorf("published config changed = %t, want %t", changed, tt.wantNewConfig)
 			}
@@ -123,7 +186,7 @@ func TestReconcileProxy_RolloutTriggers(t *testing.T) {
 func TestBuildPodTemplate_ConfigMountReceivesUpdates(t *testing.T) {
 	t.Parallel()
 	proxy := guardTestProxy()
-	template := buildPodTemplate(proxy, "revision", configMapName(proxy, ""), nil, "", "")
+	template := buildPodTemplate(proxy, "revision", configMapName(proxy, "test"), nil, "", "", nil)
 	for _, volume := range template.Spec.Volumes {
 		if volume.Name != configVolumeName {
 			continue
@@ -131,8 +194,8 @@ func TestBuildPodTemplate_ConfigMountReceivesUpdates(t *testing.T) {
 		if volume.ConfigMap == nil {
 			t.Fatal("config volume must project a ConfigMap")
 		}
-		if volume.ConfigMap.Name != configMapName(proxy, "") {
-			t.Errorf("config source = %q, want live publication %q", volume.ConfigMap.Name, configMapName(proxy, ""))
+		if volume.ConfigMap.Name != configMapName(proxy, "test") {
+			t.Errorf("config source = %q, want live publication %q", volume.ConfigMap.Name, configMapName(proxy, "test"))
 		}
 		for _, container := range template.Spec.Containers {
 			for _, mount := range container.VolumeMounts {
@@ -157,7 +220,7 @@ func TestBuildPodTemplate_ConfigAndTLSMounts(t *testing.T) {
 	proxy.Spec.Listeners[0].TLS = &praxisv1alpha1.ListenerTLS{
 		CertificateRef: praxisv1alpha1.LocalReference{Name: "gateway-tls"},
 	}
-	container := buildPodTemplate(proxy, "revision", configMapName(proxy, ""), nil, "", "").Spec.Containers[0]
+	container := buildPodTemplate(proxy, "revision", configMapName(proxy, "test"), nil, "", "", nil).Spec.Containers[0]
 	wantArgs := []string{"--config", "/etc/praxis/config/config.yaml"}
 	if !reflect.DeepEqual(container.Args, wantArgs) {
 		t.Errorf("args = %v, want %v", container.Args, wantArgs)
@@ -184,6 +247,8 @@ func TestReconcileProxy_UnchangedReconcileSkipsDeploymentUpdate(t *testing.T) {
 	ctx := context.Background()
 	scheme := proxyTestScheme(t)
 	proxy := guardTestProxy()
+	proxy.Spec.ServiceAccountName = "caller"
+	proxy.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "alpha"}}
 	// A TLS listener mounts a Secret volume, so the check covers both
 	// volume kinds the controller builds.
 	proxy.Spec.Listeners = append(proxy.Spec.Listeners, praxisv1alpha1.Listener{
@@ -240,6 +305,7 @@ func TestReconcileProxy_UnchangedReconcileSkipsDeploymentUpdate(t *testing.T) {
 	deploy.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyAlways
 	deploy.Spec.Template.Spec.DNSPolicy = corev1.DNSClusterFirst
 	deploy.Spec.Template.Spec.SchedulerName = corev1.DefaultSchedulerName
+	deploy.Spec.Template.Spec.DeprecatedServiceAccount = deploy.Spec.Template.Spec.ServiceAccountName
 	deploy.Spec.Template.Spec.TerminationGracePeriodSeconds = new(defaultTerminationGracePeriod)
 	deploy.Spec.Template.Spec.Containers[0].ImagePullPolicy = corev1.PullIfNotPresent
 	deploy.Spec.Template.Spec.Containers[0].TerminationMessagePath = corev1.TerminationMessagePathDefault
@@ -263,5 +329,335 @@ func TestReconcileProxy_UnchangedReconcileSkipsDeploymentUpdate(t *testing.T) {
 	reconcile()
 	if n := deploymentUpdates.Load(); n != 0 {
 		t.Fatalf("unchanged reconcile sent %d Deployment update requests, want 0", n)
+	}
+}
+
+func TestReconcileProxy_StableWithoutTokenDeclarations(t *testing.T) {
+	for _, withPolicy := range []bool{false, true} {
+		proxy := guardTestProxy()
+		objects := []client.Object{proxy}
+		if withPolicy {
+			proxy = policyRefProxy()
+			objects = []client.Object{proxy, guardPolicy("kind: guard\nv: 1")}
+		}
+		scheme := proxyTestScheme(t)
+		cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+			WithObjects(objects...).Build()
+		r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+		key := client.ObjectKeyFromObject(proxy)
+		reconcile := func() (*praxisv1alpha1.Proxy, *appsv1.Deployment) {
+			t.Helper()
+			if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {
+				t.Fatal(err)
+			}
+			current := &praxisv1alpha1.Proxy{}
+			deploy := &appsv1.Deployment{}
+			if err := cl.Get(t.Context(), key, current); err != nil {
+				t.Fatal(err)
+			}
+			if err := cl.Get(t.Context(), key, deploy); err != nil {
+				t.Fatal(err)
+			}
+			return current, deploy
+		}
+		before, old := reconcile()
+		after, current := reconcile()
+		if before.Status.DesiredRevision == "" || before.Status.DesiredRevision != after.Status.DesiredRevision ||
+			old.Spec.Template.Annotations[startupRevisionAnnotation] == "" ||
+			!reflect.DeepEqual(old.Spec.Template, current.Spec.Template) {
+			t.Errorf("unchanged proxy (policy=%v) changed its revision or Pod template", withPolicy)
+		}
+		if current.Spec.Template.Spec.ServiceAccountName != "" ||
+			current.Spec.Template.Spec.AutomountServiceAccountToken != nil {
+			t.Errorf("unexpected identity: %+v", current.Spec.Template.Spec)
+		}
+		if _, found := findPolicyVolume(current); found != withPolicy {
+			t.Errorf("policy volume present=%v, want %v", found, withPolicy)
+		}
+		if fetchConfigMap(t, cl, configVolumeCMName(t, current)).Data[configFileName] == "" {
+			t.Error("published ConfigMap has no configuration")
+		}
+	}
+}
+
+func TestReconcileProxy_TokenMounts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		identity string
+		tokens   []praxisv1alpha1.ServiceAccountToken
+	}{
+		{name: "omitted"},
+		{name: "identity only", identity: "caller"},
+		{name: "empty inventory", identity: "caller", tokens: []praxisv1alpha1.ServiceAccountToken{}},
+		{name: "populated", identity: "caller", tokens: []praxisv1alpha1.ServiceAccountToken{
+			{Name: "beta", Audience: new("receiver"), ExpirationSeconds: new(int64(7200))}, {Name: "alpha"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			proxy := policyRefProxy()
+			proxy.Spec.ServiceAccountName = tc.identity
+			proxy.Spec.ServiceAccountTokens = tc.tokens
+			proxy.Spec.FilterChains = append(proxy.Spec.FilterChains, praxisv1alpha1.ProxyFilterChain{
+				Name: "other", Filters: []praxisv1alpha1.FilterEntry{{
+					Name: "id", InlineFilter: &praxisv1alpha1.InlineFilter{Type: "request_id", Files: []praxisv1alpha1.FileReference{{
+						Name: "credentials", SecretRef: &praxisv1alpha1.FileSourceRef{Name: "keys"},
+					}}},
+				}},
+			})
+			proxy.Spec.Listeners[0].FilterChains = append(proxy.Spec.Listeners[0].FilterChains, "other")
+			scheme := proxyTestScheme(t)
+			cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+				WithObjects(proxy, guardPolicy("kind: guard\n"), &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: "keys", Namespace: "default"}, Data: map[string][]byte{"a": []byte("value")},
+				}).Build()
+			r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+			key := client.ObjectKeyFromObject(proxy)
+			if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {
+				t.Fatal(err)
+			}
+			deploy := &appsv1.Deployment{}
+			if err := cl.Get(t.Context(), key, deploy); err != nil {
+				t.Fatal(err)
+			}
+			pod := deploy.Spec.Template.Spec
+			if pod.ServiceAccountName != tc.identity || pod.DeprecatedServiceAccount != tc.identity ||
+				pod.AutomountServiceAccountToken != nil {
+				t.Errorf("identity=%q alias=%q automount=%v", pod.ServiceAccountName,
+					pod.DeprecatedServiceAccount, pod.AutomountServiceAccountToken)
+			}
+			assertTokenInventory(t, deploy, tc.tokens)
+			if _, ok := findPolicyVolume(deploy); !ok {
+				t.Error("policy documents volume missing")
+			}
+			secretFound := false
+			for _, volume := range pod.Volumes {
+				if volume.Secret != nil && volume.Secret.SecretName == "keys" {
+					secretFound = true
+				}
+			}
+			if !secretFound {
+				t.Error("existing Secret projection missing")
+			}
+		})
+	}
+}
+
+func TestReconcileProxy_TokenRevisions(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		setup   func(*praxisv1alpha1.Proxy)
+		change  func(*praxisv1alpha1.Proxy)
+		changed bool
+	}{
+		{"identity only", func(p *praxisv1alpha1.Proxy) {
+			p.Spec.ServiceAccountName = ""
+			p.Spec.ServiceAccountTokens = nil
+		}, func(p *praxisv1alpha1.Proxy) { p.Spec.ServiceAccountName = "caller" }, true},
+		{"identity", nil, func(p *praxisv1alpha1.Proxy) { p.Spec.ServiceAccountName = "other" }, true},
+		{"identity removal", func(p *praxisv1alpha1.Proxy) { p.Spec.ServiceAccountTokens = nil },
+			func(p *praxisv1alpha1.Proxy) { p.Spec.ServiceAccountName = "" }, true},
+		{"add declaration", nil, func(p *praxisv1alpha1.Proxy) {
+			p.Spec.ServiceAccountTokens = append(p.Spec.ServiceAccountTokens, praxisv1alpha1.ServiceAccountToken{Name: "gamma"})
+		}, true},
+		{"remove one", nil, func(p *praxisv1alpha1.Proxy) { p.Spec.ServiceAccountTokens = p.Spec.ServiceAccountTokens[1:] }, true},
+		{"remove all", nil, func(p *praxisv1alpha1.Proxy) { p.Spec.ServiceAccountTokens = nil }, true},
+		{"audience", nil, func(p *praxisv1alpha1.Proxy) { p.Spec.ServiceAccountTokens[0].Audience = new("receiver") }, true},
+		{"lifetime", nil, func(p *praxisv1alpha1.Proxy) { p.Spec.ServiceAccountTokens[0].ExpirationSeconds = new(int64(7200)) }, true},
+		{"reordering", nil, func(p *praxisv1alpha1.Proxy) {
+			p.Spec.ServiceAccountTokens[0], p.Spec.ServiceAccountTokens[1] = p.Spec.ServiceAccountTokens[1], p.Spec.ServiceAccountTokens[0]
+		}, false},
+		{"explicit default", nil, func(p *praxisv1alpha1.Proxy) { p.Spec.ServiceAccountTokens[0].ExpirationSeconds = new(int64(3600)) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			proxy := policyRefProxy()
+			proxy.Spec.ServiceAccountName = "caller"
+			proxy.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "alpha"}, {Name: "beta"}}
+			if tc.setup != nil {
+				tc.setup(proxy)
+			}
+			scheme := proxyTestScheme(t)
+			cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+				WithObjects(proxy, guardPolicy("kind: guard\n")).Build()
+			r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+			key := client.ObjectKeyFromObject(proxy)
+			reconcile := func() (*praxisv1alpha1.Proxy, *appsv1.Deployment) {
+				t.Helper()
+				if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {
+					t.Fatal(err)
+				}
+				result, deploy := &praxisv1alpha1.Proxy{}, &appsv1.Deployment{}
+				if err := cl.Get(t.Context(), key, result); err != nil {
+					t.Fatal(err)
+				}
+				if err := cl.Get(t.Context(), key, deploy); err != nil {
+					t.Fatal(err)
+				}
+				return result, deploy
+			}
+			before, old := reconcile()
+			tc.change(before)
+			if err := cl.Update(t.Context(), before); err != nil {
+				t.Fatal(err)
+			}
+			after, current := reconcile()
+			oldPolicy, oldFound := findPolicyVolume(old)
+			newPolicy, newFound := findPolicyVolume(current)
+			if !oldFound || !newFound {
+				t.Fatal("policy volume missing")
+			}
+			checks := map[string]bool{
+				"desired revision": before.Status.DesiredRevision != after.Status.DesiredRevision,
+				"startup revision": old.Spec.Template.Annotations[startupRevisionAnnotation] != current.Spec.Template.Annotations[startupRevisionAnnotation],
+				"native ConfigMap": configVolumeCMName(t, old) != configVolumeCMName(t, current),
+				"policy ConfigMap": oldPolicy.ConfigMap.Name != newPolicy.ConfigMap.Name,
+				"pod template":     !reflect.DeepEqual(old.Spec.Template, current.Spec.Template),
+			}
+			for name, changed := range checks {
+				if changed != tc.changed {
+					t.Errorf("%s changed=%v, want %v", name, changed, tc.changed)
+				}
+			}
+			if !reflect.DeepEqual(old.Spec.Strategy, current.Spec.Strategy) {
+				t.Error("deployment strategy changed")
+			}
+			pod := current.Spec.Template.Spec
+			if pod.ServiceAccountName != before.Spec.ServiceAccountName ||
+				pod.DeprecatedServiceAccount != before.Spec.ServiceAccountName {
+				t.Errorf("applied identity=%q alias=%q, want %q", pod.ServiceAccountName,
+					pod.DeprecatedServiceAccount, before.Spec.ServiceAccountName)
+			}
+			if pod.AutomountServiceAccountToken != nil {
+				t.Error("automount must remain unset")
+			}
+			assertTokenInventory(t, current, before.Spec.ServiceAccountTokens)
+		})
+	}
+}
+
+func TestReconcileProxy_TokenAndConfigChangeKeepsOldConfigMapPair(t *testing.T) {
+	proxy := policyRefProxy()
+	proxy.Spec.ServiceAccountName = "caller"
+	proxy.Spec.FilterChains[0].Filters = append(proxy.Spec.FilterChains[0].Filters, praxisv1alpha1.FilterEntry{
+		Name: "rate", InlineFilter: &praxisv1alpha1.InlineFilter{Type: "rate_limit", Config: &runtime.RawExtension{Raw: []byte(`{"requests_per_second":10}`)}},
+	})
+	scheme := proxyTestScheme(t)
+	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}, &appsv1.Deployment{}).
+		WithObjects(proxy, guardPolicy("kind: guard\n")).Build()
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	key := client.ObjectKeyFromObject(proxy)
+	reconcile := func() *appsv1.Deployment {
+		t.Helper()
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatal(err)
+		}
+		deploy := &appsv1.Deployment{}
+		if err := cl.Get(t.Context(), key, deploy); err != nil {
+			t.Fatal(err)
+		}
+		return deploy
+	}
+	old := reconcile()
+	oldPolicy, ok := findPolicyVolume(old)
+	if !ok {
+		t.Fatal("policy volume missing")
+	}
+	oldConfig := fetchConfigMap(t, cl, configVolumeCMName(t, old))
+	oldDocuments := fetchConfigMap(t, cl, oldPolicy.ConfigMap.Name)
+	if err := cl.Get(t.Context(), key, proxy); err != nil {
+		t.Fatal(err)
+	}
+	proxy.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "alpha"}}
+	proxy.Spec.FilterChains[0].Filters[1].InlineFilter.Config.Raw = []byte(`{"requests_per_second":25}`)
+	if err := cl.Update(t.Context(), proxy); err != nil {
+		t.Fatal(err)
+	}
+	current := reconcile()
+	newPolicy, ok := findPolicyVolume(current)
+	if !ok {
+		t.Fatal("policy volume missing")
+	}
+	newConfig := fetchConfigMap(t, cl, configVolumeCMName(t, current))
+	newDocuments := fetchConfigMap(t, cl, newPolicy.ConfigMap.Name)
+	if oldConfig.Name == newConfig.Name || oldDocuments.Name == newDocuments.Name {
+		t.Fatal("simultaneous change must select a new ConfigMap pair")
+	}
+	if strings.TrimPrefix(newConfig.Name, "gw-config-") != strings.TrimPrefix(newDocuments.Name, "gw-policies-") {
+		t.Error("new ConfigMaps do not share the same layout key")
+	}
+	if oldConfig.Data[configFileName] == newConfig.Data[configFileName] {
+		t.Error("new configuration was not published")
+	}
+	for _, cm := range []*corev1.ConfigMap{oldConfig, oldDocuments} {
+		if got := fetchConfigMap(t, cl, cm.Name); !maps.Equal(got.Data, cm.Data) {
+			t.Errorf("old ConfigMap %q was modified before rollout", cm.Name)
+		}
+	}
+
+	// A later configuration-only edit keeps the new pair and hot-reloads.
+	if err := cl.Get(t.Context(), key, proxy); err != nil {
+		t.Fatal(err)
+	}
+	previousRevision := proxy.Status.DesiredRevision
+	proxy.Spec.FilterChains[0].Filters[1].InlineFilter.Config.Raw = []byte(`{"requests_per_second":40}`)
+	if err := cl.Update(t.Context(), proxy); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := reconcile()
+	reloadedPolicy, ok := findPolicyVolume(reloaded)
+	if !ok {
+		t.Fatal("policy volume missing after hot reload")
+	}
+	if !reflect.DeepEqual(current.Spec.Template, reloaded.Spec.Template) ||
+		configVolumeCMName(t, reloaded) != newConfig.Name || reloadedPolicy.ConfigMap.Name != newDocuments.Name {
+		t.Error("configuration-only edit changed the template or ConfigMap pair")
+	}
+	if err := cl.Get(t.Context(), key, proxy); err != nil {
+		t.Fatal(err)
+	}
+	if proxy.Status.DesiredRevision == previousRevision ||
+		fetchConfigMap(t, cl, newConfig.Name).Data[configFileName] == newConfig.Data[configFileName] {
+		t.Error("configuration-only edit did not publish the new configuration and revision")
+	}
+}
+
+func TestReconcileProxy_TokenChangesPreserveRollingStrategy(t *testing.T) {
+	proxy := guardTestProxy()
+	scheme := proxyTestScheme(t)
+	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(proxy).Build()
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	key := client.ObjectKeyFromObject(proxy)
+	reconcile := func() {
+		t.Helper()
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile()
+	deploy := &appsv1.Deployment{}
+	if err := cl.Get(t.Context(), key, deploy); err != nil {
+		t.Fatal(err)
+	}
+	strategy := appsv1.DeploymentStrategy{Type: appsv1.RollingUpdateDeploymentStrategyType,
+		RollingUpdate: &appsv1.RollingUpdateDeployment{MaxSurge: new(intstr.FromInt32(2))}}
+	deploy.Spec.Strategy = strategy
+	if err := cl.Update(t.Context(), deploy); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Get(t.Context(), key, proxy); err != nil {
+		t.Fatal(err)
+	}
+	proxy.Spec.ServiceAccountName = "caller"
+	proxy.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "alpha"}}
+	if err := cl.Update(t.Context(), proxy); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	if err := cl.Get(t.Context(), key, deploy); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(deploy.Spec.Strategy, strategy) {
+		t.Errorf("rollout strategy changed: %+v", deploy.Spec.Strategy)
 	}
 }

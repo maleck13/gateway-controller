@@ -86,9 +86,11 @@ var _ = Describe("Proxy runtime", func() {
 				deployment := &appsv1.Deployment{}
 				gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
 				originalTemplate = deployment.Spec.Template
+				configName := configVolumeConfigMapName(deployment)
+				gom.Expect(configName).NotTo(BeEmpty())
 				config := &corev1.ConfigMap{}
 				gom.Expect(k8sClient.Get(ctx, client.ObjectKey{
-					Namespace: key.Namespace, Name: key.Name + "-config",
+					Namespace: key.Namespace, Name: configName,
 				}, config)).To(Succeed())
 				gom.Expect(config.Data["config.yaml"]).To(ContainSubstring("v1"))
 				var err error
@@ -116,9 +118,13 @@ var _ = Describe("Proxy runtime", func() {
 			// the reload budget.
 			By("waiting for the controller to publish the updated filter configuration")
 			Eventually(func(gom Gomega, ctx context.Context) {
+				deployment := &appsv1.Deployment{}
+				gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
+				configName := configVolumeConfigMapName(deployment)
+				gom.Expect(configName).NotTo(BeEmpty())
 				config := &corev1.ConfigMap{}
 				gom.Expect(k8sClient.Get(ctx, client.ObjectKey{
-					Namespace: key.Namespace, Name: key.Name + "-config",
+					Namespace: key.Namespace, Name: configName,
 				}, config)).To(Succeed())
 				gom.Expect(config.Data["config.yaml"]).To(ContainSubstring("v2"),
 					"the controller did not publish the v2 filter configuration to the ConfigMap: "+

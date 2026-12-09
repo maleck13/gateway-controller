@@ -304,10 +304,17 @@ func TestReconcileProxyRecordsPublicationFailures(t *testing.T) {
 	ctx := context.Background()
 	scheme := proxyTestScheme(t)
 	rec := newTestMetrics()
+	proxy := guardTestProxy()
+	layout, err := mountLayoutKey(nil, nil, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign := unownedConfigMap()
+	foreign.Name = configMapName(proxy, layout)
 
 	cl := proxyTestClientBuilder(scheme).
 		WithStatusSubresource(&praxisv1alpha1.Proxy{}).
-		WithObjects(guardTestProxy(), unownedConfigMap()).
+		WithObjects(proxy, foreign).
 		Build()
 	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme, metrics: rec}
 

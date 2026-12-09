@@ -299,6 +299,9 @@ type renderedConfig struct {
 	// source per chain. The controller publishes and mounts them.
 	Projections []sourceProjection
 
+	// TokenProjections are Proxy-scoped and shared by all chains.
+	TokenProjections []serviceAccountTokenPlan
+
 	// UnresolvedRefs holds references the render itself determined cannot
 	// resolve (as opposed to a missing object, which resolveReferences reports).
 	// The only case today is a cross-namespace Policy declaring spec.files:
@@ -362,8 +365,13 @@ type renderedPolicy struct {
 }
 
 func renderProxyConfig(ctx context.Context, reader client.Reader, spec *praxisv1alpha1.ProxySpec, namespace string, primary corev1.IPFamily) (*renderedConfig, error) {
+	tokens, err := planServiceAccountTokens(spec.ServiceAccountTokens)
+	if err != nil {
+		return nil, fmt.Errorf("plan service account tokens: %w", err)
+	}
 	cfg := nativeConfig{}
 	rendered := &renderedConfig{
+		TokenProjections: tokens,
 		PolicyDocuments:  map[string]string{},
 		RenderedPolicies: map[types.NamespacedName]renderedPolicy{},
 		policySnapshots:  map[types.NamespacedName]*praxisv1alpha1.Policy{},
@@ -964,9 +972,22 @@ func renderResponseMatch(match *praxisv1alpha1.ResponseMatch) map[string]any {
 	return out
 }
 
+func desiredRevision(spec *praxisv1alpha1.ProxySpec, config string, tokens []serviceAccountTokenPlan) (string, error) {
+	return computeRevision(config, spec.Image, spec.SecretEnv, spec.ServiceAccountName, tokens)
+}
+
 // computeStartupRevision hashes the settings that require a Praxis restart.
 // Filter contents reload from the live ConfigMap; scaling and Service settings
 // do not affect the running process configuration.
 func computeStartupRevision(spec *praxisv1alpha1.ProxySpec) (string, error) {
-	return computeRevision(spec.Listeners, spec.Admin, spec.InsecureOptions, spec.Image, spec.SecretEnv)
+	tokens, err := planServiceAccountTokens(spec.ServiceAccountTokens)
+	if err != nil {
+		return "", err
+	}
+	return startupRevisionWithTokens(spec, tokens)
+}
+
+func startupRevisionWithTokens(spec *praxisv1alpha1.ProxySpec, tokens []serviceAccountTokenPlan) (string, error) {
+	return computeRevision(spec.Listeners, spec.Admin, spec.InsecureOptions, spec.Image, spec.SecretEnv,
+		spec.ServiceAccountName, tokens)
 }

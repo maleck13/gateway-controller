@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -84,9 +85,7 @@ func expectKubernetesServiceFamily(ctx context.Context, family corev1.IPFamily) 
 }
 
 // configCMName returns the config ConfigMap name the proxy's Deployment mounts.
-// The name carries the mount-layout key when the proxy mounts files or policy
-// documents, so a policy-referencing proxy's config ConfigMap is not the
-// historical "<proxy>-config"; resolve it from the volume the Deployment wires.
+// The name carries the mount-layout key; resolve it from the Deployment volume.
 func configCMName(ctx context.Context, proxy *praxisv1alpha1.Proxy) (string, error) {
 	deploy := &appsv1.Deployment{}
 	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), deploy); err != nil {
@@ -98,6 +97,28 @@ func configCMName(ctx context.Context, proxy *praxisv1alpha1.Proxy) (string, err
 		}
 	}
 	return "", fmt.Errorf("deployment %s mounts no praxis-config volume", proxy.Name)
+}
+
+// emptyLayoutConfigName obtains the current empty-layout suffix from a live
+// proxy, so ownership tests can occupy the target name before it is created.
+func emptyLayoutConfigName(ctx context.Context, target string) string {
+	probe := validProxy("layout-probe")
+	createProxy(ctx, probe)
+	var name string
+	Eventually(func(ctx context.Context) error {
+		var err error
+		name, err = configCMName(ctx, probe)
+		return err
+	}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+	return target + strings.TrimPrefix(name, probe.Name)
+}
+
+func expectNoProxyConfigMap(ctx context.Context, proxy *praxisv1alpha1.Proxy) {
+	var configMaps corev1.ConfigMapList
+	Expect(k8sClient.List(ctx, &configMaps, client.InNamespace(proxy.Namespace))).To(Succeed())
+	for _, configMap := range configMaps.Items {
+		Expect(strings.HasPrefix(configMap.Name, proxy.Name+"-config")).To(BeFalse())
+	}
 }
 
 // policyRefEntry returns a filter entry referencing a Policy in the
@@ -290,10 +311,9 @@ var _ = Describe("Proxy Controller", func() {
 
 		Eventually(func(gom Gomega, ctx context.Context) {
 			cm := &corev1.ConfigMap{}
-			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name:      proxy.Name + "-config",
-				Namespace: proxy.Namespace,
-			}, cm)).To(Succeed())
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
 			gom.Expect(cm.Data).To(HaveKey("config.yaml"))
 			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("listeners"))
 			gom.Expect(cm.OwnerReferences).To(HaveLen(1))
@@ -309,7 +329,7 @@ var _ = Describe("Proxy Controller", func() {
 			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), deploy)).To(Succeed())
 			volumes := deploy.Spec.Template.Spec.Volumes
 			gom.Expect(volumes).To(HaveLen(1))
-			gom.Expect(volumes[0].ConfigMap.Name).To(Equal(proxy.Name + "-config"))
+			gom.Expect(volumes[0].ConfigMap).NotTo(BeNil())
 			mounts := deploy.Spec.Template.Spec.Containers[0].VolumeMounts
 			gom.Expect(mounts).To(HaveLen(1))
 			gom.Expect(mounts[0].MountPath).To(Equal("/etc/praxis/config"))
@@ -323,6 +343,7 @@ var _ = Describe("Proxy Controller", func() {
 				}
 			}
 			gom.Expect(owned).To(HaveLen(1))
+			gom.Expect(volumes[0].ConfigMap.Name).To(Equal(owned[0].Name))
 			gom.Expect(owned[0].Data["config.yaml"]).To(ContainSubstring("listeners"))
 		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
 	})
@@ -372,10 +393,9 @@ var _ = Describe("Proxy Controller", func() {
 			gom.Expect(readinessPort).To(Equal(int32(19902)))
 
 			cm := &corev1.ConfigMap{}
-			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name:      proxy.Name + "-config",
-				Namespace: proxy.Namespace,
-			}, cm)).To(Succeed())
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
 			// The dedicated readiness listener must be health-only: it
 			// binds the wildcard of the pod network's primary family —
 			// IPv4 here, since the control plane reports IPv4 as
@@ -454,12 +474,7 @@ var _ = Describe("Proxy Controller", func() {
 
 		expectValidationError(ctx, proxy, "duplicate entry name")
 
-		cm := &corev1.ConfigMap{}
-		err := k8sClient.Get(ctx, types.NamespacedName{
-			Name:      proxy.Name + "-config",
-			Namespace: proxy.Namespace,
-		}, cm)
-		Expect(err).To(HaveOccurred())
+		expectNoProxyConfigMap(ctx, proxy)
 	})
 
 	It("reports a render error when inline config sets a reserved key", func(ctx context.Context) {
@@ -485,12 +500,7 @@ var _ = Describe("Proxy Controller", func() {
 		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
 
 		// The conflicting spec must not publish anything.
-		cm := &corev1.ConfigMap{}
-		err := k8sClient.Get(ctx, types.NamespacedName{
-			Name:      proxy.Name + "-config",
-			Namespace: proxy.Namespace,
-		}, cm)
-		Expect(err).To(HaveOccurred())
+		expectNoProxyConfigMap(ctx, proxy)
 	})
 
 	It("blocks publication while a referenced secret is missing", func(ctx context.Context) {
@@ -520,12 +530,7 @@ var _ = Describe("Proxy Controller", func() {
 		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
 
 		// The unresolved reference must not publish anything.
-		cm := &corev1.ConfigMap{}
-		err := k8sClient.Get(ctx, types.NamespacedName{
-			Name:      proxy.Name + "-config",
-			Namespace: proxy.Namespace,
-		}, cm)
-		Expect(err).To(HaveOccurred())
+		expectNoProxyConfigMap(ctx, proxy)
 
 		// Creating the referenced Secret lets the proxy publish. The
 		// requeue polls for it; an annotation touch triggers the
@@ -571,12 +576,7 @@ var _ = Describe("Proxy Controller", func() {
 
 		expectValidationError(ctx, proxy, "allowPublicAdmin")
 
-		cm := &corev1.ConfigMap{}
-		err := k8sClient.Get(ctx, types.NamespacedName{
-			Name:      proxy.Name + "-config",
-			Namespace: proxy.Namespace,
-		}, cm)
-		Expect(err).To(HaveOccurred())
+		expectNoProxyConfigMap(ctx, proxy)
 	})
 
 	It("publishes a public admin bind with the opt-in", func(ctx context.Context) {
@@ -593,10 +593,9 @@ var _ = Describe("Proxy Controller", func() {
 			gom.Expect(cond).NotTo(BeNil())
 			gom.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
 			cm := &corev1.ConfigMap{}
-			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name:      proxy.Name + "-config",
-				Namespace: proxy.Namespace,
-			}, cm)).To(Succeed())
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
 			// The opt-in must reach the rendered Praxis config: the
 			// runtime only accepts the non-loopback admin bind with its
 			// allow_public_admin option present.
@@ -613,21 +612,21 @@ var _ = Describe("Proxy Controller", func() {
 
 		Eventually(func(gom Gomega, ctx context.Context) {
 			cm := &corev1.ConfigMap{}
-			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name:      proxy.Name + "-config",
-				Namespace: proxy.Namespace,
-			}, cm)).To(Succeed())
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
 			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("allow_private_upstreams: true"))
 		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
 	})
 
 	It("should not adopt a pre-existing ConfigMap it does not control", func(ctx context.Context) {
 		const proxyName = "adopt-guard"
+		foreignName := emptyLayoutConfigName(ctx, proxyName)
 		// A user-managed ConfigMap already occupies the name the controller
 		// would use for this proxy's rendered config.
 		foreign := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      proxyName + "-config",
+				Name:      foreignName,
 				Namespace: "default",
 			},
 			Data: map[string]string{"config.yaml": "user-managed"},
@@ -647,7 +646,7 @@ var _ = Describe("Proxy Controller", func() {
 		Consistently(func(gom Gomega, ctx context.Context) {
 			got := &corev1.ConfigMap{}
 			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name:      proxyName + "-config",
+				Name:      foreignName,
 				Namespace: "default",
 			}, got)).To(Succeed())
 			gom.Expect(got.Data["config.yaml"]).To(Equal("user-managed"))
@@ -820,9 +819,9 @@ var _ = Describe("Proxy Controller", func() {
 
 		Eventually(func(gom Gomega, ctx context.Context) {
 			cm := &corev1.ConfigMap{}
-			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name: proxy.Name + "-config", Namespace: proxy.Namespace,
-			}, cm)).To(Succeed())
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
 			gom.Expect(cm.Data["config.yaml"]).To(ContainSubstring("access_log"))
 			got := &praxisv1alpha1.Proxy{}
 			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got)).To(Succeed())
@@ -941,9 +940,9 @@ var _ = Describe("Proxy Controller", func() {
 			gom.Expect(cond.Message).To(ContainSubstring("IPv4"))
 			gom.Expect(got.Status.PublishedRevision).To(Equal(originalRevision))
 			cm := &corev1.ConfigMap{}
-			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name: proxy.Name + "-config", Namespace: proxy.Namespace,
-			}, cm)).To(Succeed())
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
 			gom.Expect(cm.Data["config.yaml"]).NotTo(ContainSubstring("fd00::1"))
 		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
 
@@ -1105,11 +1104,9 @@ var _ = Describe("Proxy Controller", func() {
 				gom.Expect(condition.Message).To(ContainSubstring("resolve policy"))
 			}
 		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
-		for _, object := range []client.Object{&corev1.ConfigMap{}, &appsv1.Deployment{}, &corev1.Service{}} {
+		expectNoProxyConfigMap(ctx, proxy)
+		for _, object := range []client.Object{&appsv1.Deployment{}, &corev1.Service{}} {
 			key := client.ObjectKeyFromObject(proxy)
-			if _, ok := object.(*corev1.ConfigMap); ok {
-				key.Name += "-config"
-			}
 			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, object))).To(BeTrue())
 		}
 	})
@@ -1151,9 +1148,7 @@ var _ = Describe("Proxy Controller", func() {
 				gom.Expect(condition).NotTo(BeNil())
 				gom.Expect(condition.Status).To(Equal(metav1.ConditionTrue))
 			}
-			// A policy proxy mounts the policy-documents volume, so the config
-			// ConfigMap name is mount-layout keyed; resolve it from the
-			// Deployment's config volume rather than the historical stable name.
+			// Resolve the config ConfigMap name from the Deployment volume.
 			name, err := configCMName(ctx, proxy)
 			gom.Expect(err).NotTo(HaveOccurred())
 			cm := &corev1.ConfigMap{}
@@ -1307,9 +1302,9 @@ var _ = Describe("Proxy Controller", func() {
 			gom.Expect(condition).NotTo(BeNil())
 			gom.Expect(condition.Status).To(Equal(metav1.ConditionTrue))
 			cm := &corev1.ConfigMap{}
-			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name: proxy.Name + "-config", Namespace: proxy.Namespace,
-			}, cm)).To(Succeed())
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
 			originalConfig = cm.Data["config.yaml"]
 		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
 		Eventually(func(ctx context.Context) error {
@@ -1339,9 +1334,9 @@ var _ = Describe("Proxy Controller", func() {
 			gom.Expect(programmed.Status).To(Equal(metav1.ConditionTrue))
 			gom.Expect(programmed.ObservedGeneration).To(BeNumerically("<", got.Generation))
 			cm := &corev1.ConfigMap{}
-			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name: proxy.Name + "-config", Namespace: proxy.Namespace,
-			}, cm)).To(Succeed())
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: proxy.Namespace}, cm)).To(Succeed())
 			gom.Expect(cm.Data["config.yaml"]).To(Equal(originalConfig))
 		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
 	})
@@ -1383,8 +1378,10 @@ var _ = Describe("Proxy owned-child reconciliation", func() {
 	) {
 		cm, deploy, svc := &corev1.ConfigMap{}, &appsv1.Deployment{}, &corev1.Service{}
 		Eventually(func(gom Gomega, ctx context.Context) {
+			name, err := configCMName(ctx, proxy)
+			gom.Expect(err).NotTo(HaveOccurred())
 			gom.Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Namespace: proxy.Namespace, Name: proxy.Name + "-config",
+				Namespace: proxy.Namespace, Name: name,
 			}, cm)).To(Succeed())
 			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), deploy)).To(Succeed())
 			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), svc)).To(Succeed())

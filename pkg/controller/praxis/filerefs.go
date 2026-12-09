@@ -239,56 +239,42 @@ func planProjections(chain, namespace string, refs []praxisv1alpha1.FileReferenc
 // Deployment rolls to pick it up), while an edit that leaves the mount layout
 // untouched keeps publishing the same name, which Praxis hot-reloads in place.
 //
-// The layout includes file projections and the generated policy document names.
+// The layout includes file projections, policy document names, identity and tokens.
 // A filename change publishes a new config/documents pair so running pods cannot
 // reload a config_path before the independently updated documents volume has it.
 // Document contents are excluded: editing an existing document still hot-reloads
-// through the same ConfigMap pair without rolling the Deployment. For layouts
-// with policy documents, validation-only RequiredKeys are excluded as well.
+// through the same ConfigMap pair without rolling the Deployment. Validation-only
+// RequiredKeys are excluded.
 //
 // TLS mounts are deliberately excluded: they already force a rollout through
-// Listeners in computeStartupRevision, so keying on them here would rename every
-// existing TLS proxy's ConfigMap on upgrade for no behavioral gain.
+// Listeners in computeStartupRevision.
 //
-// With no file projections and no policy documents the key is empty, so a proxy
-// with neither — every proxy predating file references — keeps publishing the
-// historical, unsuffixed ConfigMap name with zero churn. A file-only proxy's key
-// is unchanged from before policy documents participated. Projections are sorted
-// by (Chain, Kind, Namespace, Source), and document names are sorted separately,
-// so declaration order does not change the key. Keys within each projection are
-// already sorted by planProjections. Neither input slice is changed.
-func mountLayoutKey(projections []sourceProjection, policyDocumentNames []string) (string, error) {
-	if len(projections) == 0 && len(policyDocumentNames) == 0 {
-		return "", nil
-	}
+// Projections are sorted by (Chain, Kind, Namespace, Source), and document names
+// are sorted separately. Tokens are already canonicalised by the token planner.
+// Keys within each projection are sorted by planProjections. No input is changed.
+func mountLayoutKey(projections []sourceProjection, policyDocumentNames []string, identity string, tokens []serviceAccountTokenPlan) (string, error) {
 	sorted := slices.Clone(projections)
 	slices.SortFunc(sorted, compareProjections)
-	if len(policyDocumentNames) > 0 {
-		type mountedProjection struct {
-			Chain       string
-			Kind        sourceKind
-			Namespace   string
-			Source      string
-			Keys        []string
-			WholeSource bool
-			Path        string
-		}
-		var mounts []mountedProjection
-		if sorted != nil {
-			mounts = make([]mountedProjection, len(sorted))
-		}
-		for index, projection := range sorted {
-			mounts[index] = mountedProjection{
-				Chain: projection.Chain, Kind: projection.Kind, Namespace: projection.Namespace,
-				Source: projection.Source, Keys: projection.Keys, WholeSource: projection.WholeSource,
-				Path: projection.Path,
-			}
-		}
-		names := slices.Clone(policyDocumentNames)
-		slices.Sort(names)
-		return computeRevision(mounts, names)
+	type mountedProjection struct {
+		Chain       string
+		Kind        sourceKind
+		Namespace   string
+		Source      string
+		Keys        []string
+		WholeSource bool
+		Path        string
 	}
-	return computeRevision(sorted)
+	mounts := make([]mountedProjection, len(sorted))
+	for index, projection := range sorted {
+		mounts[index] = mountedProjection{
+			Chain: projection.Chain, Kind: projection.Kind, Namespace: projection.Namespace,
+			Source: projection.Source, Keys: projection.Keys, WholeSource: projection.WholeSource,
+			Path: projection.Path,
+		}
+	}
+	names := append([]string{}, policyDocumentNames...)
+	slices.Sort(names)
+	return computeRevision(mounts, names, identity, append([]serviceAccountTokenPlan{}, tokens...))
 }
 
 // compareProjections orders projections by (Chain, Kind, Namespace, Source):

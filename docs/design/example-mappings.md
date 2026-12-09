@@ -1,8 +1,11 @@
 # Existing filter examples
 
 These examples map every filter listed in [issue #93](https://github.com/praxis-proxy/gateway-controller/issues/93)
-to the [proposed Core API file model](core-file-dependencies.md). The `files`
-declarations and `praxis://files` references are proposed API features.
+to the [Core API file model](core-file-dependencies.md). Same-namespace Secret
+and ConfigMap references are implemented. Projected service-account token
+consumption is in scope for M2 and remains in progress; cross-namespace source
+delivery is planned for M3. See the [milestone plans](../planning/core-file-references-plan.md)
+for implementation status.
 
 The YAML shows filter configuration fragments, not complete Proxy manifests.
 Surrounding routing, protocol filters, listeners and runtime feature selection
@@ -27,7 +30,7 @@ remain unchanged. The default file layout is:
 | [external_metering](#external_metering) | `internal_auth_token.file` | Secret key. |
 | [openai_web_search_dispatch](#openai_web_search_dispatch) | `api_key.file` | Secret key. |
 | [anthropic_web_search](#anthropic_web_search) | `api_key.file` | Secret key. |
-| [ai_guardrails](#ai_guardrails) | `provider.token_file`, `provider.tls.ca_file` | Secret token and ConfigMap CA bundle. |
+| [ai_guardrails](#ai_guardrails) | `provider.token_file`, `provider.tls.ca_file` | Secret token and ConfigMap CA bundle; named service-account token references planned in M2. |
 | [load_balancer](#load_balancer) | `clusters[].tls.ca.ca_path`, `clusters[].tls.client_cert.cert_path`, `clusters[].tls.client_cert.key_path` | ConfigMap CA bundle and Secret certificate/key. |
 | [tcp_load_balancer](#tcp_load_balancer) | Same cluster TLS fields as `load_balancer`. | Same file references, in a TCP pipeline. |
 | [endpoint_selector](#endpoint_selector) | `tls.ca.ca_path`, `tls.client_cert.cert_path`, `tls.client_cert.key_path` | Same sources, with TLS configured directly on the filter. |
@@ -299,11 +302,16 @@ Native reference: [anthropic_web_search](https://github.com/praxis-proxy/ai/blob
 ## ai_guardrails
 
 Supply a NeMo bearer token through a Secret and its server CA bundle through a
-ConfigMap. This example uses a token already supplied in a Secret. The M2
-[Proxy-owned token extension](core-file-dependencies.md#proxy-owned-service-account-token-projections)
-also allows a filter to reference a service-account token projection explicitly
-declared by the Proxy administrator. M2 uses normal rolling updates when a
-declaration is removed, even if a filter still references it.
+ConfigMap. This example uses a token already supplied in a Secret.
+
+Projected service-account tokens are also in scope through the M2
+[Proxy-owned token extension](core-file-dependencies.md#proxy-owned-service-account-token-projections).
+Proxy identity selection, token declarations and workload mount publication
+are implemented. Account resolution, named token references for filters and
+Policies, withdrawal handling and runtime verification remain pending in the
+[M2 plan](../planning/core-file-references-m2-plan.md). The planned withdrawal
+behaviour uses normal rolling updates even when consumers still reference a
+removed declaration; removing a mount does not revoke credentials.
 
 ```yaml
 inlineFilter:

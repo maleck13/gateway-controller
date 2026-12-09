@@ -26,7 +26,7 @@ func TestMountLayoutKey_PolicyMountIdentity(t *testing.T) {
 		Chain: "main", Kind: sourceKindSecret, Namespace: "default", Source: "keys",
 		WholeSource: true, Path: "/var/run/praxis/filter-chains/main/files/default/keys",
 	}
-	want, err := mountLayoutKey([]sourceProjection{projection}, names)
+	want, err := mountLayoutKey([]sourceProjection{projection}, names, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestMountLayoutKey_PolicyMountIdentity(t *testing.T) {
 		input := []sourceProjection{projection}
 		original := []sourceProjection{projection}
 		original[0].RequiredKeys = slices.Clone(required)
-		got, err := mountLayoutKey(input, names)
+		got, err := mountLayoutKey(input, names, "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -65,11 +65,11 @@ func TestMountLayoutKey_PolicyMountIdentity(t *testing.T) {
 			before.Keys = []string{"a"}
 			after := before
 			tc.change(&after)
-			beforeKey, err := mountLayoutKey([]sourceProjection{before}, names)
+			beforeKey, err := mountLayoutKey([]sourceProjection{before}, names, "", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			afterKey, err := mountLayoutKey([]sourceProjection{after}, names)
+			afterKey, err := mountLayoutKey([]sourceProjection{after}, names, "", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -79,20 +79,18 @@ func TestMountLayoutKey_PolicyMountIdentity(t *testing.T) {
 		})
 	}
 
-	t.Run("policy-only keys preserve nil and empty projection encoding", func(t *testing.T) {
+	t.Run("policy-only keys treat nil and empty projections alike", func(t *testing.T) {
 		t.Parallel()
-		for _, projections := range [][]sourceProjection{nil, {}} {
-			got, err := mountLayoutKey(projections, names)
-			if err != nil {
-				t.Fatal(err)
-			}
-			legacy, err := computeRevision(projections, names)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got != legacy {
-				t.Errorf("policy-only key changed: got %q, want %q", got, legacy)
-			}
+		nilKey, err := mountLayoutKey(nil, names, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		emptyKey, err := mountLayoutKey([]sourceProjection{}, names, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nilKey != emptyKey {
+			t.Errorf("policy-only empty projection keys differ: %q and %q", nilKey, emptyKey)
 		}
 	})
 }
@@ -198,11 +196,11 @@ func TestMountLayoutKey_PolicyDocumentNames(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			before, err := mountLayoutKey(nil, tc.before)
+			before, err := mountLayoutKey(nil, tc.before, "", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			after, err := mountLayoutKey(nil, tc.after)
+			after, err := mountLayoutKey(nil, tc.after, "", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -216,7 +214,7 @@ func TestMountLayoutKey_PolicyDocumentNames(t *testing.T) {
 		t.Parallel()
 		names := []string{"/etc/praxis/policies/default_b.yaml", "/etc/praxis/policies/default_a.yaml"}
 		original := slices.Clone(names)
-		first, err := mountLayoutKey(nil, names)
+		first, err := mountLayoutKey(nil, names, "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -224,7 +222,7 @@ func TestMountLayoutKey_PolicyDocumentNames(t *testing.T) {
 			t.Fatalf("hashing changed the caller's document names: got %v, want %v", names, original)
 		}
 		slices.Reverse(names)
-		second, err := mountLayoutKey(nil, names)
+		second, err := mountLayoutKey(nil, names, "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}

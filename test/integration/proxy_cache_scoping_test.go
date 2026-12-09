@@ -77,7 +77,7 @@ var _ = Describe("Cache scoping and direct child reads", func() {
 
 		foreign := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      proxy.Name + "-config",
+				Name:      emptyLayoutConfigName(ctx, proxy.Name),
 				Namespace: proxy.Namespace,
 			},
 			Data: map[string]string{"intruder": "payload"},
@@ -134,6 +134,13 @@ var _ = Describe("Cache scoping and direct child reads", func() {
 			key := client.ObjectKey{
 				Namespace: proxy.Namespace,
 				Name:      proxy.Name + fixture.suffix,
+			}
+			if fixture.suffix == "-config" {
+				Eventually(func(ctx context.Context) error {
+					var err error
+					key.Name, err = configCMName(ctx, proxy)
+					return err
+				}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
 			}
 
 			// Children are created labeled; wait for this one to carry

@@ -67,9 +67,11 @@ It defines defaults/bounds, Proxy-scoped token paths, revision rules, status and
 ServiceAccount metadata watches/direct reads. Pod automatic mounting is left to
 Kubernetes and the selected ServiceAccount, including with an empty inventory.
 Named projections are additional mounts; withdrawal does not remove Kubernetes'
-default token mount. Implementation is in progress: Tasks 2A-1 and 2A-2 are
-implemented and reviewed; 2A-3 is next. Later tasks and milestone checkpoints
-remain open.
+default token mount. Tasks 2A-1 through 2A-3 are implemented and reviewed;
+2A-3 is committed as `af8dd75`. Before 2A-4, complete the M1 metadata-watch
+foundation. The next independent slice is 1F-i-a (ConfigMap metadata caching
+and direct owned-output reads); 1F-i-b incorporates the Secret foundation
+overlapping PR #146. Later M2 tasks and milestone checkpoints remain open.
 The dedicated revocation-documentation task must explain administrator action
 when a stalled rollout leaves old Pods using and renewing withdrawn tokens.
 
