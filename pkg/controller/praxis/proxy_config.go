@@ -307,7 +307,7 @@ type renderedConfig struct {
 
 	// UnresolvedRefs holds references the render itself determined cannot
 	// resolve (as opposed to a missing object, which resolveReferences reports).
-	// The only case today is a cross-namespace Policy declaring spec.files:
+	// The only case today is a cross-namespace Policy declaring Secret or ConfigMap files:
 	// resolving them would require copying the sources into the proxy namespace,
 	// which the controller does not yet do, so reconcile folds this into
 	// ResolvedRefs=false rather than mounting a file that does not exist.
@@ -527,18 +527,7 @@ func renderFilterEntry(ctx context.Context, reader client.Reader, entry *praxisv
 
 	switch {
 	case entry.InlineFilter != nil:
-		for _, ref := range entry.InlineFilter.Files {
-			if ref.ServiceAccountTokenRef == nil {
-				continue
-			}
-			_, found := slices.BinarySearchFunc(rendered.TokenProjections, ref.ServiceAccountTokenRef.Name,
-				func(token serviceAccountTokenPlan, name string) int { return strings.Compare(token.Name, name) })
-			if !found {
-				rendered.MissingTokenProjections = append(rendered.MissingTokenProjections, missingTokenProjectionUse{
-					Chain: chain, Filter: entry.Name, Alias: ref.Name, Projection: ref.ServiceAccountTokenRef.Name,
-				})
-			}
-		}
+		recordMissingTokenUses(rendered, entry.InlineFilter.Files, chain, entry.Name, types.NamespacedName{})
 		filter["filter"] = entry.InlineFilter.Type
 		// File projections are planned once per chain (planChainProjections),
 		// so here we only rewrite this filter's praxis://files URIs against its
@@ -564,6 +553,7 @@ func renderFilterEntry(ctx context.Context, reader client.Reader, entry *praxisv
 		if err != nil {
 			return nil, err
 		}
+		recordMissingTokenUses(rendered, pr.policy.Spec.Files, chain, entry.Name, types.NamespacedName{Namespace: pr.policy.Namespace, Name: pr.policy.Name})
 		filter["filter"] = policyFilterType
 		filter["config_path"] = pr.path
 		applyPolicyFilterConfig(filter, pr.policy.Spec.Filter)
@@ -588,16 +578,36 @@ func renderFilterEntry(ctx context.Context, reader client.Reader, entry *praxisv
 	return filter, nil
 }
 
+func recordMissingTokenUses(rendered *renderedConfig, files []praxisv1alpha1.FileReference, chain, filter string, policy types.NamespacedName) {
+	for _, ref := range files {
+		if ref.ServiceAccountTokenRef == nil {
+			continue
+		}
+		_, found := slices.BinarySearchFunc(rendered.TokenProjections, ref.ServiceAccountTokenRef.Name,
+			func(token serviceAccountTokenPlan, name string) int { return strings.Compare(token.Name, name) })
+		if !found {
+			rendered.MissingTokenProjections = append(rendered.MissingTokenProjections, missingTokenProjectionUse{
+				Chain: chain, Filter: filter, Alias: ref.Name, Projection: ref.ServiceAccountTokenRef.Name, Policy: policy,
+			})
+		}
+	}
+}
+
+func hasSourceFiles(files []praxisv1alpha1.FileReference) bool {
+	return slices.ContainsFunc(files, func(ref praxisv1alpha1.FileReference) bool {
+		return ref.SecretRef != nil || ref.ConfigMapRef != nil
+	})
+}
+
 // inlineFileResolver returns the resolve function rewriteFileURIs calls for
 // every praxis:// URI found in an inline filter's config: the chain-root form
 // resolves to the chain's files directory, and a named form resolves through
 // the matching declared file reference to its source's path.
 func inlineFileResolver(chain, namespace string, files []praxisv1alpha1.FileReference) func(name string, isRoot bool) (string, error) {
 	byName := make(map[string]praxisv1alpha1.FileReference, len(files))
-	hasSource := false
+	hasSource := hasSourceFiles(files)
 	for _, ref := range files {
 		byName[ref.Name] = ref
-		hasSource = hasSource || ref.SecretRef != nil || ref.ConfigMapRef != nil
 	}
 	return func(name string, isRoot bool) (string, error) {
 		if isRoot {
@@ -698,10 +708,10 @@ func rewriteFileURIValue(value any, resolve func(name string, isRoot bool) (stri
 //     URI cannot resolve to a mounted path), so it is validated and published
 //     verbatim under the flat per-proxy path. The check holds even for empty
 //     spec.files, so dropping declarations while leaving a URI is a render error.
-//   - Same-namespace files: URIs resolve under this chain's mount root, so the
+//   - Same-namespace files or cross-namespace token-only files: the
 //     document is rewritten and keyed/pathed per chain. A Policy shared by two
 //     chains publishes one document per chain and projects its sources into each.
-//   - Cross-namespace files: not yet supported (would require copying the
+//   - Cross-namespace Secret/ConfigMap files: not yet supported (would require copying the
 //     sources into the proxy namespace), so the render records an unresolved
 //     reference and leaves the document unrewritten.
 func renderPolicy(
@@ -740,10 +750,10 @@ func renderPolicy(
 		if err := validatePolicyDocumentFileURIs(policy, chain); err != nil {
 			return policyRender{}, err
 		}
-	case policyNS != namespace:
+	case policyNS != namespace && hasSourceFiles(policy.Spec.Files):
 		rendered.UnresolvedRefs = append(rendered.UnresolvedRefs, fmt.Sprintf(
 			"filter chain %q: policy %s/%s declares files but is cross-namespace; "+
-				"cross-namespace policy files are not yet supported", chain, policyNS, ref.Name))
+				"cross-namespace policy Secret/ConfigMap files are not yet supported", chain, policyNS, ref.Name))
 	default:
 		// URIs resolve against this chain's mount root, so the document is
 		// keyed and pathed per chain. Sources are accumulated for the chain

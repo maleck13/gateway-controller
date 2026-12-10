@@ -299,14 +299,14 @@ limit on a rune boundary.
 
 Current behavior, tracked in issues — documented as-is, not promised:
 
-- **File sources are same-namespace only**
+- **Secret/ConfigMap file sources are same-namespace only**
   ([#93](https://github.com/praxis-proxy/gateway-controller/issues/93)).
   Inline-filter `files` and Policy `files` are fully wired — resolved,
   mounted, and rewritten (see the [reload matrix](#configuration-changes-the-reload-matrix)) —
   but only against Secret and ConfigMap sources in the proxy's own
-  namespace. Later phases of the
-  [plan](https://github.com/praxis-proxy/gateway-controller/blob/main/docs/planning/core-file-references-plan.md)
-  add cross-namespace sources and revision reuse.
+  namespace. Token-only Policies can be in another namespace: their token
+  references resolve against the consuming Proxy's declarations. See the
+  [file dependencies guide](guides/file-dependencies.md#reference-rules).
 - **Filter types are not validated against the Praxis build**
   ([#83](https://github.com/praxis-proxy/gateway-controller/issues/83)):
   an unknown filter type renders and publishes; the pod fails to start.

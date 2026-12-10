@@ -1,9 +1,8 @@
 # M2 — Proxy-owned service account token projections
 
-Status (2026-12-10): Tasks 2A-1 through 2A-4 and consolidated 2B-1 are
-implemented; checkpoint A is complete. Five of 13 tasks are complete and eight
-remain pending. Policy token reference handling (2B-3), checkpoint B and the
-remaining M1 ConfigMap work remain open.
+Status (2026-12-10): Tasks 2A-1 through 2A-4, 2B-1 and 2B-3 are
+implemented; checkpoints A and B are complete. Six of 13 tasks are complete
+and seven remain pending. The remaining M1 ConfigMap work remains open.
 Task checkboxes are the canonical M2 task list, following the M1 convention.
 No additional GitHub issues have been created for these tasks.
 
@@ -22,8 +21,8 @@ guide; task checkboxes below remain the completion record.
 | 2A-1 / 2A-2 — API and planner | Submit validated ServiceAccount/token declarations with deterministic projection plans. | Implemented; these two stages alone do not mount tokens. |
 | 2A-3 — Identity and token mounts | Select a ServiceAccount, declare additional token projections and configure a compatible consumer with the mounted absolute token path. | Implemented; inline aliases are added by 2B-1. Runtime token consumption and rotation are not proven. |
 | 2A-4 / checkpoint A — Account resolution | Get dependency status when the selected account is missing/unreadable and automatic reconciliation when that account is created, changed, deleted or recreated. | Implemented; checkpoint A passed. Account metadata edits do not cause a rollout. |
-| 2B-1 — Inline token aliases | Declare `files[].serviceAccountTokenRef` on an inline filter and use `praxis://files/<alias>` instead of hardcoding its token path. | Implemented; keep the reference feature on the branch until 2B-3 also supplies Policy handling. |
-| 2B-3 / checkpoint B — Complete alias flow | Use the Core API to declare the Proxy's token inventory, reference it from inline filters or Policies through local file aliases, and see affected-use diagnostics and recovery. | Pending. First usable point for controlled integration. Policies cannot create projections or override their parameters. Failure-path withdrawal and runtime consumption proof remain outstanding. |
+| 2B-1 — Inline token aliases | Declare `files[].serviceAccountTokenRef` on an inline filter and use `praxis://files/<alias>` instead of hardcoding its token path. | Implemented. |
+| 2B-3 / checkpoint B — Complete alias flow | Use the Core API to declare the Proxy's token inventory, reference it from inline filters or Policies through local file aliases, and see affected-use diagnostics and recovery. | Implemented. Policies cannot create projections or override their parameters. Cross-namespace Secret/ConfigMap files remain blocked. Failure-path withdrawal and runtime consumption proof remain outstanding. |
 | 2C / checkpoint C — Withdrawal guarantees | Remove a declaration even alongside an unrelated invalid edit, have its managed mount removed from the owned Deployment template, and distinguish projection application from publication and rollout readiness. | Pending. Required before broader use. Normal rolling behaviour applies; old Pods can retain access during a stalled rollout. Mount removal does not revoke credentials. |
 | 2D-1 — First authenticated request | Exercise a verified token-file consumer through a real Proxy and authenticate to the test receiver as the selected ServiceAccount with the configured audience. | Pending. Supplies runtime evidence for that consumer/image; does not establish rotation or support in every filter. |
 | 2D-2 — Rotation proof | Rely on demonstrated rereading and use of the rotated token by the verified consumer in the same Pod. | Pending. Must compare the presented token's digest with the rotated file; successful authentication alone is insufficient. |
@@ -505,8 +504,9 @@ cover dangling declaration removal, local aliases, token-only and mixed roots,
 independent inventory, missing-token publication and recovery, bounded diagnostics,
 metrics and blocking-source preservation. Envtest also verifies missing-token
 publication and recovery. A Go overlay changing token planning
-to fail made `TestInlineTokenAliases` fail as expected. Policy token resolution
-and checkpoint B remain open; no runtime token claim follows from envtest.
+to fail made `TestInlineTokenAliases` fail as expected. At that handoff Policy
+token resolution and checkpoint B remained open; no runtime token claim follows
+from envtest.
 
 #### Task 2B-3 — Policy token references and dependency diagnostics
 
@@ -515,20 +515,20 @@ per-Proxy failure/recovery semantics in one handoff.
 
 **Policy resolution:**
 
-- [ ] Apply the shared resolver to Policy documents and allow cross-namespace
+- [x] Apply the shared resolver to Policy documents and allow cross-namespace
   Policies whose files are token-only. Mixed cross-namespace Secret/ConfigMap
   dependencies remain blocked until M3; no partial publication bypasses them.
-- [ ] Preserve Policy snapshot/document caching and YAML semantic-preservation
+- [x] Preserve Policy snapshot/document caching and YAML semantic-preservation
   rules. Test one Policy used by two Proxies with different inventories, repeated
   entries/chains, unused aliases and token-only versus mixed cross-namespace use.
 
 **Dependency diagnostics:**
 
-- [ ] Collect affected entry identifiers, Policy identity and local aliases,
+- [x] Collect affected entry identifiers, Policy identity and local aliases,
   including repeated uses and references unused in native config. Sort and
   format bounded messages with explicit omitted counts; clear stale diagnostics
   on recovery and avoid global Policy failure for Proxy-specific omissions.
-- [ ] Distinguish non-blocking missing declarations from blocking SA/source/
+- [x] Distinguish non-blocking missing declarations from blocking SA/source/
   render failures. Otherwise valid config publishes with absent token paths,
   no implicit projection and `ResolvedRefs=False`; Secret/ConfigMap gates remain.
   Existing unresolved-reference metrics must still report these failures even
@@ -544,10 +544,17 @@ plus the common handoff checks above.
 
 ### Checkpoint B — References have explicit authority
 
-- [ ] `make test-unit` and `make test-integration` pass. Both reference paths
+- [x] `make test-unit` and `make test-integration` pass. Both reference paths
   work; Policy edits cannot expand inventories or change token parameters.
-- [ ] Inspect rendered ConfigMaps and diagnostics for token contents. Confirm
+- [x] Inspect rendered ConfigMaps and diagnostics for token contents. Confirm
   original Secret/ConfigMap admission, paths and preservation tests still pass.
+
+**Evidence (2026-12-10):** The race, unit and integration suites, build, lint,
+tidy and Core consumer checks passed. Envtest covered two Proxies sharing a
+cross-namespace token-only Policy, independent status, publication, recovery and
+unchanged token parameters after Policy edits. Source declarations remain gated.
+Compiler overlays omitting cached-entry diagnostics or bypassing the source gate
+failed the focused tests. Envtest does not demonstrate runtime token consumption.
 
 ### 2C — Updates and withdrawal
 
@@ -742,6 +749,13 @@ is explicitly a test action and must not be attributed to the controller.
 
 Consolidates original 2D-4 and 2D-5. The prominent withdrawal warning and
 verified operator runbook remain mandatory acceptance criteria.
+
+**Checkpoint-B guide (2026-12-10):** The existing
+[file dependencies guide](../guides/file-dependencies.md#serviceaccount-tokens)
+now covers declaration and alias syntax, namespace rules, defaults, status and
+current withdrawal limits. Native consumer settings remain explicit placeholders.
+This early guide update does not complete the runtime-verified examples or
+operator runbook below.
 
 **Examples and handoff guidance:**
 

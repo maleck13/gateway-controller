@@ -14,7 +14,7 @@ unverified.
 | Milestone | What a Core API user can do when complete | Current boundary |
 | --- | --- | --- |
 | M1 — Same-namespace files | Reference same-namespace Secrets/ConfigMaps from inline filters and Policies, receive read-only mounts and dependency status, and have source events re-resolve affected consumers. | Mounting and Policy publication are implemented. General source watches, cache/importer safety, guide completion and runtime evidence remain open. |
-| M2 — ServiceAccount tokens | Select workload identity, project tokens, consume them through inline/Policy aliases, withdraw projections under failure conditions and follow verified rotation/withdrawal guidance. | Identity, account checks, mounts and inline aliases are implemented. Policy handling remains open; checkpoint B completes the first alias flow for controlled integration. Checkpoint C and 2D-1 are also required before broader use. |
+| M2 — ServiceAccount tokens | Select workload identity, project tokens, consume them through inline/Policy aliases, withdraw projections under failure conditions and follow verified rotation/withdrawal guidance. | Identity, account checks, mounts and inline/Policy aliases are implemented; checkpoint B passed. Cross-namespace Secret/ConfigMap sources remain blocked. Checkpoint C and 2D-1 are also required before broader use. |
 | M3 — Cross-namespace sources | Consume a Policy's Secret/ConfigMap dependencies across namespaces through synchronised, controller-owned copies. | Proposed; not required for M2 token aliases. |
 | M4 — Revision lifecycle | Benefit from broader revision reuse/cleanup and reload refinements, including interaction with cross-namespace copies. | Proposed; M1 already provides mount-layout isolation and M2 must implement token withdrawal. |
 
@@ -75,7 +75,7 @@ required. Cross-namespace Policy reference handling must distinguish a token
 declaration on the consuming Proxy from a source in the Policy's namespace.
 
 The [detailed M2 plan](core-file-references-m2-plan.md) contains the finalised
-contract and 13 consolidated tasks (five complete, eight pending), retaining
+contract and 13 consolidated tasks (six complete, seven pending), retaining
 all original acceptance checks and verification requirements.
 It defines defaults/bounds, Proxy-scoped token paths, revision rules, status and
 ServiceAccount metadata watches/direct reads. Pod automatic mounting is left to
@@ -84,8 +84,8 @@ Named projections are additional mounts; withdrawal does not remove Kubernetes'
 default token mount. Tasks 2A-1 through 2A-3 are implemented and reviewed;
 2A-3 is merged in #149 (`389e01e`) and 2A-4 is committed as `8ad06c6`, using
 the Secret metadata-watch foundation merged in #146 (`e3ef03f`). Checkpoint A
-and inline token aliases (2B-1) are implemented; Policy token handling (2B-3)
-and checkpoint B remain open. M1 ConfigMap conversion and general source routing
+and inline and Policy token aliases are implemented; checkpoint B passed.
+M1 ConfigMap conversion and general source routing
 still need to pass before declaring M2 complete. M1 1F has two remaining
 handoffs: 1F-i for cache/importer safety and 1F-ii for source routing with
 integration coverage.
