@@ -95,6 +95,18 @@ From praxis-proxy conventions:
 - PRs limited to 750 lines of production code (tests/docs excluded)
 - PR descriptions required (what & why)
 
+## PR and Issue Descriptions
+
+Write for a human reader scanning the description. Use this order:
+
+1. A short overview: one or two sentences stating the problem and intended outcome.
+2. **What**: concise bullet points describing the changes in a PR or the proposed work in an issue.
+3. **Why**: concise bullet points explaining the need and benefit.
+
+Put supporting detail, implementation notes, and verification after both
+**What** and **Why**. Keep the opening succinct, use plain language, and avoid
+repeating the same information across the overview and bullets.
+
 ## Generated Code
 
 CRD and RBAC manifests in `config/crd/bases/` and
