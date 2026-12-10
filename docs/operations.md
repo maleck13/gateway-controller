@@ -7,34 +7,69 @@ covers what status reports; this covers what the controller actually does.
 
 ## Configuration changes: the reload matrix
 
-The controller renders the Praxis configuration into the ConfigMap the pods
-mount, and the pod template carries a `praxis.io/startup-revision` annotation
-hashing the settings the runtime cannot reload
-(`computeStartupRevision` hashes `spec.listeners`, `spec.admin`,
-`spec.insecureOptions`, `spec.image`, and `spec.secretEnv`). When a proxy
-declares `files` references, the ConfigMap name is additionally keyed on the
-file-mount layout: an edit that changes which files pods must mount
-publishes under a new ConfigMap name and rolls the Deployment, because a
-running pod cannot change its mounts. The two
-mechanisms produce three change classes:
+Kubernetes [triggers a Deployment rollout](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#updating-a-deployment)
+when its Pod template (`.spec.template`) changes. The controller makes restart
+requirements visible through a startup-revision annotation and layout-keyed
+ConfigMap names. A change to `publishedRevision` alone does not trigger a rollout.
 
-| Spec change | Mechanism | Pod impact |
+### The three hashes
+
+| Hash | Inputs | Purpose |
 |---|---|---|
-| Filter chain contents — filters, inline configs, conditions, chain-level conditions, policy filter options (with the set of mounted files unchanged) | ConfigMap update only | **Hot reload**: Praxis's config watcher reloads without restarting pods. |
-| `inlineFilter.files` — a change to the set of mounted files (adding, removing, or re-pointing a reference) | New layout-keyed ConfigMap and pod template | **Rollout**: pods mount files only at startup, so a mount-layout change publishes `<proxy>-config-<layout-key>` and rolls the Deployment; the previous layout's ConfigMap is pruned once the rollout completes. Reordering declarations alone is not a layout change — projection order is canonicalized. |
+| Desired/published revision | Rendered main configuration, `spec.image`, `spec.secretEnv` declarations, `spec.serviceAccountName`, and the canonical token projection plan. | `status.desiredRevision` records publication intent. The same hash becomes `status.publishedRevision` after publication succeeds. |
+| Startup revision | `spec.listeners`, `spec.admin`, `spec.insecureOptions`, image, Secret environment declarations, ServiceAccount name, and the canonical token projection plan. | Written to the Pod template's `praxis.io/startup-revision` annotation. A changed value triggers a rollout. |
+| Mount-layout key | File source kinds, namespaces and names, consuming chains, selected keys, whole-source selections, mount paths, generated Policy document filenames, ServiceAccount name, and the canonical token projection plan. | Determines generated ConfigMap names. Changed names change the Pod template's volume references and trigger a rollout. |
+
+The desired/published revision hashes the rendered **main** configuration, not
+every mounted file. Referenced Secret and ConfigMap contents, issued token values,
+and generated Policy document contents are excluded from all three hashes.
+Listener TLS mounts are covered by the startup revision rather than the
+mount-layout key. File projections and Policy document filenames are sorted;
+validation-only required keys are excluded from the layout key.
+
+The controller computes `desiredRevision` before publication and assigns
+`publishedRevision` after the configuration, Deployment and Service writes
+succeed. These values reach stored status only when the status patch succeeds.
+Publication does not wait for a rollout to finish or for Pods to reload files.
+See the [status reference](status-reference.md#status-fields) for status patch
+semantics and readiness reporting.
+
+The inputs are defined by `desiredRevision` and `startupRevisionWithTokens` in
+[`proxy_config.go`](../pkg/controller/praxis/proxy_config.go), and
+`mountLayoutKey` in [`filerefs.go`](../pkg/controller/praxis/filerefs.go).
+[`proxy_controller.go`](../pkg/controller/praxis/proxy_controller.go) publishes
+the ConfigMaps and builds the Pod template.
+
+### Rollout triggers
+
+These outcomes assume the edit passes validation and reference resolution, and
+publication succeeds.
+
+| Change | Mechanism | Pod impact |
+|---|---|---|
+| Filter chain contents — filters, inline configs, conditions, chain-level conditions, policy filter options (with file projections and Policy document filenames unchanged) | ConfigMap update only | **Hot reload**: Praxis's config watcher reloads without restarting pods. |
+| Inline-filter or Policy `files` — a change to effective sources, selected keys or mount paths | New layout-keyed ConfigMaps and pod template | **Rollout**: publish a new main configuration and, where needed, documents ConfigMap so surviving pods do not reload paths they cannot mount. Retain the previous ConfigMaps until rollout convergence. Reordering file declarations alone preserves the layout and projection order. |
+| Generated Policy document filenames — adding, removing or changing a mounted document path | New layout-keyed ConfigMaps and pod template | **Rollout**: keep the main configuration and its referenced documents together for each layout. |
 | `listeners` (name, port, bind, TLS), `admin`, `insecureOptions`, `image`, `secretEnv` | Pod template change (startup revision) | **Rollout**: replacement pods start with the new settings; old pods drain. |
+| `serviceAccountName` | All three hashes change; Pod ServiceAccount and ConfigMap references change | **Rollout**: replacement pods use the new identity. |
+| `serviceAccountTokens` — add, remove or rename a projection; change its audience or effective requested lifetime | All three hashes and token projection volumes change | **Rollout**: replacement pods use the new projection declarations. |
+| Reorder token declarations, or replace an omitted lifetime with `expirationSeconds: 3600` | Canonical token plan stays unchanged | None — no hash or Pod template change. |
+| Existing Policy document content, with mounts, filenames and rendered main configuration unchanged | Update the documents ConfigMap in place | No rollout; the consumer must reload the document. Proxy revisions stay unchanged. |
+| Contents of an existing mounted Secret or ConfigMap; rotation of an existing projected token | Kubernetes refreshes mounted files | No rollout or hash change; the consumer must reread the files. |
+| Contents of a Secret used by `secretEnv` | No template change | No rollout or hash change; existing containers retain their environment values until restarted. |
 | `replicas` | Deployment scale | **Scale**: no template change, no restart. |
 | `service.type` | Service update only | None — the Service type changes; pods are untouched. |
 
 Notes:
 
-- ConfigMap projection is asynchronous: the kubelet propagates the updated
+- [ConfigMap projection is asynchronous](https://kubernetes.io/docs/concepts/configuration/configmap/#mounted-configmaps-are-updated-automatically): the kubelet propagates the updated
   volume to running pods on its own schedule, so a hot reload is not
   immediate. The e2e suite allows four minutes for the propagation plus
   reload.
-- A filter-chain change during a **startup-revision** rollout applies to the
-  replacement pods at startup and to surviving pods via hot reload — the
-  ConfigMap name is unchanged. During a **layout** rollout it does not reach
+- A filter-chain change during a **startup-only** rollout (for example, a listener
+  or image edit) applies to replacement pods at startup and to surviving pods
+  via hot reload — the ConfigMap name is unchanged. During a **layout** rollout
+  it does not reach
   surviving pods: they still mount the previous layout's ConfigMap, which the
   controller no longer updates, so they keep the old configuration until
   replaced.
@@ -42,12 +77,28 @@ Notes:
   probe (a TCP connect against a listener the kubelet can reach) only passes
   once Praxis has bound its listeners. A failed **hot** reload leaves Praxis
   serving its previous configuration.
-- Policy *document* content does not change the rendered config or the
-  Deployment: the documents ConfigMap keeps its name across content edits and
-  is updated in place, so the mounted projection carries the edit to running
-  pods — a hot reload, like filter-chain content. A change in the *set* of
-  referenced policies is a mount-layout change: new ConfigMap names and a
-  rollout.
+- Mounted-file refresh does not prove that a filter applied the change. The
+  consumer must reread or reload the file; a value cached at startup remains
+  unchanged until that consumer is rebuilt or restarted.
+- Policy document contents are published separately from the main configuration.
+  A document-only edit that preserves mounts, filenames and rendered main
+  configuration can publish different Policy content while `desiredRevision`
+  and `publishedRevision` stay unchanged. These fields are not digests of all
+  mounted content or proof of runtime reload.
+
+### Token declarations and rotation
+
+[`planServiceAccountTokens`](../pkg/controller/praxis/serviceaccount_tokens.go)
+sorts `spec.serviceAccountTokens` by name and defaults the requested lifetime to
+3600 seconds. Reordering declarations or explicitly setting that default leaves
+all three hashes unchanged. Changing a projection's name, audience or effective
+requested lifetime changes the plan, even if no filter currently references it.
+The issued lifetime is determined by cluster configuration.
+
+The hashes contain the projection plan, not issued token values. Kubernetes
+[rotates the token at the existing path](https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#serviceaccount-token-volume-projection);
+the consuming filter or client must reread the file to use the replacement.
+Rotation does not change the Pod template or Proxy revisions.
 
 ## Rollback
 
@@ -176,13 +227,16 @@ environment variables (`secretEnv`) and volume mounts (TLS certificates).
 
 Changing the content of a **listener certificate** Secret enqueues the proxies
 that reference it, which re-resolve the reference and update `ResolvedRefs`.
-The certificate itself reaches the runtime without the controller: the kubelet
-refreshes the projected volume and Praxis rereads the file in place, so a
-rotation rolls no pods — see the
-[listener TLS guide](guides/listener-tls.md). For every other Secret
-reference — `secretEnv` and file sources — a content change triggers no
-reconcile. Environment variable values are fixed at pod start, so a new
-projected value reaches the runtime only when a pod starts. Any `spec.secretEnv` change
+The certificate itself reaches the runtime through the
+[kubelet's projected-volume refresh](https://kubernetes.io/docs/concepts/configuration/secret/#using-secrets-as-files-from-a-pod).
+Rotation changes none of the three hashes and triggers no rollout. The runtime
+must reread the file to serve the replacement; see the
+[listener TLS guide](guides/listener-tls.md) for supported-runtime behaviour.
+
+Secrets referenced only by `secretEnv` or file sources do not enqueue proxies
+when their content changes. Consumers of mounted files must reread them.
+[Secret environment values remain fixed until the container restarts](https://kubernetes.io/docs/tasks/inject-data-application/distribute-credentials-secure/#define-container-environment-variables-using-secret-data).
+Any `spec.secretEnv` change
 edits the pod template and rolls out new pods (the field is part of the
 startup revision).
 

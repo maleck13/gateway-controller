@@ -298,10 +298,14 @@ The controller owns and manages, per Proxy, all in the Proxy's namespace:
 
 | Resource | Name | Notes |
 |---|---|---|
-| ConfigMap | `{proxy}-config`, or `{proxy}-config-{layout-key}` when the proxy mounts files or policy documents | Key `config.yaml` — the rendered native configuration. Mounted read-only at `/etc/praxis/config`. The layout key changes exactly when the pod-local mount layout does (the set of mounted files and policy documents), so such a change publishes under a new name and rolls the Deployment; the previous layout's ConfigMap is pruned once the rollout completes. |
-| ConfigMap | `{proxy}-policies`, or `{proxy}-policies-{layout-key}` | The rendered document of every referenced Policy, one key per document (`{namespace}_{name}.yaml`; chain-prefixed for file-referencing policies). Whole-mounted read-only at `/etc/praxis/policies`, where the rendered policy filter's `config_path` points. Document edits update the ConfigMap in place — a hot reload, no rollout. |
+| ConfigMap | `{proxy}-config-{layout-key}` | Key `config.yaml` — the rendered native configuration. Mounted read-only at `/etc/praxis/config`. The layout key covers file projections, Policy document filenames, ServiceAccount name and token projection declarations. A changed key publishes under a new name and rolls the Deployment; the previous layout's ConfigMap is retained until rollout convergence. |
+| ConfigMap | `{proxy}-policies-{layout-key}` (when Policies are referenced) | The rendered document of every referenced Policy, one key per document (`{namespace}_{name}.yaml`; chain-prefixed for file-referencing policies). Whole-mounted read-only at `/etc/praxis/policies`, where the rendered policy filter's `config_path` points. It uses the same layout key as the main configuration. Document-only edits preserving paths and mounts update in place without a rollout; the consumer must reload them. |
 | Deployment | `{proxy}` | One `praxis` container running `praxis --config /etc/praxis/config/config.yaml`. Pod template annotation `praxis.io/startup-revision` changes only for restart-requiring settings. |
 | Service | `{proxy}` | One port per listener (port name = listener name, `targetPort` by name). |
+
+See the [rollout rules and three hashes](operations.md#the-three-hashes) for the
+inputs that change the Pod template and the distinction between declaration
+changes and content updates.
 
 Children carry `app.kubernetes.io/managed-by: gateway-controller` and a
 controller owner reference, so the cluster's garbage collector deletes them

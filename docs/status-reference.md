@@ -93,7 +93,7 @@ workqueue and retried with backoff.
 | Field | Writer | Meaning |
 |---|---|---|
 | `observedGeneration` | proxy controller | The generation this reconcile inspected. Set at the start of every reconcile, on every path. Not redundant with the per-condition `observedGeneration`: the per-condition value is stage-scoped (a condition retained through a later stage's failure carries the generation it was computed for), while the top-level value reports the generation the reconcile started from. |
-| `desiredRevision` | proxy controller | A 12-hex-character digest of the rendered configuration, image, and `secretEnv` — the inputs the revision identifies. Set once rendering and reference resolution succeed, **before** children are written: it records intent. |
+| `desiredRevision` | proxy controller | A 12-hex-character digest of the rendered main configuration, image, `secretEnv` declarations, ServiceAccount name, and canonical token projection plan. Computed once rendering and reference resolution succeed, **before** children are written: it records intent. |
 | `publishedRevision` | proxy controller | The digest assigned only after the ConfigMap, Deployment, and Service writes all succeeded. Records completed publishes, never partial ones. `desiredRevision` differing from `publishedRevision` is the publication-drift signal: the spec rendered, but the publish has not completed. |
 | `servingReplicas` | proxy controller | Ready replicas reported by the Deployment (`0` when the Deployment is missing). Kept alongside the `Ready` condition deliberately: `Ready` is the boolean gate whose message is human-oriented, while `servingReplicas` is the numeric signal automation can read without parsing condition messages. |
 
@@ -101,6 +101,12 @@ These are values on the reconcile path: each is set in memory when its stage
 runs, and the stored status carries it only once that path's status patch
 succeeds — a failed or conflicted patch leaves the previously stored values
 in place.
+
+A child-resource write error returns before the status patch, so stored
+`desiredRevision` can also retain its previous value even after some resources
+have changed. Equality of the two revision fields does not prove that the latest
+spec was published. The publication ordering and status patch are in
+[`ProxyReconciler.reconcile`](../pkg/controller/praxis/proxy_controller.go).
 
 ## Policy status
 
@@ -164,6 +170,12 @@ reads them as stronger guarantees is wrong:
 - **`publishedRevision` is not runtime acknowledgement.** It records that the
   configuration and workload were written. It does not confirm that any pod
   has reloaded the configuration. There is no per-pod reload confirmation.
+- **Proxy revisions do not identify all mounted content.** Secret and ConfigMap
+  source contents, issued token values and generated Policy document contents
+  are excluded from the Proxy revision hash. A document-only Policy edit that
+  preserves the rendered main configuration leaves `desiredRevision` and
+  `publishedRevision` unchanged. See the
+  [three hashes](operations.md#the-three-hashes) for revision and rollout inputs.
 - **`Ready` reports Deployment rollout, not config-reload acknowledgement.**
   `DeploymentReady` means the rollout of the *startup revision* completed —
   the revision recorded in the pod template annotation. A filter-chain change
