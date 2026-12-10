@@ -5,6 +5,19 @@ resolve them to deterministic paths, and mount the backing Secrets and
 ConfigMaps read-only without manual Deployment edits. Extend this mechanism
 with Proxy-owned service-account token projections for integration consumers.
 
+## User outcomes by milestone
+
+These are milestone completion outcomes. The detailed M1/M2 plans begin with
+stage-by-stage capability tables showing what is implemented and what remains
+unverified.
+
+| Milestone | What a Core API user can do when complete | Current boundary |
+| --- | --- | --- |
+| M1 — Same-namespace files | Reference same-namespace Secrets/ConfigMaps from inline filters and Policies, receive read-only mounts and dependency status, and have source events re-resolve affected consumers. | Mounting and Policy publication are implemented. General source watches, cache/importer safety, guide completion and runtime evidence remain open. |
+| M2 — ServiceAccount tokens | Select workload identity, project tokens, consume them through inline/Policy aliases, withdraw projections under failure conditions and follow verified rotation/withdrawal guidance. | Identity and mounts are implemented. Checkpoint B is the first usable alias flow for controlled integration; checkpoint C and 2D-1 are also required before broader use. |
+| M3 — Cross-namespace sources | Consume a Policy's Secret/ConfigMap dependencies across namespaces through synchronised, controller-owned copies. | Proposed; not required for M2 token aliases. |
+| M4 — Revision lifecycle | Benefit from broader revision reuse/cleanup and reload refinements, including interaction with cross-namespace copies. | Proposed; M1 already provides mount-layout isolation and M2 must implement token withdrawal. |
+
 Tracking issue: [#93](https://github.com/praxis-proxy/gateway-controller/issues/93).
 Design: [core file dependencies](../design/core-file-dependencies.md) and
 [filter mappings](../design/example-mappings.md).
@@ -62,18 +75,27 @@ required. Cross-namespace Policy reference handling must distinguish a token
 declaration on the consuming Proxy from a source in the Policy's namespace.
 
 The [detailed M2 plan](core-file-references-m2-plan.md) contains the finalised
-contract and 18 ordered tasks with acceptance checks and verification commands.
+contract and 13 consolidated tasks (four complete, nine pending), retaining
+all original acceptance checks and verification requirements.
 It defines defaults/bounds, Proxy-scoped token paths, revision rules, status and
 ServiceAccount metadata watches/direct reads. Pod automatic mounting is left to
 Kubernetes and the selected ServiceAccount, including with an empty inventory.
 Named projections are additional mounts; withdrawal does not remove Kubernetes'
 default token mount. Tasks 2A-1 through 2A-3 are implemented and reviewed;
-2A-3 is committed as `af8dd75`. Before 2A-4, complete the M1 metadata-watch
-foundation. The next independent slice is 1F-i-a (ConfigMap metadata caching
-and direct owned-output reads); 1F-i-b incorporates the Secret foundation
-overlapping PR #146. Later M2 tasks and milestone checkpoints remain open.
-The dedicated revocation-documentation task must explain administrator action
-when a stalled rollout leaves old Pods using and renewing withdrawn tokens.
+2A-3 is merged in #149 (`389e01e`). Task 2A-4 is implemented locally using
+the Secret metadata-watch foundation merged in #146 (`e3ef03f`). Checkpoint A,
+ConfigMap conversion and general file-source routing remain open. Those M1
+checks still need to pass before declaring M2 complete. M1 1F has two remaining
+handoffs: 1F-i for
+cache/importer safety and 1F-ii for source routing with integration coverage.
+
+Checkpoint B, after account resolution and both token-reference handoffs, is
+the first usable alias-based flow for controlled integration. Broader use also
+requires checkpoint C's withdrawal guarantees and 2D-1's authenticated runtime
+request. Rotation, runtime withdrawal and operator guidance remain completion
+requirements. Consolidated Task 2D-4 retains the prominent warning and verified
+revocation runbook, including administrator action when a stalled rollout
+leaves old Pods using and renewing withdrawn tokens.
 
 ## M3 — Cross-namespace delivery
 

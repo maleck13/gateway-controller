@@ -16,10 +16,10 @@ import (
 
 // TestCacheOptions scopes exactly the owned child types on the
 // managed-by label. Proxy and Policy stay unscoped (their count is the
-// controller's own usage), and the Secret entry must carry a transform
-// and no selector: entries resolve by GVK, so a selector here would
-// scope the metadata-only Secret watch to a label the controller must
-// not write onto a user's Secret.
+// controller's own usage). The Secret and ServiceAccount entries must
+// carry a transform and no selector: entries resolve by GVK, so a
+// selector here would scope the metadata-only watches to a label the
+// controller must not write onto a user's Secret or ServiceAccount.
 func TestCacheOptions(t *testing.T) {
 	scoped := make(map[reflect.Type]cache.ByObject, len(CacheOptions().ByObject))
 	for obj, byObject := range CacheOptions().ByObject {
@@ -55,8 +55,20 @@ func TestCacheOptions(t *testing.T) {
 			secret.Label, secret.Field)
 	}
 
-	if len(scoped) != 4 {
-		t.Errorf("cache options hold %d types, want the 3 child types and Secret", len(scoped))
+	sa, ok := scoped[reflect.TypeFor[*corev1.ServiceAccount]()]
+	if !ok {
+		t.Fatal("ServiceAccount missing from cache options, so SA metadata watch is not registered")
+	}
+	if sa.Transform == nil {
+		t.Error("ServiceAccount cached without a transform")
+	}
+	if sa.Label != nil || sa.Field != nil {
+		t.Errorf("ServiceAccount cached with a selector (label %v, field %v), which would filter the watch",
+			sa.Label, sa.Field)
+	}
+
+	if len(scoped) != 5 {
+		t.Errorf("cache options hold %d types, want the 3 child types, Secret, and ServiceAccount", len(scoped))
 	}
 }
 
@@ -143,10 +155,10 @@ func TestStripSecretMetadata(t *testing.T) {
 	}
 }
 
-// TestClientOptions disables cache-backed reads for Secrets and the
-// owned children. Secret contents resolve one direct Get at a time;
-// children must be read live so a scoped cache cannot hide a foreign
-// or unlabeled object occupying a child name from ensureControlledBy.
+// TestClientOptions disables cache-backed reads for Secrets, ServiceAccounts,
+// and the owned children. Secret and ServiceAccount reads go through APIReader;
+// children must be read live so a scoped cache cannot hide a foreign or
+// unlabeled object occupying a child name from ensureControlledBy.
 func TestClientOptions(t *testing.T) {
 	opts := ClientOptions()
 	if opts.Cache == nil {
@@ -158,14 +170,14 @@ func TestClientOptions(t *testing.T) {
 		disabled[reflect.TypeOf(obj)] = true
 	}
 	for _, obj := range []client.Object{
-		&corev1.Secret{}, &corev1.ConfigMap{}, &appsv1.Deployment{}, &corev1.Service{},
+		&corev1.Secret{}, &corev1.ServiceAccount{}, &corev1.ConfigMap{}, &appsv1.Deployment{}, &corev1.Service{},
 	} {
 		if !disabled[reflect.TypeOf(obj)] {
 			t.Errorf("type %T missing from DisableFor", obj)
 		}
 	}
-	if len(disabled) != 4 {
-		t.Errorf("DisableFor holds %d types, want 4", len(disabled))
+	if len(disabled) != 5 {
+		t.Errorf("DisableFor holds %d types, want 5", len(disabled))
 	}
 }
 

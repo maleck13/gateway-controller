@@ -267,6 +267,8 @@ func TestReconcileProxy_UnchangedReconcileSkipsDeploymentUpdate(t *testing.T) {
 				tlsCertificateKey: []byte("cert"),
 				tlsPrivateKeyKey:  []byte("key"),
 			},
+		}, &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "caller", Namespace: proxy.Namespace},
 		}).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
@@ -407,10 +409,16 @@ func TestReconcileProxy_TokenMounts(t *testing.T) {
 			})
 			proxy.Spec.Listeners[0].FilterChains = append(proxy.Spec.Listeners[0].FilterChains, "other")
 			scheme := proxyTestScheme(t)
+			objects := []client.Object{proxy, guardPolicy("kind: guard\n"), &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "keys", Namespace: "default"}, Data: map[string][]byte{"a": []byte("value")},
+			}}
+			if tc.identity != "" {
+				objects = append(objects, &corev1.ServiceAccount{
+					ObjectMeta: metav1.ObjectMeta{Name: tc.identity, Namespace: "default"},
+				})
+			}
 			cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).
-				WithObjects(proxy, guardPolicy("kind: guard\n"), &corev1.Secret{
-					ObjectMeta: metav1.ObjectMeta{Name: "keys", Namespace: "default"}, Data: map[string][]byte{"a": []byte("value")},
-				}).Build()
+				WithObjects(objects...).Build()
 			r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 			key := client.ObjectKeyFromObject(proxy)
 			if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {
@@ -478,8 +486,13 @@ func TestReconcileProxy_TokenRevisions(t *testing.T) {
 				tc.setup(proxy)
 			}
 			scheme := proxyTestScheme(t)
+			// Add SAs for all identities the cases exercise so the SA
+			// resolution step in resolveReferences does not block publication.
 			cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).
-				WithObjects(proxy, guardPolicy("kind: guard\n")).Build()
+				WithObjects(proxy, guardPolicy("kind: guard\n"),
+					&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "caller", Namespace: "default"}},
+					&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "default"}},
+				).Build()
 			r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 			key := client.ObjectKeyFromObject(proxy)
 			reconcile := func() (*praxisv1alpha1.Proxy, *appsv1.Deployment) {
@@ -544,7 +557,9 @@ func TestReconcileProxy_TokenAndConfigChangeKeepsOldConfigMapPair(t *testing.T) 
 	})
 	scheme := proxyTestScheme(t)
 	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}, &appsv1.Deployment{}).
-		WithObjects(proxy, guardPolicy("kind: guard\n")).Build()
+		WithObjects(proxy, guardPolicy("kind: guard\n"),
+			&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "caller", Namespace: proxy.Namespace}},
+		).Build()
 	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 	key := client.ObjectKeyFromObject(proxy)
 	reconcile := func() *appsv1.Deployment {
@@ -625,7 +640,9 @@ func TestReconcileProxy_TokenAndConfigChangeKeepsOldConfigMapPair(t *testing.T) 
 func TestReconcileProxy_TokenChangesPreserveRollingStrategy(t *testing.T) {
 	proxy := guardTestProxy()
 	scheme := proxyTestScheme(t)
-	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(proxy).Build()
+	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(proxy,
+		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "caller", Namespace: proxy.Namespace}},
+	).Build()
 	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 	key := client.ObjectKeyFromObject(proxy)
 	reconcile := func() {

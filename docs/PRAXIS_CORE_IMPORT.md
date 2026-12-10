@@ -129,10 +129,20 @@ ctrl.Options{Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
 read the transforms a manager was built with — so it is a contract rather
 than an assertion.
 
-Note also that the RBAC markers now ask for `get`, `list` and `watch` on
-`secrets` cluster-wide, where previously they asked only for `get`. Regenerate
-your role (section 3) and read that grant as privileged: anything holding the
-ServiceAccount token can read every Secret in the cluster.
+The proxy controller also runs a cluster-wide metadata-only watch on
+ServiceAccounts, so that a referenced account appearing or disappearing
+reaches the reconcile loop without an edit to the Proxy. Like the Secret
+watch, it fires no informer that holds typed data; `AddToManager` registers
+the watch and the field index it uses. Your RBAC role must include `get`,
+`list`, and `watch` on `serviceaccounts` — the generated role in
+`config/rbac/role.yaml` includes this. Regenerate your role (section 3) to
+pick it up.
+
+Both watches are unscoped (cluster-wide) and bounded only by the field
+indexes that look up which Proxy objects reference the changed resource.
+The role includes `get`, `list`, and `watch` on both `secrets` and
+`serviceaccounts` — read both grants as privileged, since they give
+broad read access to those types cluster-wide.
 
 ## What is not covered
 

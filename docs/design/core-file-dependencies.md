@@ -2,8 +2,8 @@
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| M1 | Same-namespace file references and Policy documents | Resolution, mounting and Policy-document publication implemented; metadata watches (1F), remaining guide coverage/validation (1G) and e2e verification remain open. The existing file-dependency guide is published. |
-| M2 | Proxy-owned service account token projections | Tasks 2A-1–2A-3 implemented and reviewed; 2A-3 committed as `af8dd75`. Account resolution waits for the M1 metadata-watch foundation. Token references, failure-path withdrawal and runtime token verification remain open. |
+| M1 | Same-namespace file references and Policy documents | Resolution, mounting and Policy-document publication implemented. Secret metadata/TLS watches landed in #146; cache/importer safety (1F-i), general source routing with integration coverage (1F-ii), remaining guide coverage/validation (1G) and e2e verification remain open. |
+| M2 | Proxy-owned service account token projections | Tasks 2A-1–2A-3 implemented and reviewed; 2A-3 merged in #149 (`389e01e`). Account resolution (2A-4) is implemented locally using #146's watch pattern; checkpoint A remains open. Nine consolidated tasks remain for references, withdrawal, runtime proof and operator guidance. |
 | M3 | Cross-namespace Secret/ConfigMap delivery | Proposed; no detailed plan yet. |
 
 The current implementation supports cross-namespace Policies without file

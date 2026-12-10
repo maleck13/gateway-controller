@@ -38,6 +38,11 @@ const IndexProgrammedBy = ".status.programmedBy"
 // event maps to its proxies without scanning every proxy.
 const IndexTLSSecretRef = ".spec.listeners.tls.certificateRef"
 
+// IndexServiceAccountRef indexes Proxy objects by the "namespace/name" key of
+// the ServiceAccount their spec explicitly selects. The proxy controller lists
+// against it to find same-namespace consumers of a changed ServiceAccount.
+const IndexServiceAccountRef = ".spec.serviceAccountName"
+
 type PolicyReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
@@ -205,6 +210,9 @@ func SetupIndexes(ctx context.Context, indexer client.FieldIndexer) error {
 	if err := indexer.IndexField(ctx, &praxisv1alpha1.Proxy{}, IndexTLSSecretRef, extractTLSSecretRefs); err != nil {
 		return fmt.Errorf("index proxy tls secret refs: %w", err)
 	}
+	if err := indexer.IndexField(ctx, &praxisv1alpha1.Proxy{}, IndexServiceAccountRef, extractServiceAccountRef); err != nil {
+		return fmt.Errorf("index proxy service account refs: %w", err)
+	}
 	if err := indexer.IndexField(ctx, &praxisv1alpha1.Policy{}, IndexProgrammedBy, extractProgrammedBy); err != nil {
 		return fmt.Errorf("index policy programmedBy: %w", err)
 	}
@@ -246,6 +254,21 @@ func extractTLSSecretRefs(obj client.Object) []string {
 		}
 	}
 	return refs
+}
+
+// extractServiceAccountRef returns the "namespace/name" key of the
+// ServiceAccount a proxy's spec explicitly selects, or nil when no
+// ServiceAccount is set. The key is namespaced by the proxy so the index
+// scopes fan-out to same-namespace proxies only.
+func extractServiceAccountRef(obj client.Object) []string {
+	proxy, ok := obj.(*praxisv1alpha1.Proxy)
+	if !ok || proxy.Spec.ServiceAccountName == "" {
+		return nil
+	}
+	return []string{types.NamespacedName{
+		Namespace: proxy.Namespace,
+		Name:      proxy.Spec.ServiceAccountName,
+	}.String()}
 }
 
 func extractProgrammedBy(obj client.Object) []string {

@@ -1,10 +1,28 @@
 # M1 Steel Thread — Implementation Plan
 
 > **For agentic workers:** Use applicable agent-skills for implementation,
-> testing and review, and follow the repository's required Go-agent workflow.
+> testing and review, load `.agents/skills/gateway-controller-craft/SKILL.md`,
+> and follow the repository's required Go-agent workflow.
 > Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Resolve same-namespace `praxis://files/...` references on inline filters and Policies into deterministic per-chain paths, mount the backing Secrets/ConfigMaps read-only, publish+mount rendered Policy documents, and report `ResolvedRefs` — with metadata watches and direct reads that re-resolve late sources.
+
+## User capabilities by implementation stage
+
+Each row describes the outcome once that stage's implementation and required
+checks are complete. The status column distinguishes current code from evidence
+still required; publication and mounting do not prove that a runtime reads a file.
+
+| Stage | What a Core API user can do | Current status and limits |
+| --- | --- | --- |
+| 1A–1C — API and layout foundation | Submit file declarations using the validated Core API fields. | Implemented foundation; usable file delivery starts at 1D. Parsing and layout planning alone do not publish mounts. |
+| 1D — Inline file references | Declare same-namespace Secret/ConfigMap dependencies on an inline filter, use `praxis://files/<alias>` in its configuration and receive read-only mounts with missing-source/key status. | Implemented. Remaining runtime checks are open; successful mounting does not establish filter consumption. |
+| 1E-i / 1E-ii — Policy documents and files | Reference a Policy whose document is published and mounted; use aliases for files in the Policy's namespace when the consuming Proxy is in that namespace. | Implemented. Cross-namespace Policies declaring source files remain blocked until M3. The Policy file-reference runtime spec remains skipped. |
+| 1F-i — Metadata cache and importer safety | Embed Core in another manager while ConfigMap publication reads remain uncached and ownership watches retain metadata only, including without `ClientOptions()`. | Pending. #146 already supplies the Secret metadata/TLS watch foundation; ConfigMap conversion and importer regression coverage remain. |
+| 1F-ii — Dependency event routing | Create, update, delete or recreate referenced sources and have affected inline/Policy consumers re-resolve without editing their Proxy or Policy. | Pending. Includes real-event recovery tests and proof that source label/annotation changes cause no rollout. Data updates do not themselves imply a rollout or runtime reload. |
+| 1G / 1H — Operator guidance and runtime closeout | Follow verified examples and check the demonstrated update/rollout behaviour on a real cluster. | Guide completion and runtime evidence remain open. All outstanding M1 acceptance checks, including actual file-consumption evidence, must be resolved before declaring M1 complete. |
+
+## Implementation context
 
 **Architecture:** Additive API fields (`files`). Pure URI/path/projection functions in a new `filerefs.go`. `renderFilterEntry` rewrites URI string values and emits a per-chain projection plan carried on `renderedConfig`; reconcile threads the plan into `buildVolumes`. Rendered Policy documents are published to a ConfigMap and mounted. Because filter config already hot-reloads in place (`computeStartupRevision` excludes `FilterChains`), the config ConfigMap is **keyed on the mount layout** so a mount-changing edit gets a fresh ConfigMap + rollout instead of poisoning old pods mid-rollout; mount-compatible edits still hot-reload. Metadata-only Secret/ConfigMap informers map source events through reference indexes to consuming Proxies. Contents are read directly; user-owned sources are not labelled or modified.
 
@@ -12,13 +30,17 @@
 
 **Spec:** [docs/design/core-file-dependencies.md](../design/core-file-dependencies.md), [docs/design/example-mappings.md](../design/example-mappings.md). Breakdown: [core-file-references-plan.md](core-file-references-plan.md).
 
-**Status audit (2026-12-09):** The 1A–1E controller implementation is committed
-in this checkout; remaining Policy runtime checks are still open. Task 1F is
-not implemented here. PR [#146](https://github.com/praxis-proxy/gateway-controller/pull/146)
-overlaps its Secret foundation but remains draft, so it earns no completion
-checkbox in this plan. The next independent slice is 1F-i-a. A file-dependency
-guide already exists; Task 1G records its remaining coverage and link work.
-Task 1H's skipped/unverified runtime cases remain open.
+**Status audit (2026-12-10):** The 1A–1E controller implementation is committed
+in this checkout; remaining Policy runtime checks are still open. PR
+[#146](https://github.com/praxis-proxy/gateway-controller/pull/146) is merged
+as `e3ef03f` and supplies the Secret metadata/TLS watch foundation, cache
+stripping, RBAC, tests and import documentation. General file-source routing
+and ConfigMap metadata caching remain open. Task 1F now has two implementation
+handoffs: 1F-i for cache/importer safety and 1F-ii for routing with integration
+coverage. M2 Task 2A-4 is implemented locally using the merged watch pattern;
+its checkpoint A remains open before token-reference work begins.
+The existing guide's remaining work is tracked in 1G; 1H's skipped/unverified
+runtime cases remain open. No test suites were rerun for this consolidation.
 
 ## Global Constraints
 
@@ -482,23 +504,16 @@ namespaced lister or indexed query does not shrink the underlying cache.
 Metadata-only caching reduces retained contents, not API authority: standard
 Secret list/watch permissions also authorise fetching complete Secret objects.
 
-### 1F-i — Share metadata-only source and owned-ConfigMap watches
+### 1F-i — Metadata cache and importer safety
 
-**External overlap (checked 2026-12-09):** PR
-[#146](https://github.com/praxis-proxy/gateway-controller/pull/146), published
-head `3275ce7`, is draft and absent from this checkout. Its published patch
-adds a Secret metadata watch, get/list/watch RBAC, and TLS-specific indexes,
-mapping and tests. It does not provide general file-source/Policy fan-out,
-ConfigMap metadata wiring or importer-safe owned-ConfigMap reads. Its description
-also advertises metadata stripping and a fourth envtest that are absent from
-that published patch. Recheck the merged code before crediting either claim.
+Consolidates former 1F-i-a and the remaining verification from 1F-i-b. The
+Secret foundation is already merged in #146 (`e3ef03f`); do not implement it
+again. The merged code contains `WatchesMetadata`, `IndexTLSSecretRef`,
+`stripSecretMetadata`, the real-cache annotation test and updated Secret access
+guidance in `docs/PRAXIS_CORE_IMPORT.md`. TLS-specific coverage does not complete
+general file-source or Policy routing.
 
-Implement the two slices below separately. The ConfigMap slice can proceed
-without duplicating the Secret work in #146.
-
-#### 1F-i-a — ConfigMap metadata cache and uncached owned-output reads
-
-**Dependencies:** implemented M1 publication; no dependency on #146.
+**Dependencies:** implemented M1 publication and merged #146.
 **Implementation/test files:** `pkg/controller/praxis/manager_options.go`,
 `manager_options_test.go`, `proxy_controller.go`, `proxy_controller_test.go`,
 `test/integration/proxy_cache_scoping_test.go`. Update the public access contract
@@ -522,38 +537,33 @@ in `docs/PRAXIS_CORE_IMPORT.md` in the same change.
   ownership-event recovery and unlabelled-source reads. Prove the informer
   retains metadata only and that publication starts no typed ConfigMap informer;
   the observation itself must not request/create one. Verify annotation
-  stripping. Update the import guide's ConfigMap access description without
-  prematurely claiming the future Secret permissions/watch are implemented.
-
-**Verify:** `go test -race -count=1 ./pkg/controller/praxis`;
-`make test-integration`; `make manifests`; `make lint`; `make tidy`;
-`go mod tidy -diff`.
-
-#### 1F-i-b — Reuse the Secret metadata foundation
-
-**Dependencies:** 1F-i-a and the merged #146 implementation. Do not recreate
-that PR's watch/index/RBAC work while it is still being developed separately.
-Inspect its actual merged files and tests before making changes.
-
+  stripping. Update the import guide's ConfigMap access description in the same
+  change, preserving its now-implemented Secret access contract.
 - [ ] Retain one metadata-only Secret informer, TLS event mapping and regression
   tests, get/list/watch-only Secret RBAC, direct `APIReader` content reads and
   `DisableFor`. Verify annotations/managed fields cannot retain Secret content;
-  add the cache transform and real-cache test if absent from the merged PR.
+  reuse or generalise the existing transform and real-cache regression.
   Do not count TLS-only indexing as file-reference or Policy event coverage.
-- [ ] Update `docs/PRAXIS_CORE_IMPORT.md` to describe the implemented Secret
-  get/list/watch permissions, metadata-only informer and importer-independent
-  `APIReader` content reads. Check manager comments and operator RBAC/upgrade
-  guidance against the same code. Close this slice only after verifying the
-  merged foundation; all boxes remain open in the current checkout.
+- [ ] Check `docs/PRAXIS_CORE_IMPORT.md`, manager comments, operator RBAC/upgrade
+  guidance and the canonical repository skill against the merged code. Preserve
+  the documented Secret get/list/watch permissions, metadata-only informer,
+  importer-independent `APIReader` reads and importer cache-transform contract;
+  correct stale get-only/no-Secret-watch statements in the repository skill.
 
-**Verify:** focused controller race tests; `make test-integration`;
-`make manifests`; `make lint`; `make tidy`; `go mod tidy -diff`.
+**Verify:** `go test -race -count=1 ./pkg/controller/praxis`; `make test-unit`;
+`make test-integration`; `make manifests`; `make lint`; `make tidy`;
+`go mod tidy -diff`.
 
-### 1F-ii — Index references and map source events
+### 1F-ii — Source-event routing and integration coverage
 
-**Dependencies:** 1F-i-a and 1F-i-b. **Files:** new
+Consolidates former 1F-ii and 1F-iii. Routing and its real-watch proof are one
+handoff; all former integration acceptance checks remain required.
+
+**Dependencies:** 1F-i. **Files:** new
 `pkg/controller/praxis/file_source_watches.go`, `file_source_watches_test.go`,
-`policy_controller.go`, `proxy_controller.go`.
+`policy_controller.go`, `proxy_controller.go`,
+`test/integration/proxy_file_source_watches_test.go` and the existing
+`test/integration/proxy_cache_scoping_test.go` where extension is needed.
 
 - [ ] Index inline Proxy files and Policy.spec.files by kind and namespace/name,
   even when the source is absent or rendering fails. Install indexes through
@@ -563,19 +573,11 @@ Inspect its actual merged files and tests before making changes.
   Deduplicate; unchanged events and unrelated sources enqueue no consumers.
   Preserve status-only Proxy/Policy update filtering. Extend the existing
   Secret-watch routing from #146 to include these consumers while retaining
-  TLS consumers; share the ConfigMap metadata informer established in 1F-i-a.
+  TLS consumers; share the ConfigMap metadata informer established in 1F-i.
 - [ ] Handle PartialObjectMetadata without concrete Secret/ConfigMap casts.
   Data-only updates change resourceVersion and must pass the predicate;
   generation-only filtering misses them. Retain unresolved-source retry as
   fallback; no label discovery loop is required.
-
-**Verify:** `go test -race ./pkg/controller/praxis`.
-
-### 1F-iii — Verify discovery and cache boundaries with envtest
-
-**Dependencies:** 1F-ii. **Files:** new
-`test/integration/proxy_file_source_watches_test.go`,
-`test/integration/proxy_cache_scoping_test.go`.
 
 - [ ] Later-created sources resolve without Proxy/Policy edits. Data updates,
   key removal, deletion and recreation refresh affected status. Cover inline
@@ -590,13 +592,18 @@ Inspect its actual merged files and tests before making changes.
   Assert that publication succeeds and no typed/full-object ConfigMap informer
   is started, while the metadata-only ConfigMap ownership watch still delivers
   events. Observe informer creation without requesting a typed informer from
-  the test itself. Reuse the 1F-i-a regression rather than duplicate its fixture;
+  the test itself. Reuse the 1F-i regression rather than duplicate its fixture;
   extend it here only for the additional source/Policy event paths.
-- [ ] Metadata-only source edits cause no rollout. Assert no Secret contents in
-  generated configuration/status/events/logs. These tests do not establish
-  runtime file reload; retain the existing M1 runtime checks.
+- [ ] Label-only and annotation-only source edits reach reconciliation but leave
+  desired/startup/layout identities and the Pod template unchanged. Prove the
+  real watch delivered the event so a missing watch cannot make the test pass;
+  assert no unnecessary Deployment updates at the client boundary where
+  instrumented. Runtime no-rollout checks also retain Pod UIDs. Assert no Secret
+  contents in generated configuration/status/events/logs. These tests do not
+  establish runtime file reload; retain the existing M1 runtime checks.
 
-**Verify:** `make test-integration`; `make test-unit`.
+**Verify:** `go test -race ./pkg/controller/praxis`; `make test-unit`;
+`make test-integration`; `make lint`; `make tidy`; `go mod tidy -diff`.
 
 Reference: [controller-runtime v0.25.3 metadata watches](https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.3/pkg/builder#TypedBuilder.WatchesMetadata).
 

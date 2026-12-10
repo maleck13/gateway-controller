@@ -27,7 +27,8 @@ import (
 // proxy controller's metadata-only watch, which holds no Data, and
 // DisableFor keeps typed reads off the cache entirely. Metadata alone
 // is not safe to cache unfiltered, so the Secret entry below strips
-// annotations (see stripSecretMetadata).
+// annotations (see stripSecretMetadata). The ServiceAccount watch also
+// retains only metadata; it strips managed fields but keeps annotations.
 //
 // Direct reads are apiserver load: a few GETs per reconcile, one
 // per Secret, and a 30s poll per unresolved reference. Pre-label
@@ -49,10 +50,11 @@ func CacheOptions() cache.Options {
 	})
 	return cache.Options{
 		ByObject: map[client.Object]cache.ByObject{
-			&corev1.ConfigMap{}:  {Label: managedBy},
-			&appsv1.Deployment{}: {Label: managedBy},
-			&corev1.Service{}:    {Label: managedBy},
-			&corev1.Secret{}:     {Transform: stripSecretMetadata},
+			&corev1.ConfigMap{}:      {Label: managedBy},
+			&appsv1.Deployment{}:     {Label: managedBy},
+			&corev1.Service{}:        {Label: managedBy},
+			&corev1.Secret{}:         {Transform: stripSecretMetadata},
+			&corev1.ServiceAccount{}: {Transform: stripManagedFields},
 		},
 	}
 }
@@ -85,6 +87,7 @@ func ClientOptions() client.Options {
 		Cache: &client.CacheOptions{
 			DisableFor: []client.Object{
 				&corev1.Secret{},
+				&corev1.ServiceAccount{},
 				&corev1.ConfigMap{},
 				&appsv1.Deployment{},
 				&corev1.Service{},

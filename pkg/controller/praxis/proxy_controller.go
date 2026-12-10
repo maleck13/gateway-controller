@@ -65,12 +65,10 @@ type ProxyReconciler struct {
 	client.Client
 
 	// APIReader reads straight from the API server, bypassing the manager
-	// cache. Referenced Secrets are read through it because this controller
-	// requests only get on Secrets: under a manager that serves Secret reads
-	// from a cache, controller-runtime starts an informer whose list/watch
-	// the RBAC denies. Reading directly keeps the controller correct inside
-	// a downstream manager it does not configure, so ClientOptions becomes
-	// an optimisation rather than a correctness requirement.
+	// cache. Referenced Secrets, ConfigMaps and ServiceAccounts are read
+	// through it so lookups do not start typed informers or depend on cache
+	// scoping. This also works in downstream managers that do not use the
+	// ClientOptions supplied by this package.
 	APIReader client.Reader
 
 	Scheme *runtime.Scheme
@@ -98,6 +96,7 @@ func (r *ProxyReconciler) recorder() *metricsRecorder {
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=praxis.io,resources=policies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=praxis.io,resources=policies/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch
 
 // Reconcile records the operator-facing outcome of the
 // reconciliation around the work itself, so every exit path is
@@ -212,9 +211,8 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	// mounts and projects are resolved here. An unresolved reference
 	// is reported in status rather than published as a pod that can
 	// never start: the Deployment would block on a missing Secret
-	// volume or env key. Referenced Secrets and user-owned ConfigMaps
-	// are not owned by the proxy, so their creation cannot trigger a
-	// reconcile; the unresolved path requeues to poll for them.
+	// volume or env key. Some referenced sources are not watched, so the
+	// unresolved path also requeues to poll for them.
 	// Render-time unresolved references (a cross-namespace Policy declaring
 	// files, which needs an M2 copy) join the missing-object references the
 	// resolver finds, so both surface in one ResolvedRefs=false message.
@@ -603,6 +601,26 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 			}
 		}
 	}
+
+	// If an explicit ServiceAccount is selected, verify it exists. The
+	// SA watch is metadata-only, so reads go
+	// through APIReader rather than the manager cache. A missing account
+	// blocks publication but does not delete the account; creation of the
+	// account cannot trigger a reconcile without the metadata watch.
+	if proxy.Spec.ServiceAccountName != "" {
+		sa := &corev1.ServiceAccount{}
+		err := r.APIReader.Get(ctx, client.ObjectKey{
+			Namespace: proxy.Namespace,
+			Name:      proxy.Spec.ServiceAccountName,
+		}, sa)
+		switch {
+		case apierrors.IsNotFound(err):
+			unresolved = append(unresolved, fmt.Sprintf("serviceAccount %q not found", proxy.Spec.ServiceAccountName))
+		case err != nil:
+			unresolved = append(unresolved, fmt.Sprintf("get serviceAccount %q: %v", proxy.Spec.ServiceAccountName, err))
+		}
+	}
+
 	return unresolved
 }
 
@@ -1473,6 +1491,10 @@ func (r *ProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// describes the referenced set; IndexTLSSecretRef bounds the
 		// fan-out.
 		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mapSecretToProxies)).
+		// Same rationale for ServiceAccounts: the watch retains only metadata;
+		// IndexServiceAccountRef bounds
+		// the fan-out to proxies that reference the changed account.
+		WatchesMetadata(&corev1.ServiceAccount{}, handler.EnqueueRequestsFromMapFunc(r.mapServiceAccountToProxies)).
 		Complete(r)
 }
 
@@ -1484,6 +1506,28 @@ func (r *ProxyReconciler) mapSecretToProxies(ctx context.Context, obj client.Obj
 	var proxies praxisv1alpha1.ProxyList
 	if err := r.List(ctx, &proxies, client.MatchingFields{IndexTLSSecretRef: secretKey}); err != nil {
 		log.FromContext(ctx).Error(err, "list proxies referencing tls secret", "secret", secretKey)
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(proxies.Items))
+	for i := range proxies.Items {
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{
+				Namespace: proxies.Items[i].Namespace,
+				Name:      proxies.Items[i].Name,
+			},
+		})
+	}
+	return requests
+}
+
+// mapServiceAccountToProxies returns the proxies whose spec explicitly
+// selects the ServiceAccount the event carries. The index key is
+// "namespace/name", so only same-namespace proxies are returned.
+func (r *ProxyReconciler) mapServiceAccountToProxies(ctx context.Context, obj client.Object) []reconcile.Request {
+	saKey := client.ObjectKeyFromObject(obj).String()
+	var proxies praxisv1alpha1.ProxyList
+	if err := r.List(ctx, &proxies, client.MatchingFields{IndexServiceAccountRef: saKey}); err != nil {
+		log.FromContext(ctx).Error(err, "list proxies referencing service account", "serviceAccount", saKey)
 		return nil
 	}
 	requests := make([]reconcile.Request, 0, len(proxies.Items))
