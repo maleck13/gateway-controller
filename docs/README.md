@@ -12,7 +12,7 @@ Service the Praxis gateway runtime needs.
 | [API reference](api-reference.md) | Proxy and Policy fields, defaults, constraints; the admission-vs-controller validation split; immutability rules; generated resources. |
 | [Status reference](status-reference.md) | Every condition type and reason the controllers write, the status fields, and what status deliberately does not claim. |
 | [Operations](operations.md) | The reload/rollout/scale matrix, rollback semantics, unresolved-reference polling, RBAC footprint, security posture, known limitations. |
-| [File dependencies guide](guides/file-dependencies.md) | Secret/ConfigMap examples and ServiceAccount token declarations, inline/Policy aliases, status and current limits. |
+| [File dependencies guide](guides/file-dependencies.md) | ConfigMap walkthrough with HTTP results, ServiceAccount token references, and a TLS client-certificate reference. |
 | [Listener TLS guide](guides/listener-tls.md) | Referencing a certificate Secret on a listener, and what happens on rotation: the update path, the propagation delay, and why no pods roll. |
 
 ## Other documentation

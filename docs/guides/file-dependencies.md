@@ -1,125 +1,146 @@
 # File dependencies for filters and Policies
 
-Declare files from Kubernetes Secrets, ConfigMaps or the Proxy's named
-ServiceAccount token projections and refer to them with `praxis://files/<name>`.
-The controller resolves the paths and mounts the files read-only; you do not
-edit the generated Deployment.
+Use `praxis://files/<name>` to give a filter or Policy access to a Kubernetes
+ConfigMap, Secret or named ServiceAccount token. You declare the file and its
+local alias; the controller mounts it read-only and supplies its path.
 
-Start with a running Proxy and a runtime that supports the filter configuration
-you want to use. See [Getting started](../getting-started.md) if you need to
-create one.
+## Quickstart: allow or block requests with a ConfigMap
 
-These examples use namespace `default` and a filter chain named `inference`.
-Commands assume your Proxy is named `my-proxy` and its manifest is `proxy.yaml`;
-substitute your own names. Add the fragments to that manifest, keeping its
-image, listeners and remaining filters. After editing it, apply the changes:
+This example puts one setting in a ConfigMap and reads it from a Policy:
+`allow_requests: true` allows a fixed HTTP response, and `false` blocks it.
+You need a Kubernetes cluster with the controller installed, `kubectl` and
+`curl`. See [Getting started](../getting-started.md) for cluster setup.
 
-```bash
-kubectl apply -f proxy.yaml
-```
+The example uses a dedicated `file-demo` namespace and a pinned Praxis image
+that includes the Policy Engine. It needs no upstream server or certificates.
 
-Use [Check the configuration](#check-the-configuration) after each example.
+### 1. Create the configuration
 
-## Inline filter: upstream client certificate
-
-Use the native
-[`load_balancer` filter](https://github.com/praxis-proxy/praxis/blob/main/docs/filters/http/traffic_management/load_balancer.md)
-with a client certificate and private key accepted by your upstream. Create the
-Secret from your local PEM files:
-
-```bash
-kubectl -n default create secret tls upstream-client \
-  --cert=./client.crt --key=./client.key
-```
-
-Add this entry under the chain's `spec.filterChains[].filters`:
-
-```yaml
-- name: backend
-  inlineFilter:
-    type: load_balancer
-    files:
-      - name: client-cert
-        secretRef:
-          name: upstream-client
-          key: tls.crt
-      - name: client-key
-        secretRef:
-          name: upstream-client
-          key: tls.key
-    config:
-      clusters:
-        - name: backend
-          endpoints: ["api.example.com:443"]
-          tls:
-            sni: api.example.com
-            verify: true
-            client_cert:
-              cert_path: "praxis://files/client-cert"
-              key_path: "praxis://files/client-key"
-```
-
-Replace `api.example.com` with your upstream hostname and keep a preceding
-router that selects cluster `backend`. `client-cert` and `client-key` are
-reference names; `upstream-client` and its keys identify the source. Both files
-share one read-only Secret projection, and their contents remain unchanged.
-
-## Referenced Policy: attribute file
-
-The Policy example uses the policy engine's
-[`global.attribute_files` support](https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/attributes.md)
-to load static data for policy rules. Save this as `policy-files.yaml`:
+Save this as `file-demo.yaml`:
 
 ```yaml
 apiVersion: v1
+kind: Namespace
+metadata:
+  name: file-demo
+---
+apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: policy-attributes
-  namespace: default
+  name: request-settings
+  namespace: file-demo
 data:
-  attributes.yaml: |
+  settings.yaml: |
     data:
-      org:
-        default_region: eu
+      demo:
+        allow_requests: true
 ---
 apiVersion: praxis.io/v1alpha1
 kind: Policy
 metadata:
-  name: gateway-policy
-  namespace: default
+  name: file-demo
+  namespace: file-demo
 spec:
   files:
-    - name: attributes
+    - name: settings
       configMapRef:
-        name: policy-attributes
-        key: attributes.yaml
+        name: request-settings
+        key: settings.yaml
   document: |
     engine_settings:
       dispatch: policy
     global:
       attribute_files:
-        - "praxis://files/attributes"
+        - "praxis://files/settings"
+      authorization:
+        pre_invocation:
+          - "require(data.demo.allow_requests == true)"
+---
+apiVersion: praxis.io/v1alpha1
+kind: Proxy
+metadata:
+  name: file-demo
+  namespace: file-demo
+spec:
+  image: ghcr.io/praxis-proxy/praxis@sha256:02a5e7f8b7999516e5311cb80deb40b43dd30ef98e0a1a8c92d6d6fdd15ace2b
+  listeners:
+    - name: http
+      port: 8080
+      filterChains: [demo]
+  filterChains:
+    - name: demo
+      filters:
+        - name: file-policy
+          ref:
+            group: praxis.io
+            kind: Policy
+            name: file-demo
+        - name: response
+          inlineFilter:
+            type: static_response
+            config:
+              status: 200
+              body: "Allowed by the file-backed policy"
 ```
+
+`settings` is the Policy's local alias. `request-settings` is the ConfigMap,
+and `settings.yaml` is the key containing the file. The Policy Engine loads
+that file through
+[`global.attribute_files`](https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/attributes.md)
+and checks its value on each request.
+
+Apply the manifest and wait for the Proxy:
 
 ```bash
-kubectl apply -f policy-files.yaml
+kubectl apply -f file-demo.yaml
+kubectl -n file-demo wait --for=condition=Ready proxies.praxis.io/file-demo --timeout=120s
 ```
 
-Add the Policy reference under the Proxy chain's `filters`:
+### 2. Send a request
 
-```yaml
-- name: gateway-policy
-  ref:
-    group: praxis.io
-    kind: Policy
-    name: gateway-policy
+In one terminal, forward a local port to the Proxy:
+
+```bash
+kubectl -n file-demo port-forward service/file-demo 18080:8080
 ```
 
-Add your authentication and authorization rules to `spec.document` as needed;
-this example only loads the attribute file. Declare dependencies on the Policy
-itself, not on the referencing filter entry. The controller publishes the
-document, sets the native policy filter's `config_path`, and resolves its file
-references for each consuming chain. The stored Policy retains its URIs.
+Leave that command running. In another terminal:
+
+```bash
+curl -i http://localhost:18080/
+```
+
+Expect HTTP 200 and the body `Allowed by the file-backed policy`.
+
+### 3. Change the file and check the result
+
+In `file-demo.yaml`, change the ConfigMap's `allow_requests` value to `false`
+and apply it again:
+
+```bash
+kubectl apply -f file-demo.yaml
+```
+
+The Policy Engine reads this attribute file at startup. Recreate the demo Pod
+to load the changed setting:
+
+```bash
+kubectl -n file-demo delete pod -l app.kubernetes.io/instance=file-demo
+kubectl -n file-demo rollout status deployment/file-demo --timeout=120s
+```
+
+Stop the old port-forward command with Ctrl-C and run it again. Repeat the
+`curl` request: expect HTTP 403. The response changed because the Policy read
+the changed file.
+
+Set `allow_requests` back to `true`, apply the manifest and repeat the Pod
+replacement and port-forward steps to restore HTTP 200.
+
+The remaining examples add references to an existing Proxy. You can edit the
+Proxy section of `file-demo.yaml` or use your own Proxy, substituting its
+namespace, name and filter chain. Keep its other required configuration and
+apply the edited manifest. Use
+[Check the configuration](#check-the-configuration) after making changes.
 
 ## ServiceAccount tokens
 
@@ -141,7 +162,7 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: praxis-caller
-  namespace: default
+  namespace: file-demo
 ```
 
 ```bash
@@ -218,7 +239,7 @@ Reference the Policy from the Proxy's chain as usual:
   ref:
     group: praxis.io
     kind: Policy
-    name: gateway-policy
+    name: file-demo
     # Set namespace if the Policy is outside the Proxy's namespace.
 ```
 
@@ -257,12 +278,58 @@ template drops the named projection and starts a normal rollout. If another
 configuration error blocks publication, the previous Deployment can retain the
 projection. Do not rely on declaration removal to stop access.
 
+## Reference: upstream client certificates
+
+Use the native
+[`load_balancer` filter](https://github.com/praxis-proxy/praxis/blob/main/docs/filters/http/traffic_management/load_balancer.md)
+with a client certificate and private key accepted by your upstream. This
+reference assumes an existing router and upstream configuration. Replace the
+demo's terminal `static_response` filter when building that pipeline. Create
+the Secret from your local PEM files:
+
+```bash
+kubectl -n file-demo create secret tls upstream-client \
+  --cert=./client.crt --key=./client.key
+```
+
+Add this entry under the chain's `spec.filterChains[].filters`:
+
+```yaml
+- name: backend
+  inlineFilter:
+    type: load_balancer
+    files:
+      - name: client-cert
+        secretRef:
+          name: upstream-client
+          key: tls.crt
+      - name: client-key
+        secretRef:
+          name: upstream-client
+          key: tls.key
+    config:
+      clusters:
+        - name: backend
+          endpoints: ["api.example.com:443"]
+          tls:
+            sni: api.example.com
+            verify: true
+            client_cert:
+              cert_path: "praxis://files/client-cert"
+              key_path: "praxis://files/client-key"
+```
+
+Replace `api.example.com` with your upstream hostname and keep a preceding
+router that selects cluster `backend`. `client-cert` and `client-key` are
+reference names; `upstream-client` and its keys identify the source. Both files
+share one read-only Secret projection, and their contents remain unchanged.
+
 ## Check the configuration
 
 After applying your Proxy manifest, inspect its conditions:
 
 ```bash
-kubectl -n default get proxies.praxis.io my-proxy -o yaml
+kubectl -n file-demo get proxies.praxis.io file-demo -o yaml
 ```
 
 For the current `metadata.generation`, expect `Accepted=True`,
@@ -275,8 +342,8 @@ traffic. A missing token declaration can leave `Programmed=True` alongside
 For token references, also inspect the Deployment:
 
 ```bash
-kubectl -n default get deployment my-proxy -o yaml
-kubectl -n default rollout status deployment/my-proxy --timeout=120s
+kubectl -n file-demo get deployment file-demo -o yaml
+kubectl -n file-demo rollout status deployment/file-demo --timeout=120s
 ```
 
 Check that `spec.template.spec.serviceAccountName` is `praxis-caller`, that the
@@ -328,3 +395,11 @@ reference values are published byte-for-byte after validation.
 
 See the [file dependency design](../design/core-file-dependencies.md) for mount
 layout and rollout details.
+
+## Clean up the demo
+
+When you have finished with the demo, remove its namespace and resources:
+
+```bash
+kubectl delete namespace file-demo
+```
