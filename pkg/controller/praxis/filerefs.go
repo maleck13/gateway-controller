@@ -174,6 +174,8 @@ func planProjections(chain, namespace string, refs []praxisv1alpha1.FileReferenc
 		case ref.ConfigMapRef != nil:
 			kind = sourceKindConfigMap
 			sourceRef = ref.ConfigMapRef
+		case ref.ServiceAccountTokenRef != nil:
+			continue
 		default:
 			return nil, fmt.Errorf("file reference %q sets neither secretRef nor configMapRef", ref.Name)
 		}

@@ -143,6 +143,37 @@ func TestServiceAccountWatchWithDefaultClient(t *testing.T) {
 	drainReads()
 	before := &appsv1.Deployment{}
 	assertions.Expect(c.Get(ctx, client.ObjectKeyFromObject(proxy), before)).To(Succeed())
+	assertions.Expect(before.Spec.Template.Spec.ServiceAccountName).To(Equal("worker"))
+	assertions.Expect(before.Spec.Template.Spec.AutomountServiceAccountToken).To(BeNil())
+	var tokenVolume *corev1.Volume
+	for i := range before.Spec.Template.Spec.Volumes {
+		volume := &before.Spec.Template.Spec.Volumes[i]
+		if volume.Projected != nil && len(volume.Projected.Sources) == 1 &&
+			volume.Projected.Sources[0].ServiceAccountToken != nil {
+			assertions.Expect(tokenVolume).To(BeNil(), "only the declared token volume is expected")
+			tokenVolume = volume
+		}
+	}
+	assertions.Expect(tokenVolume).NotTo(BeNil())
+	assertions.Expect(tokenVolume.Projected.DefaultMode).NotTo(BeNil())
+	assertions.Expect(*tokenVolume.Projected.DefaultMode).To(Equal(int32(0644)))
+	token := tokenVolume.Projected.Sources[0].ServiceAccountToken
+	assertions.Expect(token.Path).To(Equal("token"))
+	assertions.Expect(token.Audience).To(BeEmpty())
+	assertions.Expect(token.ExpirationSeconds).NotTo(BeNil())
+	assertions.Expect(*token.ExpirationSeconds).To(Equal(int64(3600)))
+	var tokenMount *corev1.VolumeMount
+	for i := range before.Spec.Template.Spec.Containers[0].VolumeMounts {
+		mount := &before.Spec.Template.Spec.Containers[0].VolumeMounts[i]
+		if mount.Name == tokenVolume.Name {
+			tokenMount = mount
+		}
+	}
+	assertions.Expect(tokenMount).NotTo(BeNil())
+	assertions.Expect(tokenMount.MountPath).To(Equal("/var/run/praxis/service-account-tokens/api"))
+	assertions.Expect(tokenMount.ReadOnly).To(BeTrue())
+	assertions.Expect(tokenMount.SubPath).To(BeEmpty())
+	assertions.Expect(tokenMount.SubPathExpr).To(BeEmpty())
 	beforePolicyName := policyDocumentMount(assertions, before)
 	var beforeConfigName string
 	for _, volume := range before.Spec.Template.Spec.Volumes {

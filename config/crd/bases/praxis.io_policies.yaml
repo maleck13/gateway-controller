@@ -57,12 +57,12 @@ spec:
               files:
                 description: |-
                   files declares named file dependencies resolvable in the document as
-                  praxis://files/<name>, backed by same-namespace Secrets or ConfigMaps.
+                  praxis://files/<name>, backed by Secrets, ConfigMaps or Proxy token projections.
                 items:
                   description: |-
                     FileReference declares a named file dependency the controller resolves
-                    from a same-namespace Secret or ConfigMap, addressable in config as
-                    praxis://files/<name>. Exactly one of secretRef or configMapRef must be set.
+                    from a Secret, ConfigMap or Proxy token projection, addressable in config as
+                    praxis://files/<name>. Exactly one source must be set.
                   properties:
                     configMapRef:
                       description: configMapRef selects a same-namespace ConfigMap
@@ -101,12 +101,27 @@ spec:
                       required:
                       - name
                       type: object
+                    serviceAccountTokenRef:
+                      description: serviceAccountTokenRef selects a token projection
+                        declared by the consuming Proxy.
+                      properties:
+                        name:
+                          description: name is the projection declaration name.
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                      required:
+                      - name
+                      type: object
                   required:
                   - name
                   type: object
                   x-kubernetes-validations:
-                  - message: exactly one of secretRef or configMapRef must be set
-                    rule: has(self.secretRef) != has(self.configMapRef)
+                  - message: exactly one of secretRef, configMapRef or serviceAccountTokenRef
+                      must be set
+                    rule: '(has(self.secretRef) ? 1 : 0) + (has(self.configMapRef)
+                      ? 1 : 0) + (has(self.serviceAccountTokenRef) ? 1 : 0) == 1'
                 type: array
                 x-kubernetes-list-map-keys:
                 - name

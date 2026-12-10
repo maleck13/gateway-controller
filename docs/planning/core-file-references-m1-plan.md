@@ -37,8 +37,8 @@ as `e3ef03f` and supplies the Secret metadata/TLS watch foundation, cache
 stripping, RBAC, tests and import documentation. General file-source routing
 and ConfigMap metadata caching remain open. Task 1F now has two implementation
 handoffs: 1F-i for cache/importer safety and 1F-ii for routing with integration
-coverage. M2 Task 2A-4 is implemented locally using the merged watch pattern;
-its checkpoint A remains open before token-reference work begins.
+coverage. M2 account resolution, checkpoint A and inline token aliases (2B-1)
+are implemented; Policy token handling and checkpoint B remain open.
 The existing guide's remaining work is tracked in 1G; 1H's skipped/unverified
 runtime cases remain open. No test suites were rerun for this consolidation.
 

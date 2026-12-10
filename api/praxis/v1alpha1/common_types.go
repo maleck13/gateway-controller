@@ -90,9 +90,9 @@ type LocalReference struct {
 }
 
 // FileReference declares a named file dependency the controller resolves
-// from a same-namespace Secret or ConfigMap, addressable in config as
-// praxis://files/<name>. Exactly one of secretRef or configMapRef must be set.
-// +kubebuilder:validation:XValidation:rule="has(self.secretRef) != has(self.configMapRef)",message="exactly one of secretRef or configMapRef must be set"
+// from a Secret, ConfigMap or Proxy token projection, addressable in config as
+// praxis://files/<name>. Exactly one source must be set.
+// +kubebuilder:validation:XValidation:rule="(has(self.secretRef) ? 1 : 0) + (has(self.configMapRef) ? 1 : 0) + (has(self.serviceAccountTokenRef) ? 1 : 0) == 1",message="exactly one of secretRef, configMapRef or serviceAccountTokenRef must be set"
 type FileReference struct {
 	// name is the local reference name, used in praxis://files/<name> URIs.
 	// Must be a DNS-1123 label; unique within its files list.
@@ -108,6 +108,20 @@ type FileReference struct {
 	// configMapRef selects a same-namespace ConfigMap as the file source.
 	// +optional
 	ConfigMapRef *FileSourceRef `json:"configMapRef,omitempty"`
+
+	// serviceAccountTokenRef selects a token projection declared by the consuming Proxy.
+	// +optional
+	ServiceAccountTokenRef *ServiceAccountTokenReference `json:"serviceAccountTokenRef,omitempty"`
+}
+
+// ServiceAccountTokenReference selects a Proxy-declared token projection.
+type ServiceAccountTokenReference struct {
+	// name is the projection declaration name.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
 }
 
 // FileSourceRef selects a same-namespace Secret or ConfigMap, optionally one key.

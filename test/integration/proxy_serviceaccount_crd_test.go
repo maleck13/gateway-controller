@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"strings"
 
@@ -10,6 +11,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -181,6 +183,136 @@ var _ = Describe("Proxy service account admission", func() {
 			if len(remaining) > 0 {
 				Expect(got.Spec.ServiceAccountTokens[0].Name).To(Equal("last"))
 			}
+		}
+	})
+})
+
+func proxyWithAdmissionFile(ref praxisv1alpha1.FileReference) *praxisv1alpha1.Proxy {
+	proxy := newServiceAccountProxy()
+	proxy.Spec.FilterChains = []praxisv1alpha1.ProxyFilterChain{{
+		Name: "main", Filters: []praxisv1alpha1.FilterEntry{{
+			Name: "filter", InlineFilter: &praxisv1alpha1.InlineFilter{
+				Type: "auth", Files: []praxisv1alpha1.FileReference{ref},
+			},
+		}},
+	}}
+	return proxy
+}
+
+var _ = Describe("token file reference admission", func() {
+	It("enforces exactly one valid source for Proxy and Policy", func(ctx context.Context) {
+		secret := &praxisv1alpha1.FileSourceRef{Name: "s"}
+		configMap := &praxisv1alpha1.FileSourceRef{Name: "c"}
+		token := &praxisv1alpha1.ServiceAccountTokenReference{Name: "api"}
+		cases := []struct {
+			name  string
+			ref   praxisv1alpha1.FileReference
+			valid bool
+		}{
+			{"secret", praxisv1alpha1.FileReference{SecretRef: secret}, true},
+			{"configmap", praxisv1alpha1.FileReference{ConfigMapRef: configMap}, true},
+			{"token", praxisv1alpha1.FileReference{ServiceAccountTokenRef: token}, true},
+			{"none", praxisv1alpha1.FileReference{}, false},
+			{"secret configmap", praxisv1alpha1.FileReference{SecretRef: secret, ConfigMapRef: configMap}, false},
+			{"secret token", praxisv1alpha1.FileReference{SecretRef: secret, ServiceAccountTokenRef: token}, false},
+			{"configmap token", praxisv1alpha1.FileReference{ConfigMapRef: configMap, ServiceAccountTokenRef: token}, false},
+			{"all", praxisv1alpha1.FileReference{
+				SecretRef: secret, ConfigMapRef: configMap, ServiceAccountTokenRef: token,
+			}, false},
+			{"empty token name", praxisv1alpha1.FileReference{
+				ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: ""},
+			}, false},
+			{"invalid token name", praxisv1alpha1.FileReference{
+				ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: "Bad_Name"},
+			}, false},
+			{"long token name", praxisv1alpha1.FileReference{
+				ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: strings.Repeat("a", 64)},
+			}, false},
+			{"max token name", praxisv1alpha1.FileReference{
+				ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: strings.Repeat("a", 63)},
+			}, true},
+		}
+		for _, tc := range cases {
+			tc.ref.Name = "alias"
+			proxy := proxyWithAdmissionFile(tc.ref)
+			policy := documentPolicy()
+			policy.Spec.Files = []praxisv1alpha1.FileReference{tc.ref}
+			for _, obj := range []client.Object{proxy, policy} {
+				err := k8sClient.Create(ctx, obj)
+				if tc.valid {
+					Expect(err).NotTo(HaveOccurred(), "%s %T", tc.name, obj)
+					DeferCleanup(func(ctx context.Context) error { return client.IgnoreNotFound(k8sClient.Delete(ctx, obj)) })
+				} else {
+					Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%s %T: %v", tc.name, obj, err)
+				}
+			}
+		}
+	})
+	It("rejects unknown token overrides in strict mode and prunes them otherwise", func(ctx context.Context) {
+		for _, kind := range []string{"Proxy", "Policy"} {
+			for _, field := range []string{"namespace", "key", "audience", "expirationSeconds", "serviceAccountName"} {
+				for _, strict := range []bool{true, false} {
+					var obj client.Object
+					if kind == "Proxy" {
+						p := proxyWithAdmissionFile(praxisv1alpha1.FileReference{
+							Name: "alias", ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: "api"},
+						})
+						obj = p
+					} else {
+						p := documentPolicy()
+						p.Spec.Files = []praxisv1alpha1.FileReference{{
+							Name: "alias", ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: "api"},
+						}}
+						obj = p
+					}
+					data, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+					Expect(err).NotTo(HaveOccurred())
+					object := &unstructured.Unstructured{Object: data}
+					object.SetGroupVersionKind(praxisv1alpha1.GroupVersion.WithKind(kind))
+					var ref map[string]any
+					spec := data["spec"].(map[string]any)
+					if kind == "Proxy" {
+						chain := spec["filterChains"].([]any)[0].(map[string]any)
+						entry := chain["filters"].([]any)[0].(map[string]any)
+						file := entry["inlineFilter"].(map[string]any)["files"].([]any)[0].(map[string]any)
+						ref = file["serviceAccountTokenRef"].(map[string]any)
+					} else {
+						ref = spec["files"].([]any)[0].(map[string]any)["serviceAccountTokenRef"].(map[string]any)
+					}
+					ref[field] = "override"
+					if strict {
+						err = k8sClient.Create(ctx, object, client.FieldValidation("Strict"))
+						Expect(err).To(HaveOccurred(), "%s %s", kind, field)
+					} else {
+						Expect(k8sClient.Create(ctx, object, client.FieldValidation("Ignore"))).To(Succeed())
+						DeferCleanup(func(ctx context.Context) error { return client.IgnoreNotFound(k8sClient.Delete(ctx, object)) })
+						stored := &unstructured.Unstructured{}
+						stored.SetGroupVersionKind(object.GroupVersionKind())
+						Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(object), stored)).To(Succeed())
+						Expect(fmt.Sprint(stored.Object)).NotTo(ContainSubstring(field + ":override"))
+					}
+				}
+			}
+		}
+	})
+
+	It("allows removing still-referenced declarations including the last", func(ctx context.Context) {
+		proxy := proxyWithAdmissionFile(praxisv1alpha1.FileReference{
+			Name: "alias", ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: "api"},
+		})
+		proxy.Spec.ServiceAccountName = "worker"
+		proxy.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "api"}, {Name: "other"}}
+		Expect(k8sClient.Create(ctx, proxy)).To(Succeed())
+		DeferCleanup(func(ctx context.Context) error { return client.IgnoreNotFound(k8sClient.Delete(ctx, proxy)) })
+		for _, tokens := range [][]praxisv1alpha1.ServiceAccountToken{{{Name: "other"}}, nil} {
+			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				current := &praxisv1alpha1.Proxy{}
+				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), current); err != nil {
+					return err
+				}
+				current.Spec.ServiceAccountTokens = tokens
+				return k8sClient.Update(ctx, current)
+			})).To(Succeed())
 		}
 	})
 })

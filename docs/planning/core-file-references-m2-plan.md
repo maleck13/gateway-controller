@@ -1,10 +1,9 @@
 # M2 — Proxy-owned service account token projections
 
-Status (2026-12-10): Tasks 2A-1 through 2A-3 are implemented and reviewed;
-2A-3 is merged in #149 (`389e01e`). Task 2A-4 is implemented locally using the
-Secret metadata-watch foundation merged in #146 (`e3ef03f`). After consolidation
-there are 13 tasks: four complete and nine pending. Remaining M1 ConfigMap work
-and Checkpoint A remain open.
+Status (2026-12-10): Tasks 2A-1 through 2A-4 and consolidated 2B-1 are
+implemented; checkpoint A is complete. Five of 13 tasks are complete and eight
+remain pending. Policy token reference handling (2B-3), checkpoint B and the
+remaining M1 ConfigMap work remain open.
 Task checkboxes are the canonical M2 task list, following the M1 convention.
 No additional GitHub issues have been created for these tasks.
 
@@ -21,9 +20,9 @@ guide; task checkboxes below remain the completion record.
 | Stage | What a Core API user can do | Current status and limits |
 | --- | --- | --- |
 | 2A-1 / 2A-2 — API and planner | Submit validated ServiceAccount/token declarations with deterministic projection plans. | Implemented; these two stages alone do not mount tokens. |
-| 2A-3 — Identity and token mounts | Select a ServiceAccount, declare additional token projections and configure a compatible consumer with the mounted absolute token path. | Implemented. No token file aliases; runtime token consumption and rotation are not proven. |
-| 2A-4 / checkpoint A — Account resolution | Get dependency status when the selected account is missing/unreadable and automatic reconciliation when that account is created, changed, deleted or recreated. | 2A-4 implemented locally; checkpoint A remains open. Account metadata edits do not cause a rollout. Alias support still requires 2B. |
-| 2B-1 — Inline token aliases | Declare `files[].serviceAccountTokenRef` on an inline filter and use `praxis://files/<alias>` instead of hardcoding its token path. | Pending. First part of the reference feature; keep it on the feature branch until 2B-3 also supplies Policy handling. |
+| 2A-3 — Identity and token mounts | Select a ServiceAccount, declare additional token projections and configure a compatible consumer with the mounted absolute token path. | Implemented; inline aliases are added by 2B-1. Runtime token consumption and rotation are not proven. |
+| 2A-4 / checkpoint A — Account resolution | Get dependency status when the selected account is missing/unreadable and automatic reconciliation when that account is created, changed, deleted or recreated. | Implemented; checkpoint A passed. Account metadata edits do not cause a rollout. |
+| 2B-1 — Inline token aliases | Declare `files[].serviceAccountTokenRef` on an inline filter and use `praxis://files/<alias>` instead of hardcoding its token path. | Implemented; keep the reference feature on the branch until 2B-3 also supplies Policy handling. |
 | 2B-3 / checkpoint B — Complete alias flow | Use the Core API to declare the Proxy's token inventory, reference it from inline filters or Policies through local file aliases, and see affected-use diagnostics and recovery. | Pending. First usable point for controlled integration. Policies cannot create projections or override their parameters. Failure-path withdrawal and runtime consumption proof remain outstanding. |
 | 2C / checkpoint C — Withdrawal guarantees | Remove a declaration even alongside an unrelated invalid edit, have its managed mount removed from the owned Deployment template, and distinguish projection application from publication and rollout readiness. | Pending. Required before broader use. Normal rolling behaviour applies; old Pods can retain access during a stalled rollout. Mount removal does not revoke credentials. |
 | 2D-1 — First authenticated request | Exercise a verified token-file consumer through a real Proxy and authenticate to the test receiver as the selected ServiceAccount with the configured audience. | Pending. Supplies runtime evidence for that consumer/image; does not establish rotation or support in every filter. |
@@ -101,10 +100,12 @@ contract; change the design first if implementation evidence requires a change.
     three fields — a chained `!=` evaluates XOR-parity and admits all three
     being set. Replace the rule and its doc comment on `FileReference` with a
     count-based rule:
-    `[has(self.secretRef), has(self.configMapRef), has(self.serviceAccountTokenRef)].filter(x, x).size() == 1`,
+    `(has(self.secretRef) ? 1 : 0) + (has(self.configMapRef) ? 1 : 0) + (has(self.serviceAccountTokenRef) ? 1 : 0) == 1`,
     message `exactly one of secretRef, configMapRef or serviceAccountTokenRef must be set`.
     This is a new idiom in this API; no existing type uses it. Rewrite the
-    comment, do not append.
+    comment, do not append. The originally planned list/filter count exceeds
+    the Kubernetes 1.37 CRD rule-cost budget for Policy files; the equivalent
+    scalar count avoids imposing a new list limit.
 
 ### Layout and revision identity
 
@@ -439,9 +440,16 @@ the remaining M1 watches, token references and failure-path withdrawal remain op
 
 ### Checkpoint A — Inventory works without consumers
 
-- [ ] `make test-unit` and `make build` pass. Envtest observes selected identity,
+- [x] `make test-unit` and `make build` pass. Envtest observes selected identity,
   declared mounts and recovery. Existing no-feature Proxies retain behaviour.
-- [ ] Review paths/revisions and Kubernetes-default mounting before adding consumers.
+- [x] Review paths/revisions and Kubernetes-default mounting before adding consumers.
+
+**Evidence (2026-12-10):** `make test-unit` and `make build` passed. The
+isolated envtest manager read back `worker`, nil automount, the stored token
+projection (path `token`, empty default audience, 3600-second lifetime, mode
+0644) and the read-only directory mount without subPath. Existing planner,
+revision, default-mount and unchanged-reconcile tests pass. Envtest does not
+prove RBAC enforcement, token issuance, runtime consumption or rotation.
 
 ### 2B — Inline-filter and Policy references
 
@@ -452,9 +460,9 @@ in order, retaining both sets of tests in this handoff.
 
 **Admission:**
 
-- [ ] Add `FileReference.ServiceAccountTokenRef` and three-way exactly-one
+- [x] Add `FileReference.ServiceAccountTokenRef` and three-way exactly-one
   validation. Reuse the declaration name constraints; no override fields.
-- [ ] Test Proxy and Policy admission for all valid source choices, all
+- [x] Test Proxy and Policy admission for all valid source choices, all
   conflicting pairs, all three set, none set, invalid names and unknown fields
   being rejected or pruned according to the verified generated schema. Cover
   removal of a still-referenced declaration (deferred from 2A-1), including the
@@ -462,14 +470,14 @@ in order, retaining both sets of tests in this handoff.
 
 **Inline resolution:**
 
-- [ ] Extend local file resolution to produce the declaration's stable token
+- [x] Extend local file resolution to produce the declaration's stable token
   path. A named token reference is excluded from per-chain Secret/ConfigMap
   projection planning and source-object resolution.
-- [ ] Missing declarations produce typed dependency diagnostics and the same
+- [x] Missing declarations produce typed dependency diagnostics and the same
   expected path, not fatal URI errors or implicit volumes. Unknown local aliases
   and malformed URIs retain their existing fatal behaviour. Test bare-root URIs
   with token-only files (rejected) and mixed files (Secret/ConfigMap root only).
-- [ ] Carry the inline dependency-status and unresolved-metric behaviour from
+- [x] Carry the inline dependency-status and unresolved-metric behaviour from
   2B-3 into this handoff where needed for truthful inline results. Share that
   diagnostic model; do not add a temporary resolver or alternative API. Both
   2B handoffs must pass checkpoint B before the reference feature is complete.
@@ -484,6 +492,21 @@ where inline status needs wiring. Controller files are under
 until 2B-3 also supplies Policy handling; do not publish a half-supported API.
 **Verify:** `make generate manifests`; `go test -race ./pkg/controller/praxis`;
 `make test-integration`, plus the common handoff checks above.
+
+**Evidence (2026-12-10):** `make generate manifests`, `go test -race -count=1
+./pkg/controller/praxis`, `make test-unit`, `make test-integration` (199/199
+specs and isolated manager), `make build`, `make lint`, `make tidy`, `go mod
+tidy -diff` and `make verify-praxis-core-consumer` passed. Tidy made no module
+changes. Envtest rejected the initial list/filter CEL rule at CRD installation
+(cost exceeded by 1.6x); the scalar count passed Proxy and Policy admission for
+each source, all conflict combinations and invalid names. Strict unknown-field
+rejection and non-strict pruning were checked for each token override. Tests
+cover dangling declaration removal, local aliases, token-only and mixed roots,
+independent inventory, missing-token publication and recovery, bounded diagnostics,
+metrics and blocking-source preservation. Envtest also verifies missing-token
+publication and recovery. A Go overlay changing token planning
+to fail made `TestInlineTokenAliases` fail as expected. Policy token resolution
+and checkpoint B remain open; no runtime token claim follows from envtest.
 
 #### Task 2B-3 — Policy token references and dependency diagnostics
 

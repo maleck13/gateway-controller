@@ -207,27 +207,14 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	// Render-time unresolved references (a cross-namespace Policy declaring
 	// files, which needs an M2 copy) join the missing-object references the
 	// resolver finds, so both surface in one ResolvedRefs=false message.
-	unresolved := append(r.resolveReferences(ctx, &proxy, rendered.Projections), rendered.UnresolvedRefs...)
-	if len(unresolved) > 0 {
-		apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
-			Type:               praxisv1alpha1.ConditionTypeResolvedRefs,
-			Status:             metav1.ConditionFalse,
-			Reason:             "UnresolvedRefs",
-			Message:            truncateToRuneBoundary(strings.Join(unresolved, "; "), maxConditionMessageLen),
-			ObservedGeneration: proxy.Generation,
-		})
+	blocking := append(r.resolveReferences(ctx, &proxy, rendered.Projections), rendered.UnresolvedRefs...)
+	missingTokens := setProxyReferenceCondition(&proxy, blocking, rendered.MissingTokenProjections)
+	if len(blocking) > 0 {
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
 			return ctrl.Result{}, "", patchErr
 		}
 		return ctrl.Result{RequeueAfter: unresolvedRefRequeueInterval}, outcomeUnresolvedRefs, nil
 	}
-	apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
-		Type:               praxisv1alpha1.ConditionTypeResolvedRefs,
-		Status:             metav1.ConditionTrue,
-		Reason:             "ResolvedRefs",
-		Message:            "All references resolved",
-		ObservedGeneration: proxy.Generation,
-	})
 
 	// The policy documents collected while rendering are carried through
 	// the controller for the publication work that owns them (#19, #20).
@@ -362,10 +349,22 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return ctrl.Result{}, "", fmt.Errorf("reconcile policy programmedBy: %w", err)
 	}
 
-	if pendingPrune {
-		return ctrl.Result{RequeueAfter: configMapPruneRequeueInterval}, outcomeSucceeded, nil
+	result, outcome := publicationResult(missingTokens, pendingPrune)
+	return result, outcome, nil
+}
+
+func publicationResult(missingTokens, pendingPrune bool) (ctrl.Result, reconcileOutcome) {
+	if missingTokens {
+		requeue := unresolvedRefRequeueInterval
+		if pendingPrune && configMapPruneRequeueInterval < requeue {
+			requeue = configMapPruneRequeueInterval
+		}
+		return ctrl.Result{RequeueAfter: requeue}, outcomeUnresolvedRefs
 	}
-	return ctrl.Result{}, outcomeSucceeded, nil
+	if pendingPrune {
+		return ctrl.Result{RequeueAfter: configMapPruneRequeueInterval}, outcomeSucceeded
+	}
+	return ctrl.Result{}, outcomeSucceeded
 }
 
 // reconcilePolicyProgrammedBy records this proxy on the status of the
@@ -496,6 +495,33 @@ func (r *ProxyReconciler) removeProxyFromPolicy(ctx context.Context, policy *pra
 			types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}, err))
 	}
 	return nil
+}
+
+// setProxyReferenceCondition reports missing tokens independently of blocking dependencies.
+func setProxyReferenceCondition(proxy *praxisv1alpha1.Proxy, blocking []string, uses []missingTokenProjectionUse) bool {
+	budget := maxConditionMessageLen
+	if len(blocking) > 0 && len(uses) > 0 {
+		budget /= 2
+	}
+	message := formatMissingTokenProjections(uses, budget)
+	missing := len(uses) > 0
+	if sources := strings.Join(blocking, "; "); sources != "" {
+		const separator = "; "
+		if message != "" {
+			message += separator
+		}
+		message += truncateToRuneBoundary(sources, maxConditionMessageLen-len(message))
+	}
+	condition := metav1.Condition{Type: praxisv1alpha1.ConditionTypeResolvedRefs,
+		Status: metav1.ConditionFalse, Reason: "UnresolvedRefs", Message: message,
+		ObservedGeneration: proxy.Generation}
+	if message == "" {
+		condition.Status = metav1.ConditionTrue
+		condition.Reason = "ResolvedRefs"
+		condition.Message = "All references resolved"
+	}
+	apimeta.SetStatusCondition(&proxy.Status.Conditions, condition)
+	return missing
 }
 
 // resolveReferences reports the spec references that do not resolve

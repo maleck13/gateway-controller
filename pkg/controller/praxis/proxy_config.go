@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -302,6 +303,8 @@ type renderedConfig struct {
 	// TokenProjections are Proxy-scoped and shared by all chains.
 	TokenProjections []serviceAccountTokenPlan
 
+	MissingTokenProjections []missingTokenProjectionUse
+
 	// UnresolvedRefs holds references the render itself determined cannot
 	// resolve (as opposed to a missing object, which resolveReferences reports).
 	// The only case today is a cross-namespace Policy declaring spec.files:
@@ -524,6 +527,18 @@ func renderFilterEntry(ctx context.Context, reader client.Reader, entry *praxisv
 
 	switch {
 	case entry.InlineFilter != nil:
+		for _, ref := range entry.InlineFilter.Files {
+			if ref.ServiceAccountTokenRef == nil {
+				continue
+			}
+			_, found := slices.BinarySearchFunc(rendered.TokenProjections, ref.ServiceAccountTokenRef.Name,
+				func(token serviceAccountTokenPlan, name string) int { return strings.Compare(token.Name, name) })
+			if !found {
+				rendered.MissingTokenProjections = append(rendered.MissingTokenProjections, missingTokenProjectionUse{
+					Chain: chain, Filter: entry.Name, Alias: ref.Name, Projection: ref.ServiceAccountTokenRef.Name,
+				})
+			}
+		}
 		filter["filter"] = entry.InlineFilter.Type
 		// File projections are planned once per chain (planChainProjections),
 		// so here we only rewrite this filter's praxis://files URIs against its
@@ -579,8 +594,10 @@ func renderFilterEntry(ctx context.Context, reader client.Reader, entry *praxisv
 // the matching declared file reference to its source's path.
 func inlineFileResolver(chain, namespace string, files []praxisv1alpha1.FileReference) func(name string, isRoot bool) (string, error) {
 	byName := make(map[string]praxisv1alpha1.FileReference, len(files))
+	hasSource := false
 	for _, ref := range files {
 		byName[ref.Name] = ref
+		hasSource = hasSource || ref.SecretRef != nil || ref.ConfigMapRef != nil
 	}
 	return func(name string, isRoot bool) (string, error) {
 		if isRoot {
@@ -590,7 +607,7 @@ func inlineFileResolver(chain, namespace string, files []praxisv1alpha1.FileRefe
 			// pointing at an unmounted directory that reference resolution
 			// has no projection to gate on. Fail instead, surfacing a render
 			// error in status rather than a pod that cannot start.
-			if len(byName) == 0 {
+			if !hasSource {
 				return "", fmt.Errorf("config references the chain files root %q but this filter or policy declares no files", "praxis://files")
 			}
 			return chainFilesRoot(chain), nil
@@ -606,6 +623,8 @@ func inlineFileResolver(chain, namespace string, files []praxisv1alpha1.FileRefe
 			source, key = ref.SecretRef.Name, ref.SecretRef.Key
 		case ref.ConfigMapRef != nil:
 			source, key = ref.ConfigMapRef.Name, ref.ConfigMapRef.Key
+		case ref.ServiceAccountTokenRef != nil:
+			return serviceAccountTokenPath(ref.ServiceAccountTokenRef.Name)
 		default:
 			return "", fmt.Errorf("file reference %q sets neither secretRef nor configMapRef", name)
 		}

@@ -5,8 +5,11 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
@@ -60,6 +63,66 @@ var _ = Describe("Proxy ServiceAccount resolution", func() {
 		createServiceAccount(ctx, "late-sa")
 
 		expectResolvedRefs(ctx, proxy, metav1.ConditionTrue)
+	})
+
+	It("publishes a dangling inline token path and recovers when declared", func(ctx context.Context) {
+		account := createServiceAccount(ctx, "token-alias-worker")
+		proxy := proxyWithSA("token-alias", account.Name)
+		inline := proxy.Spec.FilterChains[0].Filters[0].InlineFilter
+		inline.Files = []praxisv1alpha1.FileReference{{
+			Name: "credential", ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: "api"},
+		}}
+		inline.Config = &runtime.RawExtension{Raw: []byte(`{"token":"praxis://files/credential"}`)}
+		createProxy(ctx, proxy)
+		message := expectResolvedRefs(ctx, proxy, metav1.ConditionFalse)
+		Expect(message).To(ContainSubstring(`alias "credential"`))
+		Expect(message).To(ContainSubstring(`projection "api"`))
+		key := client.ObjectKeyFromObject(proxy)
+		Eventually(func(gom Gomega) {
+			current := &praxisv1alpha1.Proxy{}
+			gom.Expect(k8sClient.Get(ctx, key, current)).To(Succeed())
+			gom.Expect(current.Status.PublishedRevision).NotTo(BeEmpty())
+			deployment := &appsv1.Deployment{}
+			gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
+			var configName string
+			for _, volume := range deployment.Spec.Template.Spec.Volumes {
+				if volume.Name == "praxis-config" && volume.ConfigMap != nil {
+					configName = volume.ConfigMap.Name
+				}
+				if volume.Projected != nil {
+					for _, source := range volume.Projected.Sources {
+						gom.Expect(source.ServiceAccountToken).To(BeNil())
+					}
+				}
+			}
+			gom.Expect(configName).NotTo(BeEmpty())
+			config := &corev1.ConfigMap{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: proxy.Namespace, Name: configName}, config)).To(Succeed())
+			gom.Expect(config.Data).To(HaveLen(1))
+			for _, value := range config.Data {
+				gom.Expect(value).To(ContainSubstring("/var/run/praxis/service-account-tokens/api/token"))
+			}
+		}, proxyReconcileTimeout).Should(Succeed())
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			current := &praxisv1alpha1.Proxy{}
+			if err := k8sClient.Get(ctx, key, current); err != nil {
+				return err
+			}
+			current.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "api"}}
+			return k8sClient.Update(ctx, current)
+		})).To(Succeed())
+		expectResolvedRefs(ctx, proxy, metav1.ConditionTrue)
+		Eventually(func(gom Gomega) {
+			deployment := &appsv1.Deployment{}
+			gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
+			found := false
+			for _, mount := range deployment.Spec.Template.Spec.Containers[0].VolumeMounts {
+				if mount.MountPath == "/var/run/praxis/service-account-tokens/api" {
+					found = true
+				}
+			}
+			gom.Expect(found).To(BeTrue())
+		}, proxyReconcileTimeout).Should(Succeed())
 	})
 
 	It("reverts when the ServiceAccount is deleted", func(ctx context.Context) {

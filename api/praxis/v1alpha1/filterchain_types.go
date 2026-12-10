@@ -66,7 +66,7 @@ type InlineFilter struct {
 	Config *runtime.RawExtension `json:"config,omitempty"`
 
 	// files declares named file dependencies resolvable in config as
-	// praxis://files/<name>, backed by same-namespace Secrets or ConfigMaps.
+	// praxis://files/<name>, backed by Secrets, ConfigMaps or Proxy token projections.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
