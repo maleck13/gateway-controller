@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -36,7 +37,7 @@ func TestInlineTokenAliases(t *testing.T) {
 	if got.TokenProjections[0].Name != "api" || got.TokenProjections[1].Name != "unreferenced" {
 		t.Fatalf("unexpected token names: %+v", got.TokenProjections)
 	}
-	if len(got.MissingTokenProjections) != 1 || got.MissingTokenProjections[0].Alias != "unused" {
+	if got.MissingTokenProjections.Total != 1 || got.MissingTokenProjections.Samples[0].Alias != "unused" {
 		t.Fatalf("missing unused alias diagnostic: %+v", got.MissingTokenProjections)
 	}
 	other := inlineFilesSpec(
@@ -155,10 +156,19 @@ func TestMissingTokenAliasPublishesAndRecovers(t *testing.T) {
 }
 
 func TestMissingTokenDiagnosticsBounded(t *testing.T) {
-	uses := make([]missingTokenProjectionUse, 10000)
-	for i := range uses {
-		uses[i] = missingTokenProjectionUse{Chain: "main", Filter: fmt.Sprintf("filter-%05d", i), Alias: "alias", Projection: "missing"}
+	filters := make([]string, 10000)
+	for i := range filters {
+		filters[i] = fmt.Sprintf("filter-%05d", i)
 	}
+	files := []praxisv1alpha1.FileReference{{Name: "alias", ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: "missing"}}}
+	collect := func() missingTokenProjections {
+		rendered := &renderedConfig{}
+		for _, filter := range filters {
+			recordMissingTokenUses(rendered, files, "main", filter, client.ObjectKey{})
+		}
+		return rendered.MissingTokenProjections
+	}
+	uses := collect()
 	message := formatMissingTokenProjections(uses, maxConditionMessageLen)
 	if len(message) > maxConditionMessageLen {
 		t.Fatalf("message too long: %d", len(message))
@@ -171,12 +181,31 @@ func TestMissingTokenDiagnosticsBounded(t *testing.T) {
 	if _, err := fmt.Sscanf(message[at+2:], "%d token references total, %d omitted", &total, &omitted); err != nil {
 		t.Fatal(err)
 	}
-	if total != len(uses) || omitted != total-strings.Count(message, "token projection") {
+	if total != len(filters) || omitted != total-strings.Count(message, "token projection") {
 		t.Fatalf("incorrect counts: total %d omitted %d", total, omitted)
 	}
-	slices.Reverse(uses)
-	if reversed := formatMissingTokenProjections(uses, maxConditionMessageLen); reversed != message {
+	slices.Reverse(filters)
+	if reversed := formatMissingTokenProjections(collect(), maxConditionMessageLen); reversed != message {
 		t.Fatal("diagnostics depend on input order")
+	}
+}
+
+func TestMissingTokenDiagnosticBudgets(t *testing.T) {
+	rendered := &renderedConfig{}
+	files := []praxisv1alpha1.FileReference{{Name: "alias", ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: "missing"}}}
+	recordMissingTokenUses(rendered, files, "main", "auth", client.ObjectKey{})
+	want := `chain "main" filter "auth" alias "alias": token projection "missing" not declared`
+	for _, limit := range []int{-1, 0, 1, len(want) - 1, len(want), maxConditionMessageLen / 2} {
+		message := formatMissingTokenProjections(rendered.MissingTokenProjections, limit)
+		if len(message) > max(0, limit) || !utf8.ValidString(message) {
+			t.Fatalf("limit %d: invalid message %q", limit, message)
+		}
+		if limit >= len(want) && message != want {
+			t.Fatalf("limit %d: got %q, want %q", limit, message, want)
+		}
+	}
+	if message := formatMissingTokenProjections(missingTokenProjections{}, maxConditionMessageLen); message != "" {
+		t.Fatalf("resolved references have diagnostic %q", message)
 	}
 }
 

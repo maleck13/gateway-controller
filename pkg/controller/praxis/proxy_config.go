@@ -303,7 +303,11 @@ type renderedConfig struct {
 	// TokenProjections are Proxy-scoped and shared by all chains.
 	TokenProjections []serviceAccountTokenPlan
 
-	MissingTokenProjections []missingTokenProjectionUse
+	MissingTokenProjections missingTokenProjections
+
+	// Missing aliases are resolved once per immutable Policy snapshot, including
+	// healthy Policies, rather than rescanned for every consuming filter.
+	policyMissingTokens map[types.NamespacedName]missingTokenProjections
 
 	// UnresolvedRefs holds references the render itself determined cannot
 	// resolve (as opposed to a missing object, which resolveReferences reports).
@@ -579,17 +583,32 @@ func renderFilterEntry(ctx context.Context, reader client.Reader, entry *praxisv
 }
 
 func recordMissingTokenUses(rendered *renderedConfig, files []praxisv1alpha1.FileReference, chain, filter string, policy types.NamespacedName) {
-	for _, ref := range files {
-		if ref.ServiceAccountTokenRef == nil {
-			continue
+	missing, cached := rendered.policyMissingTokens[policy]
+	if policy.Name == "" || !cached {
+		missing = missingTokenProjections{}
+		for _, ref := range files {
+			if ref.ServiceAccountTokenRef == nil {
+				continue
+			}
+			_, found := slices.BinarySearchFunc(rendered.TokenProjections, ref.ServiceAccountTokenRef.Name,
+				func(token serviceAccountTokenPlan, name string) int { return strings.Compare(token.Name, name) })
+			if !found {
+				missing.Total++
+				missing.addSample(missingTokenProjectionUse{Alias: ref.Name, Projection: ref.ServiceAccountTokenRef.Name})
+			}
 		}
-		_, found := slices.BinarySearchFunc(rendered.TokenProjections, ref.ServiceAccountTokenRef.Name,
-			func(token serviceAccountTokenPlan, name string) int { return strings.Compare(token.Name, name) })
-		if !found {
-			rendered.MissingTokenProjections = append(rendered.MissingTokenProjections, missingTokenProjectionUse{
-				Chain: chain, Filter: filter, Alias: ref.Name, Projection: ref.ServiceAccountTokenRef.Name, Policy: policy,
-			})
+		if policy.Name != "" {
+			if rendered.policyMissingTokens == nil {
+				rendered.policyMissingTokens = make(map[types.NamespacedName]missingTokenProjections)
+			}
+			rendered.policyMissingTokens[policy] = missing
 		}
+	}
+	rendered.MissingTokenProjections.Total += missing.Total
+	for _, alias := range missing.Samples {
+		rendered.MissingTokenProjections.addSample(missingTokenProjectionUse{
+			Chain: chain, Filter: filter, Alias: alias.Alias, Projection: alias.Projection, Policy: policy,
+		})
 	}
 }
 

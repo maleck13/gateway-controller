@@ -2,6 +2,8 @@ package praxis
 
 import (
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -29,11 +31,11 @@ func TestPolicyTokenAliasesAcrossEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got.UnresolvedRefs) != 0 || len(got.MissingTokenProjections) != 3 {
+	if len(got.UnresolvedRefs) != 0 || got.MissingTokenProjections.Total != 3 {
 		t.Fatalf("unresolved=%v missing=%+v", got.UnresolvedRefs, got.MissingTokenProjections)
 	}
 	wantEntries := map[string]bool{"main/first": false, "main/second": false, "second-chain/third": false}
-	for _, use := range got.MissingTokenProjections {
+	for _, use := range got.MissingTokenProjections.Samples {
 		if use.Alias != "unused" || use.Projection != "absent" || use.Policy.Namespace != "other" || use.Policy.Name != "guard" {
 			t.Fatalf("use: %+v", use)
 		}
@@ -97,10 +99,12 @@ func TestPolicyTokenAliasScopeAndRoot(t *testing.T) {
 }
 
 func TestPolicyTokenDiagnosticCountsWithBlockingSource(t *testing.T) {
-	uses := make([]missingTokenProjectionUse, 300)
-	for i := range uses {
-		uses[i] = missingTokenProjectionUse{Chain: "main", Filter: fmt.Sprintf("entry-%03d", i), Alias: "alias", Projection: "missing", Policy: types.NamespacedName{Namespace: "other", Name: "guard"}}
+	rendered := &renderedConfig{}
+	files := []praxisv1alpha1.FileReference{{Name: "alias", ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: "missing"}}}
+	for i := range 300 {
+		recordMissingTokenUses(rendered, files, "main", fmt.Sprintf("entry-%03d", i), types.NamespacedName{Namespace: "other", Name: "guard"})
 	}
+	uses := rendered.MissingTokenProjections
 	proxy := &praxisv1alpha1.Proxy{}
 	setProxyReferenceCondition(proxy, []string{"missing source"}, uses)
 	message := proxy.Status.Conditions[0].Message
@@ -116,7 +120,74 @@ func TestPolicyTokenDiagnosticCountsWithBlockingSource(t *testing.T) {
 	if _, err := fmt.Sscanf(message[start:], "%d token references total, %d omitted", &total, &omitted); err != nil {
 		t.Fatal(err)
 	}
-	if total != len(uses) || omitted != total-strings.Count(message, "token projection") || !strings.Contains(message, "missing source") {
+	if total != uses.Total || omitted != total-strings.Count(message, "token projection") || !strings.Contains(message, "missing source") {
 		t.Fatalf("incorrect counts or missing source: %s", message)
+	}
+}
+
+func TestPolicyMissingTokenCollectionBounded(t *testing.T) {
+	files := []praxisv1alpha1.FileReference{
+		{Name: "alias", ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: "missing"}},
+		{Name: "second", ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: "absent"}},
+	}
+	policy := types.NamespacedName{Namespace: "other", Name: "guard"}
+	filters := make([]string, 10000)
+	for i := range filters {
+		filters[i] = fmt.Sprintf("filter-%05d", i)
+	}
+	collect := func(count int) *renderedConfig {
+		rendered := &renderedConfig{}
+		for _, filter := range filters[:count] {
+			recordMissingTokenUses(rendered, files, "main", filter, policy)
+		}
+		return rendered
+	}
+	rendered := collect(len(filters))
+	uses := rendered.MissingTokenProjections
+	if uses.Total != len(filters)*len(files) || len(uses.Samples) != maxMissingTokenSamples {
+		t.Fatalf("total=%d samples=%d", uses.Total, len(uses.Samples))
+	}
+	if len(rendered.policyMissingTokens) != 1 || rendered.policyMissingTokens[policy].Total != len(files) {
+		t.Fatalf("missing aliases not grouped by Policy: %+v", rendered.policyMissingTokens)
+	}
+	message := formatMissingTokenProjections(uses, maxConditionMessageLen)
+	for sample := range strings.SplitSeq(message, "; ") {
+		if strings.Contains(sample, "token projection") && (!strings.Contains(sample, `chain "main" filter "filter-`) || !strings.Contains(sample, "policy other/guard") || !strings.Contains(sample, "alias ")) {
+			t.Fatalf("sample lacks consumer attribution: %s", sample)
+		}
+	}
+	slices.Reverse(filters)
+	slices.Reverse(files)
+	if reversed := collect(len(filters)).MissingTokenProjections; !reflect.DeepEqual(reversed, uses) {
+		t.Fatal("bounded samples or totals depend on input order")
+	}
+	// Use ascending consumers so both runs fill the sample before reaching
+	// their additional uses; omitted uses must not allocate diagnostic records.
+	slices.Reverse(filters)
+	small := testing.AllocsPerRun(3, func() { collect(1000) })
+	large := testing.AllocsPerRun(3, func() { collect(10000) })
+	if large > small+1 {
+		t.Fatalf("allocations grow with Policy uses: 1000=%g, 10000=%g", small, large)
+	}
+}
+
+func TestMissingTokenPolicyInventoryScope(t *testing.T) {
+	rendered := &renderedConfig{TokenProjections: []serviceAccountTokenPlan{{Name: "declared"}}}
+	missing := []praxisv1alpha1.FileReference{{Name: "alias", ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: "missing"}}}
+	healthy := []praxisv1alpha1.FileReference{{Name: "alias", ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: "declared"}}}
+	first := types.NamespacedName{Namespace: "first", Name: "guard"}
+	second := types.NamespacedName{Namespace: "second", Name: "guard"}
+	recordMissingTokenUses(rendered, missing, "main", "first", first)
+	recordMissingTokenUses(rendered, healthy, "main", "second", second)
+	recordMissingTokenUses(rendered, missing, "main", "inline", types.NamespacedName{})
+	recordMissingTokenUses(rendered, healthy, "main", "healthy-inline", types.NamespacedName{})
+	if len(rendered.policyMissingTokens) != 2 || rendered.policyMissingTokens[first].Total != 1 {
+		t.Fatalf("Policy inventory: %+v", rendered.policyMissingTokens)
+	}
+	if inventory, cached := rendered.policyMissingTokens[second]; !cached || inventory.Total != 0 {
+		t.Fatalf("healthy Policy not cached separately: %+v, %v", inventory, cached)
+	}
+	if rendered.MissingTokenProjections.Total != 2 || len(rendered.MissingTokenProjections.Samples) != 2 {
+		t.Fatalf("missing uses: %+v", rendered.MissingTokenProjections)
 	}
 }

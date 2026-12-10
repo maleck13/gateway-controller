@@ -498,13 +498,13 @@ func (r *ProxyReconciler) removeProxyFromPolicy(ctx context.Context, policy *pra
 }
 
 // setProxyReferenceCondition reports missing tokens independently of blocking dependencies.
-func setProxyReferenceCondition(proxy *praxisv1alpha1.Proxy, blocking []string, uses []missingTokenProjectionUse) bool {
+func setProxyReferenceCondition(proxy *praxisv1alpha1.Proxy, blocking []string, uses missingTokenProjections) bool {
 	budget := maxConditionMessageLen
-	if len(blocking) > 0 && len(uses) > 0 {
+	if len(blocking) > 0 && uses.Total > 0 {
 		budget /= 2
 	}
 	message := formatMissingTokenProjections(uses, budget)
-	missing := len(uses) > 0
+	missing := uses.Total > 0
 	if sources := strings.Join(blocking, "; "); sources != "" {
 		const separator = "; "
 		if message != "" {
