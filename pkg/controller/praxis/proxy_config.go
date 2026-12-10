@@ -585,18 +585,7 @@ func renderFilterEntry(ctx context.Context, reader client.Reader, entry *praxisv
 func recordMissingTokenUses(rendered *renderedConfig, files []praxisv1alpha1.FileReference, chain, filter string, policy types.NamespacedName) {
 	missing, cached := rendered.policyMissingTokens[policy]
 	if policy.Name == "" || !cached {
-		missing = missingTokenProjections{}
-		for _, ref := range files {
-			if ref.ServiceAccountTokenRef == nil {
-				continue
-			}
-			_, found := slices.BinarySearchFunc(rendered.TokenProjections, ref.ServiceAccountTokenRef.Name,
-				func(token serviceAccountTokenPlan, name string) int { return strings.Compare(token.Name, name) })
-			if !found {
-				missing.Total++
-				missing.addSample(missingTokenProjectionUse{Alias: ref.Name, Projection: ref.ServiceAccountTokenRef.Name})
-			}
-		}
+		missing = findMissingTokenProjections(files, rendered.TokenProjections)
 		if policy.Name != "" {
 			if rendered.policyMissingTokens == nil {
 				rendered.policyMissingTokens = make(map[types.NamespacedName]missingTokenProjections)

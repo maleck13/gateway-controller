@@ -208,7 +208,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	// files, which needs an M2 copy) join the missing-object references the
 	// resolver finds, so both surface in one ResolvedRefs=false message.
 	blocking := append(r.resolveReferences(ctx, &proxy, rendered.Projections), rendered.UnresolvedRefs...)
-	missingTokens := setProxyReferenceCondition(&proxy, blocking, rendered.MissingTokenProjections)
+	setProxyReferenceCondition(&proxy, blocking, rendered.MissingTokenProjections)
 	if len(blocking) > 0 {
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
 			return ctrl.Result{}, "", patchErr
@@ -349,7 +349,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return ctrl.Result{}, "", fmt.Errorf("reconcile policy programmedBy: %w", err)
 	}
 
-	result, outcome := publicationResult(missingTokens, pendingPrune)
+	result, outcome := publicationResult(rendered.MissingTokenProjections.Total > 0, pendingPrune)
 	return result, outcome, nil
 }
 
@@ -498,13 +498,12 @@ func (r *ProxyReconciler) removeProxyFromPolicy(ctx context.Context, policy *pra
 }
 
 // setProxyReferenceCondition reports missing tokens independently of blocking dependencies.
-func setProxyReferenceCondition(proxy *praxisv1alpha1.Proxy, blocking []string, uses missingTokenProjections) bool {
+func setProxyReferenceCondition(proxy *praxisv1alpha1.Proxy, blocking []string, uses missingTokenProjections) {
 	budget := maxConditionMessageLen
 	if len(blocking) > 0 && uses.Total > 0 {
 		budget /= 2
 	}
 	message := formatMissingTokenProjections(uses, budget)
-	missing := uses.Total > 0
 	if sources := strings.Join(blocking, "; "); sources != "" {
 		const separator = "; "
 		if message != "" {
@@ -521,7 +520,6 @@ func setProxyReferenceCondition(proxy *praxisv1alpha1.Proxy, blocking []string, 
 		condition.Message = "All references resolved"
 	}
 	apimeta.SetStatusCondition(&proxy.Status.Conditions, condition)
-	return missing
 }
 
 // resolveReferences reports the spec references that do not resolve

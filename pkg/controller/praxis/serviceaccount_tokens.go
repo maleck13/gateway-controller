@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 
@@ -43,8 +44,9 @@ func planServiceAccountTokens(declarations []praxisv1alpha1.ServiceAccountToken)
 	plans := make([]serviceAccountTokenPlan, 0, len(sorted))
 	volumeNames := make(map[string]string, len(sorted))
 	for _, declaration := range sorted {
-		if err := validatePathComponent(declaration.Name); err != nil {
-			return nil, fmt.Errorf("token projection name %q: %w", declaration.Name, err)
+		tokenPath, err := serviceAccountTokenPath(declaration.Name)
+		if err != nil {
+			return nil, err
 		}
 		sum := sha256.Sum256([]byte(declaration.Name))
 		volumeName := "sat-" + hex.EncodeToString(sum[:16])
@@ -61,10 +63,9 @@ func planServiceAccountTokens(declarations []praxisv1alpha1.ServiceAccountToken)
 		if declaration.ExpirationSeconds != nil {
 			expiration = *declaration.ExpirationSeconds
 		}
-		mountPath := serviceAccountProjectionRoot + "/" + declaration.Name
 		plans = append(plans, serviceAccountTokenPlan{
 			Name:     declaration.Name,
-			FilePath: mountPath + "/" + serviceAccountTokenFile,
+			FilePath: tokenPath,
 			Volume: corev1.Volume{
 				Name: volumeName,
 				VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
@@ -74,7 +75,7 @@ func planServiceAccountTokens(declarations []praxisv1alpha1.ServiceAccountToken)
 					}}},
 				}},
 			},
-			Mount: corev1.VolumeMount{Name: volumeName, MountPath: mountPath, ReadOnly: true},
+			Mount: corev1.VolumeMount{Name: volumeName, MountPath: path.Dir(tokenPath), ReadOnly: true},
 		})
 	}
 	return plans, nil
@@ -95,6 +96,25 @@ const maxMissingTokenSamples = maxConditionMessageLen / len(`chain "" filter "" 
 type missingTokenProjections struct {
 	Total   int
 	Samples []missingTokenProjectionUse
+}
+
+// findMissingTokenProjections checks aliases against the name-sorted token inventory.
+func findMissingTokenProjections(files []praxisv1alpha1.FileReference, tokens []serviceAccountTokenPlan) missingTokenProjections {
+	var missing missingTokenProjections
+	for _, ref := range files {
+		tokenRef := ref.ServiceAccountTokenRef
+		if tokenRef == nil {
+			continue
+		}
+		_, found := slices.BinarySearchFunc(tokens, tokenRef.Name,
+			func(token serviceAccountTokenPlan, name string) int { return strings.Compare(token.Name, name) })
+		if found {
+			continue
+		}
+		missing.Total++
+		missing.addSample(missingTokenProjectionUse{Alias: ref.Name, Projection: tokenRef.Name})
+	}
+	return missing
 }
 
 func (missing *missingTokenProjections) addSample(use missingTokenProjectionUse) {
