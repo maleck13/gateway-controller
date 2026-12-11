@@ -130,13 +130,13 @@ kubectl -n file-demo rollout status deployment/file-demo --timeout=120s
 ```
 
 Stop the old port-forward command with Ctrl-C and run it again. Repeat the
-`curl` request: expect HTTP 403. The response changed because the Policy read
-the changed file.
+`curl` request: expect HTTP 403. If it still returns HTTP 200, check that the
+replacement Pod loaded the updated attribute file.
 
 Set `allow_requests` back to `true`, apply the manifest and repeat the Pod
 replacement and port-forward steps to restore HTTP 200.
 
-The remaining examples add references to an existing Proxy. You can edit the
+The token examples add references to an existing Proxy. You can edit the
 Proxy section of `file-demo.yaml` or use your own Proxy, substituting its
 namespace, name and filter chain. Keep its other required configuration and
 apply the edited manifest. Use
@@ -278,65 +278,109 @@ template drops the named projection and starts a normal rollout. If another
 configuration error blocks publication, the previous Deployment can retain the
 projection. Do not rely on declaration removal to stop access.
 
-## Reference: upstream client certificates
+## Inline Secret example: upstream client certificates
 
 Use the native
 [`load_balancer` filter](https://github.com/praxis-proxy/praxis/blob/main/docs/filters/http/traffic_management/load_balancer.md)
-with a client certificate and private key accepted by your upstream. This
-reference assumes an existing router and upstream configuration. Replace the
-demo's terminal `static_response` filter when building that pipeline. Create
-the Secret from your local PEM files:
+with a client certificate and private key accepted by your upstream. You need
+the controller, `kubectl`, the `file-demo` namespace from the quickstart, local
+PEM files `client.crt` and `client.key`, and a reachable TLS upstream that
+trusts that client certificate. Its server certificate must be trusted by the
+runtime and match its hostname. `api.example.com` below is a placeholder: replace
+both occurrences with your upstream hostname and adjust the port if needed.
+This configures file references; it does not demonstrate authentication without
+those prerequisites. The linked native filter documentation describes current
+source; compatibility with this particular image digest has not been verified.
+
+Create the Secret in `file-demo` without printing its contents:
 
 ```bash
 kubectl -n file-demo create secret tls upstream-client \
   --cert=./client.crt --key=./client.key
 ```
 
-Add this entry under the chain's `spec.filterChains[].filters`:
+Save the following as `inline-secret-proxy.yaml`. It creates a separate Proxy
+named `inline-secret` and uses the same pinned image as the quickstart:
 
 ```yaml
-- name: backend
-  inlineFilter:
-    type: load_balancer
-    files:
-      - name: client-cert
-        secretRef:
-          name: upstream-client
-          key: tls.crt
-      - name: client-key
-        secretRef:
-          name: upstream-client
-          key: tls.key
-    config:
-      clusters:
+apiVersion: praxis.io/v1alpha1
+kind: Proxy
+metadata:
+  name: inline-secret
+  namespace: file-demo
+spec:
+  image: ghcr.io/praxis-proxy/praxis@sha256:02a5e7f8b7999516e5311cb80deb40b43dd30ef98e0a1a8c92d6d6fdd15ace2b
+  listeners:
+    - name: http
+      port: 8080
+      filterChains: [demo]
+  filterChains:
+    - name: demo
+      filters:
+        - name: route
+          inlineFilter:
+            type: router
+            config:
+              routes:
+                - path_prefix: /
+                  cluster: backend
         - name: backend
-          endpoints: ["api.example.com:443"]
-          tls:
-            sni: api.example.com
-            verify: true
-            client_cert:
-              cert_path: "praxis://files/client-cert"
-              key_path: "praxis://files/client-key"
+          inlineFilter:
+            type: load_balancer
+            files:
+              - name: client-cert
+                secretRef:
+                  name: upstream-client
+                  key: tls.crt
+              - name: client-key
+                secretRef:
+                  name: upstream-client
+                  key: tls.key
+            config:
+              clusters:
+                - name: backend
+                  endpoints: ["api.example.com:443"]
+                  tls:
+                    sni: api.example.com
+                    verify: true
+                    client_cert:
+                      cert_path: "praxis://files/client-cert"
+                      key_path: "praxis://files/client-key"
 ```
 
-Replace `api.example.com` with your upstream hostname and keep a preceding
-router that selects cluster `backend`. `client-cert` and `client-key` are
-reference names; `upstream-client` and its keys identify the source. Both files
-share one read-only Secret projection, and their contents remain unchanged.
+The [router](https://github.com/praxis-proxy/praxis/blob/main/docs/filters/http/traffic_management/router.md)
+selects `backend`. `client-cert` and `client-key` are local aliases;
+`upstream-client` and its keys identify the Secret. Apply and inspect it:
+
+```bash
+kubectl apply -f inline-secret-proxy.yaml
+kubectl -n file-demo get proxies.praxis.io inline-secret -o yaml
+kubectl -n file-demo rollout status deployment/inline-secret --timeout=120s
+```
+
+Check conditions as described below. Once the upstream and trust are configured,
+test requests against it separately; a ready Deployment does not prove mTLS.
 
 ## Check the configuration
 
-After applying your Proxy manifest, inspect its conditions:
+After applying your Proxy manifest, inspect its conditions. The command below
+targets the quickstart's `file-demo` Proxy; use `inline-secret` for the inline
+Secret example:
 
 ```bash
 kubectl -n file-demo get proxies.praxis.io file-demo -o yaml
 ```
 
-For the current `metadata.generation`, expect `Accepted=True`,
-`ResolvedRefs=True`, `Programmed=True` with reason `ConfigPublished`, and
-`Ready=True` with reason `DeploymentReady`. Check each condition's
-`observedGeneration` and read the message of any false condition before testing
-traffic. A missing token declaration can leave `Programmed=True` alongside
+For the current `metadata.generation`, check each condition's
+`observedGeneration` and message:
+
+- `Accepted=True` means controller validation and configuration rendering succeeded.
+- `ResolvedRefs=True` means its dependencies resolved.
+- `Programmed=True` with reason `ConfigPublished` means configuration was published.
+- `Ready=True` with reason `DeploymentReady` means the Deployment is ready.
+
+These conditions do not establish that a runtime consumed or reloaded a file.
+A missing token declaration can leave `Programmed=True` alongside
 `ResolvedRefs=False`; correct the declaration before proceeding.
 
 For token references, also inspect the Deployment:
@@ -361,18 +405,28 @@ updated token after rotation.
 | `secretRef` with `name` and `key` | Mount that Secret entry as a file; use this for credentials and private keys. |
 | Either source with `key` omitted | Mount the whole source; `praxis://files/<name>` resolves to its directory. |
 | `serviceAccountTokenRef` with `name` | Resolve to a named token file from the consuming Proxy's inventory. No `key`, namespace or token-parameter overrides. |
-| `praxis://files` | Resolve to the consuming chain's Secret/ConfigMap file root. Token-only files lists cannot use this URI; mixed lists retain the source root. |
+| `praxis://files` | Resolve to the consuming chain's Secret/ConfigMap file root, provided this filter or Policy's own `files` list declares a Secret or ConfigMap. A sibling filter's list or token-only list does not qualify. |
 
 Keep Secret/ConfigMap sources in the declaring Proxy's or Policy's namespace.
 A Policy declaring either source kind must also be in the Proxy's namespace;
 token-only Policies can cross namespaces. Set exactly one of `secretRef`,
-`configMapRef` or `serviceAccountTokenRef` per reference, with unique DNS-label
-alias names such as `api-keys` (up to 63 characters). Projection declaration
+`configMapRef` or `serviceAccountTokenRef` per reference. Alias names such as
+`api-keys` are DNS labels (up to 63 characters), unique within each filter's
+or Policy's `files` list. Projection declaration
 names are also unique DNS labels. Group related source files in shared Secrets
 or ConfigMaps to reduce mounts.
 
+For the inline example, `praxis://files/client-cert` resolves to
+`/var/run/praxis/filter-chains/demo/files/file-demo/upstream-client/tls.crt`.
+Omitting `key` would resolve the alias to the directory
+`/var/run/praxis/filter-chains/demo/files/file-demo/upstream-client`.
+Bare `praxis://files` resolves to `/var/run/praxis/filter-chains/demo/files`.
+In general the source path is
+`/var/run/praxis/filter-chains/<chain>/files/<namespace>/<source>[/<key>]`.
+
 URIs must occupy an entire string value. Appending `/key` or embedding a URI
 inside a larger string is not supported; select the key in the declaration.
+Malformed URIs and undeclared aliases fail rendering.
 Source file contents are never scanned or rewritten. Policy documents without
 reference values are published byte-for-byte after validation.
 
@@ -380,17 +434,20 @@ reference values are published byte-for-byte after validation.
 
 - Source data updates reach mounts asynchronously. Content-only updates do not
   roll Pods; the consuming filter must reread or reload the file. Attribute
-  files are loaded at startup, so rebuild the consuming filter to apply changes.
-- Changes to mounted sources, selected keys or generated Policy document paths
-  trigger a rollout. Policy document edits that preserve those paths and mounts
-  update in place.
-- Missing sources or required keys report `ResolvedRefs=False`. Correct the
+  files are loaded at startup, so replace the Pod as shown above to apply changes.
+- Changes to the mount layout or generated Policy document paths trigger a
+  rollout. Policy document edits that preserve those paths and mounts update
+  in place.
+- Missing sources or required keys report `ResolvedRefs=False` with reason
+  `UnresolvedRefs` and retain the previous publication. Correct the
   dependency; source creation, key updates, deletion and recreation trigger
   rechecks for affected inline and Policy consumers. Unresolved references
   also retry every 30 seconds. Source metadata edits recheck dependencies
   without changing the Pod template. Missing token declarations
   also report `ResolvedRefs=False`, but allow otherwise valid publication as
   described under [Missing declarations and account changes](#missing-declarations-and-account-changes).
+  SecretEnv-only event routing is unchanged; unresolved references retain the
+  polling fallback.
 - Generated Policy documents have a combined limit of 1 MiB per Proxy, including
   separate copies for consuming chains. The native configuration has its own
   1 MiB limit. Oversize reports `Programmed=False` with reason
