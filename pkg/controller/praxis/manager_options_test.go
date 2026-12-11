@@ -30,7 +30,7 @@ func TestCacheOptions(t *testing.T) {
 		managedByLabel: managedByValue,
 	}).String()
 	for _, obj := range []client.Object{
-		&corev1.ConfigMap{}, &appsv1.Deployment{}, &corev1.Service{},
+		&appsv1.Deployment{}, &corev1.Service{},
 	} {
 		byObject, ok := scoped[reflect.TypeOf(obj)]
 		if !ok {
@@ -41,6 +41,13 @@ func TestCacheOptions(t *testing.T) {
 			t.Errorf("%T cached without the managed-by label selector (got %v)",
 				obj, byObject.Label)
 		}
+	}
+	configMap, ok := scoped[reflect.TypeFor[*corev1.ConfigMap]()]
+	if !ok || configMap.Transform == nil {
+		t.Error("ConfigMap metadata must have a content-stripping transform")
+	}
+	if configMap.Label != nil || configMap.Field != nil {
+		t.Error("ConfigMap metadata watch must include unlabelled file sources")
 	}
 
 	secret, ok := scoped[reflect.TypeFor[*corev1.Secret]()]
@@ -72,9 +79,9 @@ func TestCacheOptions(t *testing.T) {
 	}
 }
 
-// TestStripSecretMetadata keeps the cached representation free of the
-// annotation kubectl apply writes, which carries the Secret's own data.
-func TestStripSecretMetadata(t *testing.T) {
+// TestStripSourceMetadata keeps cached metadata free of annotations that can
+// carry the source's complete contents.
+func TestStripSourceMetadata(t *testing.T) {
 	t.Parallel()
 
 	const lastApplied = "kubectl.kubernetes.io/last-applied-configuration"
@@ -125,6 +132,13 @@ func TestStripSecretMetadata(t *testing.T) {
 			}},
 		},
 		{
+			name: "a typed ConfigMap is stripped the same way",
+			obj: &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+				Name:        "config",
+				Annotations: map[string]string{lastApplied: `{"data":{"content":"private"}}`},
+			}},
+		},
+		{
 			name: "an object without metadata passes through",
 			obj:  toolscache.DeletedFinalStateUnknown{Key: "default/cert"},
 		},
@@ -133,9 +147,9 @@ func TestStripSecretMetadata(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := stripSecretMetadata(tt.obj)
+			got, err := stripSourceMetadata(tt.obj)
 			if err != nil {
-				t.Fatalf("stripSecretMetadata() error = %v", err)
+				t.Fatalf("stripSourceMetadata() error = %v", err)
 			}
 			accessor, accessorErr := apimeta.Accessor(got)
 			if accessorErr != nil {

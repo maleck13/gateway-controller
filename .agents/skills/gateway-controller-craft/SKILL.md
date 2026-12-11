@@ -71,26 +71,34 @@ The suite-selection rules live in `test/README.md`. This skill covers the
 
 - Inventory every `Get`/`List`/`Watch` the change adds. For each: cached client
   or direct client, and why is that correct here?
-- The manager cache is label-scoped for the owned child types (ConfigMap,
-  Deployment, Service — see `CacheOptions()`, which selects on the managed-by
-  label). A scoped cache reports unlabeled or foreign objects as absent, so
-  reads of children bypass it: `ClientOptions()` disables cache-backed reads
-  for those types, and the reconcilers use their ordinary client. A new child
-  type needs all three wirings — `Owns()` for events, `CacheOptions()`
-  scoping plus the managed-by label (`setManagedByLabel` converges pre-label
-  children onto it), and `ClientOptions()` `DisableFor` for reads. Miss the
-  last and an existing unlabeled child reads as absent: reconciliation loops
-  on a create that fails `AlreadyExists`. Test the miss: a foreign object
-  occupying the name, and a child missing the label.
-- Secrets are never cached: the reconciler reads them through its `APIReader`
-  (wired from `mgr.GetAPIReader()` in `AddToManager`), one `Get` at a time.
-  The controller requests only `get` on Secrets, so a cache-backed read would
-  start an informer whose list/watch the RBAC denies; the dedicated reader
-  also keeps Secret reads correct inside a downstream manager this controller
-  does not configure, where `ClientOptions()` is not in force. Referenced
-  Secrets are not owned by the proxy, so nothing triggers a reconcile when
-  one appears; the unresolved path requeues to poll
-  (`unresolvedRefRequeueInterval`, 30s).
+- Deployment and Service caches are label-scoped on managed-by (see
+  `CacheOptions()`). A scoped cache hides unlabelled and foreign children, so
+  `ClientOptions()` disables cache-backed reads for these types. Otherwise a
+  child can appear absent and reconciliation loops on `AlreadyExists`.
+  Test a foreign object occupying the name and a child missing the label.
+  Owned children retain owner references and `setManagedByLabel`; event cache
+  selection does not replace ownership checks.
+- ConfigMaps and Secrets use unscoped metadata-only informers. ConfigMap
+  ownership events and file-source events share one metadata informer;
+  listener TLS and file-source events share the Secret metadata informer.
+  Cache transforms strip annotations and managed fields because last-applied
+  annotations can contain the full payload. Importers omitting `CacheOptions()`
+  must supply equivalent transforms; `AddToManager` cannot install them on an
+  existing cache. Metadata-only requests reduce retained data, not API authority.
+- Secret and ConfigMap contents are read through `APIReader` (wired from
+  `mgr.GetAPIReader()` in `AddToManager`), independently of `ClientOptions()`.
+  The GETs inside both ConfigMap publication `CreateOrUpdate` calls must use
+  this reader too. ConfigMap pruning lists metadata through the existing
+  informer. A typed cached ConfigMap/Secret Get or List starts a second informer
+  retaining full objects; test absence without creating that informer in the
+  test. `DisableFor` remains a defence for the shipped manager's typed reads.
+- Source indexes include kind and namespace/name, derived from inline Proxy
+  files and Policy files even when rendering fails or a source is absent.
+  Source events map through those indexes, then through the Policy-reference
+  index to consuming Proxies; Secret routing also retains TLS consumers.
+  Data-only changes must pass resourceVersion-based filtering. Retain the
+  30-second unresolved-reference poll as fallback. SecretEnv-only references
+  still rely on polling while unresolved and another event after resolution.
 - Any type touched through the cached client starts an informer for it —
   cluster-wide unless scoped. Say what each new cached type adds to memory and
   watch traffic.
@@ -102,8 +110,9 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   documents, list results), and can any of it be Secret or credential
   material? Secret reads check key presence only; data never reaches status,
   logs, or rendered config.
-- RBAC must match actual access exactly (Secrets: `get` only, never
-  list/watch). `make manifests` regenerates `config/rbac/role.yaml`;
+- RBAC must match actual access: Secrets require `get`, `list`, and `watch`,
+  never source mutation. Treat the cluster-wide read grant as privileged even
+  with metadata-only requests. `make manifests` regenerates `config/rbac/role.yaml`;
   `make verify` catches drift between markers and committed manifests.
 
 ## Axis 2 — Reconciliation and convergence
@@ -157,9 +166,10 @@ The suite-selection rules live in `test/README.md`. This skill covers the
 **Trigger question:** *Which events reach the queue, what does each enqueue, and what happens on create, update, delete, and recreate?*
 
 - Inventory `For`/`Owns`/`Watches` per controller. Proxy: `For(Proxy)` with
-  an ignore-status-only update predicate (`ignoreStatusOnlyProxyUpdates`),
-  `Owns(ConfigMap, Deployment, Service)`, `Watches(Policy)` with create,
-  update, and delete handlers. Policy: `For(Policy)`, `Watches(Proxy)`.
+  `ignoreStatusOnlyProxyUpdates`, `Owns(ConfigMap)` with `OnlyMetadata`,
+  `Owns(Deployment, Service)`, Policy create/update/delete handlers, and
+  metadata-only Secret, ConfigMap and ServiceAccount source watches.
+  Policy: `For(Policy)`, `Watches(Proxy)` for spec changes.
 - Deletion: a deleted Policy's tracking entries die with it, but the proxy
   side outlives the deletion — its published configuration still contains
   the document and no other watch enqueues it — so Policy deletes are mapped
@@ -217,9 +227,11 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   in status: condition messages quoting spec content are truncated
   (`truncateToRuneBoundary`, `maxConditionMessageLen`) because the apiserver
   rejects oversized conditions.
-- Cache memory and API request volume: child informers are label-scoped;
-  Proxy and Policy stay unscoped because their count is the controller's own
-  usage. Count Gets and Patches per reconcile; note that every proxy with
+- Cache memory and API request volume: Deployment/Service informers are
+  label-scoped; ConfigMap, Secret and ServiceAccount metadata informers cover
+  the manager's namespace scope (cluster-wide by default). Proxy and Policy
+  stay unscoped because their count is the controller's own usage. Count Gets
+  and Patches per reconcile; note that every proxy with
   unresolved references polls every 30s — across many broken proxies that is
   real apiserver load.
 - Contention on shared resources: N proxies patch one popular policy's status;
@@ -286,9 +298,11 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   across namespaces — cleanup finds them via the index, and malformed
   user-written entries are skipped safely (`parseProxyKey`; status is
   user-writable and untrusted).
-- Deletion of referenced-but-unowned objects (Secrets, policies): nothing
-  triggers a reconcile by itself. Name the polling or watch that eventually
-  notices, or the stale state that results.
+- Deletion of referenced-but-unowned objects must reach their consumers:
+  Policy events use the Policy-reference index; TLS and file-source events
+  use their reference indexes. A Secret used only by SecretEnv has no event
+  mapping. Name the watch or polling path for each dependency, including any
+  stale state that persists after a successful reconcile stops polling.
 
 ## Axis 7 — API and security boundaries
 
@@ -318,8 +332,8 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   change to the allocated family set *before* publishing, with a message
   naming the way out. A controller restriction is not a Kubernetes
   restriction; state which rule applies.
-- Least privilege: RBAC markers match actual access exactly; Secrets are
-  get-only. The manager Deployment runs non-root, read-only root filesystem,
+- Least privilege: Secret RBAC is get/list/watch only, with no mutation;
+  metadata watches do not reduce that grant's authority. The manager Deployment runs non-root, read-only root filesystem,
   all capabilities dropped (`config/manager/manager.yaml`) — changes must not
   quietly need more.
 - Sensitive data: Secret values never appear in status, logs, conditions, or

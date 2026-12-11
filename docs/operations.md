@@ -121,14 +121,18 @@ the Proxy spec instead.
 
 ## Unresolved references
 
-Listener certificate Secrets are watched: creating, updating or deleting one
-enqueues every proxy whose listeners reference it, so both recovery and
-regression are reported without waiting for a poll. Other referenced Secrets
-(`secretEnv`, file sources) and file-source ConfigMaps are not watched. While
-one of those references is unresolved, the reconcile polls for it every 30
-seconds; after a successful reconcile no poll is scheduled, so a source
-deleted later is unnoticed until another event triggers a reconcile —
-`ResolvedRefs=True` goes stale in the meantime. Policies are watched: their create, edit, deletion, and
+Listener certificate Secrets and inline/Policy file-source Secrets and
+ConfigMaps are watched. Creation, data or metadata updates, deletion and
+recreation enqueue the consuming Proxies without a Proxy or Policy edit.
+Source indexes include unresolved references, so a later-created source can
+recover them; kind and namespace are part of each key. An unreferenced source
+enqueues no Proxies. Metadata-only edits still recheck resolution but do not
+change revisions or roll Pods.
+
+The reconcile retains its 30-second unresolved-reference poll as a fallback.
+Secrets referenced only by `secretEnv` have no event routing: recovery polls
+while unresolved, and deletion after resolution is noticed on a later reconcile.
+Policies are watched: their create, edit, deletion, and
 recreation events enqueue the referencing proxies. Proxy updates that
 change only `.status` reconcile nothing: the proxy controller filters
 them out, and the policy controller's Proxy watch enqueues policies
@@ -156,9 +160,10 @@ behavior when a reference is missing:
   retained Deployment references, so an unresolved reference in a spec
   change that has not published does not block replacement — only a Secret
   the published configuration itself needs, once missing, does.
-- A declared **file source** (an inline `files` Secret or ConfigMap) missing
+- A declared **file source** (an inline or Policy `files` Secret or ConfigMap) missing
   or lacking an explicitly-requested key: the same `UnresolvedRefs` reporting
-  and 30-second poll. A reference that selects a single `key` requires it
+  and 30-second fallback poll, with source events triggering earlier checks.
+  A reference that selects a single `key` requires it
   even when a sibling reference mounts the whole source; a whole-source
   projection tolerates any contents. Messages name the chain, kind, source,
   and key — never values. A `praxis://files` URI that is malformed or names
@@ -190,32 +195,31 @@ The access posture behind those grants:
 
 - **Secret contents are never cached.** Each reference resolves as one direct
   `Get` through the uncached reader. The manager does run one cluster-wide
-  Secret watch, for listener certificate rotation, but it is metadata-only
+  Secret watch, for listener certificates and file sources, but it is metadata-only
   (`PartialObjectMetadata`): the informer holds names, namespaces, labels and
   resource versions, never `data`. A cache transform additionally strips
   annotations and managed fields, because `kubectl apply` records the whole
   object — `data` included — in
   `kubectl.kubernetes.io/last-applied-configuration`.
-- **The Secret watch is unfiltered**, so it caches metadata for every Secret in
-  the cluster and wakes the controller on every Secret write. No selector can
-  describe the set a listener may reference: the Secrets are user-owned, so the
-  controller cannot label them, and selecting on `type=kubernetes.io/tls` would
-  drop events for the Opaque Secrets that reference resolution accepts today.
-  The fan-out of each event is bounded by the certificate field index below,
-  which maps an unreferenced Secret to no proxies.
-- **Child caches are label-scoped** on `app.kubernetes.io/managed-by:
-  gateway-controller`, bounding those informers to this controller's children
-  (three per Proxy) — the Secret metadata watch above is the one informer that
-  is not bounded this way. Owned children, Secrets, and file-source ConfigMaps
-  are read through the direct client because the scoped cache reports
-  unlabeled or foreign objects as
-  absent — which also keeps the adoption guard and the
-  `default/kubernetes` Service family read working.
+- **ConfigMap and Secret metadata watches are unfiltered**, retaining metadata
+  for all such objects cluster-wide in the shipped manager. Source and TLS
+  reference indexes bound event fan-out to affected consumers. User-owned
+  sources are never labelled or changed. ConfigMap metadata has the same
+  annotation/managed-field stripping as Secret metadata, and its informer also
+  delivers owned ConfigMap events. Contents are read through the direct reader,
+  including native and Policy-document publication reads in embedded managers
+  that omit `ClientOptions()`. Pruning lists metadata through that same informer.
+- **Deployment and Service caches are label-scoped** on
+  `app.kubernetes.io/managed-by: gateway-controller`. Direct reads keep foreign
+  and unlabelled children visible to ownership guards and permit the
+  `default/kubernetes` Service family read. ServiceAccounts have their own
+  unscoped metadata-only watch and direct content reads.
 - **Proxy and Policy informers stay unscoped** — their count is the
   controller's own usage.
-- Lists against the custom resources go through field indexes
-  (`.spec.filterChains.policyRef`, `.status.programmedBy`,
-  `.spec.listeners.tls.certificateRef`), not unbounded namespace lists.
+- Lists against the custom resources go through Policy-reference, ProgrammedBy,
+  TLS, ServiceAccount and file-source field indexes. Source lookup first finds
+  inline consumers and Policies by kind/namespace/name, then consuming Proxies
+  through the Policy-reference index. It does not scan every Proxy or Policy.
 
 ## Secret handling
 
@@ -233,8 +237,10 @@ Rotation changes none of the three hashes and triggers no rollout. The runtime
 must reread the file to serve the replacement; see the
 [listener TLS guide](guides/listener-tls.md) for supported-runtime behaviour.
 
-Secrets referenced only by `secretEnv` or file sources do not enqueue proxies
-when their content changes. Consumers of mounted files must reread them.
+Secret file-source changes also enqueue their inline and Policy consumers.
+Successful re-resolution does not prove a runtime reload: consumers of mounted
+files must reread them. Secrets referenced only by `secretEnv` do not enqueue
+Proxies when their content changes.
 [Secret environment values remain fixed until the container restarts](https://kubernetes.io/docs/tasks/inject-data-application/distribute-credentials-secure/#define-container-environment-variables-using-secret-data).
 Any `spec.secretEnv` change
 edits the pod template and rolls out new pods (the field is part of the
@@ -316,6 +322,10 @@ Current behavior, tracked in issues — documented as-is, not promised:
 
 ## Scaling notes
 
+- ConfigMap, Secret and ServiceAccount metadata caches grow with cluster-wide
+  resource counts, independently of how many sources Proxies reference.
+  ConfigMap and Secret payloads and annotations are excluded. Source-reference
+  indexes bound event fan-out to affected consumers, not informer memory.
 - A rendered proxy ConfigMap embeds the rendered entry of every referenced
   policy (its typed filter options), and the per-proxy policies ConfigMap
   embeds a copy of each referenced document, so N proxies referencing one

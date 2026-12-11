@@ -214,8 +214,8 @@ var _ = Describe("Policy document publication", func() {
 		}
 		Expect(k8sClient.Create(ctx, secret)).To(Succeed())
 		DeferCleanup(func(ctx context.Context) error { return client.IgnoreNotFound(k8sClient.Delete(ctx, secret)) })
-		// Sources are polled every 30s rather than watched. A metadata update
-		// enqueues recovery without bypassing the manager's serialisation.
+		// Enqueue explicitly here to keep this publication test independent of
+		// watch timing; real source event delivery is covered separately.
 		enqueuePolicyFileRecovery(ctx, proxy, "secret-created")
 		expectUnresolvedPolicyFiles(ctx, proxy, `lacks key "token"`)
 		secret.Data[key] = []byte("private-value")

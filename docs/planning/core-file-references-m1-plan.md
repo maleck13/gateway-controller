@@ -18,8 +18,8 @@ still required; publication and mounting do not prove that a runtime reads a fil
 | 1A–1C — API and layout foundation | Submit file declarations using the validated Core API fields. | Implemented foundation; usable file delivery starts at 1D. Parsing and layout planning alone do not publish mounts. |
 | 1D — Inline file references | Declare same-namespace Secret/ConfigMap dependencies on an inline filter, use `praxis://files/<alias>` in its configuration and receive read-only mounts with missing-source/key status. | Implemented. Remaining runtime checks are open; successful mounting does not establish filter consumption. |
 | 1E-i / 1E-ii — Policy documents and files | Reference a Policy whose document is published and mounted; use aliases for files in the Policy's namespace when the consuming Proxy is in that namespace. | Implemented. Cross-namespace Policies declaring source files remain blocked until M3. The Policy file-reference runtime spec remains skipped. |
-| 1F-i — Metadata cache and importer safety | Embed Core in another manager while ConfigMap publication reads remain uncached and ownership watches retain metadata only, including without `ClientOptions()`. | Pending. #146 already supplies the Secret metadata/TLS watch foundation; ConfigMap conversion and importer regression coverage remain. |
-| 1F-ii — Dependency event routing | Create, update, delete or recreate referenced sources and have affected inline/Policy consumers re-resolve without editing their Proxy or Policy. | Pending. Includes real-event recovery tests and proof that source label/annotation changes cause no rollout. Data updates do not themselves imply a rollout or runtime reload. |
+| 1F-i — Metadata cache and importer safety | Embed Core in another manager while ConfigMap publication reads remain uncached and ownership watches retain metadata only, including without `ClientOptions()`. | Implemented and verified together with 1F-ii. ConfigMap/Secret annotations and managed fields are stripped; both ConfigMap publishers and pruning avoid typed cache reads. |
+| 1F-ii — Dependency event routing | Create, update, delete or recreate referenced sources and have affected inline/Policy consumers re-resolve without editing their Proxy or Policy. | Implemented with indexed metadata-event routing and real-manager coverage. Source metadata edits recheck dependencies without Deployment writes. Data updates do not themselves imply a rollout or runtime reload. |
 | 1G / 1H — Operator guidance and runtime closeout | Follow verified examples and check the demonstrated update/rollout behaviour on a real cluster. | Guide completion and runtime evidence remain open. All outstanding M1 acceptance checks, including actual file-consumption evidence, must be resolved before declaring M1 complete. |
 
 ## Implementation context
@@ -29,6 +29,11 @@ still required; publication and mounting do not prove that a runtime reads a fil
 **Tech Stack:** Go, controller-runtime, kubebuilder CRDs + CEL, envtest, kind e2e.
 
 **Spec:** [docs/design/core-file-dependencies.md](../design/core-file-dependencies.md), [docs/design/example-mappings.md](../design/example-mappings.md). Breakdown: [core-file-references-plan.md](core-file-references-plan.md).
+
+**Current status (2026-12-11):** The combined 1F implementation has passed
+verification, and its implementation and test files are committed. M1 guide
+completion and runtime closeout remain open. The following earlier audit records
+the pre-1F baseline.
 
 **Status audit (2026-12-10):** The 1A–1E controller implementation is committed
 in this checkout; remaining Policy runtime checks are still open. PR
@@ -494,6 +499,22 @@ renderer. Keep runtime verification tracked separately in Step 5.
 
 ## Task 1F — Metadata watches + late-source retry
 
+**Delivery (2026-12-11):** Ship 1F-i and 1F-ii together in one PR. Keep the
+subsections below as implementation and verification stages: establish cache
+safety first, then source-event routing and its real-watch coverage.
+
+**Verification (2026-12-11):** Unit and integration race suites, lint, build,
+`make verify` (including generated-output and Core consumer checks), and
+`go mod tidy -diff` passed. The isolated-manager test omits `ClientOptions()`
+and exercises both ConfigMap publishers, owned metadata events, source
+lifecycles, namespace isolation, annotation stripping and metadata edits without
+Deployment/source writes. Mutations that conflated source kinds, used cached
+publication reads or filtered Secret updates by generation failed the expected
+tests. Envtest does not establish RBAC enforcement, kubelet projection or runtime
+file consumption; those remain in the M1 runtime closeout.
+
+- [x] **Implementation and test files committed:** complete through `7d61218`.
+
 Replace the earlier automatic source-labelling proposal. Watch Secret/ConfigMap
 metadata in supported namespaces and read contents through APIReader. No
 user-owned source labels or discovery writes are needed.
@@ -509,42 +530,44 @@ Secret list/watch permissions also authorise fetching complete Secret objects.
 Consolidates former 1F-i-a and the remaining verification from 1F-i-b. The
 Secret foundation is already merged in #146 (`e3ef03f`); do not implement it
 again. The merged code contains `WatchesMetadata`, `IndexTLSSecretRef`,
-`stripSecretMetadata`, the real-cache annotation test and updated Secret access
-guidance in `docs/PRAXIS_CORE_IMPORT.md`. TLS-specific coverage does not complete
+`stripSecretMetadata` (generalised to `stripSourceMetadata` in 1F), the real-cache
+annotation test and updated Secret access guidance in `docs/PRAXIS_CORE_IMPORT.md`.
+TLS-specific coverage does not complete
 general file-source or Policy routing.
 
 **Dependencies:** implemented M1 publication and merged #146.
 **Implementation/test files:** `pkg/controller/praxis/manager_options.go`,
-`manager_options_test.go`, `proxy_controller.go`, `proxy_controller_test.go`,
-`test/integration/proxy_cache_scoping_test.go`. Update the public access contract
+`manager_options_test.go`, `configmap_client.go`, `configmap_cache_test.go`,
+`proxy_controller.go` and the isolated-manager coverage shared with 1F-ii in
+`test/integration/proxy_file_source_watches_test.go`. Update the public access contract
 in `docs/PRAXIS_CORE_IMPORT.md` in the same change.
 
-- [ ] Write failing wiring tests, then convert ConfigMap `Owns` to
+- [x] Write failing wiring tests, then convert ConfigMap `Owns` to
   `builder.OnlyMetadata`. Remove its managed-by cache selector; retain
   Deployment/Service selectors and owner-based mapping. Strip annotations and
   managed fields from cached ConfigMap metadata so last-applied annotations
   cannot retain source contents. Keep labels, owner references, identity and
   resourceVersion needed for event mapping. General source-event mapping is
   owned by 1F-ii; do not add a placeholder handler here.
-- [ ] Keep all ConfigMap content reads uncached, including both native and
+- [x] Keep all ConfigMap content reads uncached, including both native and
   Policy-document `CreateOrUpdate` GETs, even when an importer omits
   `ClientOptions()` and supplies a cache-backed manager client. Retain direct
   source reads and `DisableFor`; preserve foreign-owner protection, labels,
   configuration contents and idempotent publication. Never mutate source
   ConfigMaps or expand their existing RBAC.
-- [ ] Add an isolated-manager envtest using `AddToManager` without
+- [x] Add an isolated-manager envtest using `AddToManager` without
   `ClientOptions()`. Exercise creation/update of both owned ConfigMap kinds,
   ownership-event recovery and unlabelled-source reads. Prove the informer
   retains metadata only and that publication starts no typed ConfigMap informer;
   the observation itself must not request/create one. Verify annotation
   stripping. Update the import guide's ConfigMap access description in the same
   change, preserving its now-implemented Secret access contract.
-- [ ] Retain one metadata-only Secret informer, TLS event mapping and regression
+- [x] Retain one metadata-only Secret informer, TLS event mapping and regression
   tests, get/list/watch-only Secret RBAC, direct `APIReader` content reads and
   `DisableFor`. Verify annotations/managed fields cannot retain Secret content;
   reuse or generalise the existing transform and real-cache regression.
   Do not count TLS-only indexing as file-reference or Policy event coverage.
-- [ ] Check `docs/PRAXIS_CORE_IMPORT.md`, manager comments, operator RBAC/upgrade
+- [x] Check `docs/PRAXIS_CORE_IMPORT.md`, manager comments, operator RBAC/upgrade
   guidance and the canonical repository skill against the merged code. Preserve
   the documented Secret get/list/watch permissions, metadata-only informer,
   importer-independent `APIReader` reads and importer cache-transform contract;
@@ -565,27 +588,27 @@ handoff; all former integration acceptance checks remain required.
 `test/integration/proxy_file_source_watches_test.go` and the existing
 `test/integration/proxy_cache_scoping_test.go` where extension is needed.
 
-- [ ] Index inline Proxy files and Policy.spec.files by kind and namespace/name,
+- [x] Index inline Proxy files and Policy.spec.files by kind and namespace/name,
   even when the source is absent or rendering fails. Install indexes through
   existing layer setup; do not duplicate registration at call sites.
-- [ ] Map source create/update/delete to same-namespace inline consumers and
+- [x] Map source create/update/delete to same-namespace inline consumers and
   Policies, then use the Policy reference index to enqueue consuming Proxies.
   Deduplicate; unchanged events and unrelated sources enqueue no consumers.
   Preserve status-only Proxy/Policy update filtering. Extend the existing
   Secret-watch routing from #146 to include these consumers while retaining
   TLS consumers; share the ConfigMap metadata informer established in 1F-i.
-- [ ] Handle PartialObjectMetadata without concrete Secret/ConfigMap casts.
+- [x] Handle PartialObjectMetadata without concrete Secret/ConfigMap casts.
   Data-only updates change resourceVersion and must pass the predicate;
   generation-only filtering misses them. Retain unresolved-source retry as
   fallback; no label discovery loop is required.
 
-- [ ] Later-created sources resolve without Proxy/Policy edits. Data updates,
+- [x] Later-created sources resolve without Proxy/Policy edits. Data updates,
   key removal, deletion and recreation refresh affected status. Cover inline
   and Policy consumers, shared sources and equal names in different namespaces.
-- [ ] Verify real metadata events, direct content reads, no source label writes,
+- [x] Verify real metadata events, direct content reads, no source label writes,
   get/list/watch Secret permissions and generated ConfigMap ownership events.
   Unrelated sources and status-only updates do not fan out to unrelated Proxies.
-- [ ] Add an envtest with a manager built without `ClientOptions()`, registered
+- [x] Add an envtest with a manager built without `ClientOptions()`, registered
   through `AddToManager`. Exercise creation and update of both native-config
   and Policy-document ConfigMaps with the manager's cache-backed client supplied
   to the reconciler, covering the GET performed by `CreateOrUpdate`.
@@ -594,7 +617,7 @@ handoff; all former integration acceptance checks remain required.
   events. Observe informer creation without requesting a typed informer from
   the test itself. Reuse the 1F-i regression rather than duplicate its fixture;
   extend it here only for the additional source/Policy event paths.
-- [ ] Label-only and annotation-only source edits reach reconciliation but leave
+- [x] Label-only and annotation-only source edits reach reconciliation but leave
   desired/startup/layout identities and the Pod template unchanged. Prove the
   real watch delivered the event so a missing watch cannot make the test pass;
   assert no unnecessary Deployment updates at the client boundary where
@@ -628,7 +651,7 @@ root README link and remaining example validation still need completion.
 
 - [ ] **Step 1 — Complete the existing guide:**
   - the `files` field: `name`, `secretRef`/`configMapRef`, optional `key`.
-  - `praxis://files/<name>` (single source) and bare `praxis://files` (chain root) URI forms, where each resolves on disk (`/var/run/praxis/filter-chains/<chain>/files/<ns>/<source>[/<key>]`), and that the bare root requires at least one declared file in the chain.
+  - `praxis://files/<name>` (single source) and bare `praxis://files` (chain root) URI forms, where each resolves on disk (`/var/run/praxis/filter-chains/<chain>/files/<ns>/<source>[/<key>]`). The bare root requires a Secret/ConfigMap declaration in that inline filter's or Policy's own files list; another filter's declarations or token-only references do not satisfy it.
   - **same-namespace rule** for M1 (Policy cross-namespace copy is M3, out of scope); for Policy refs, note the file lives in the Policy's namespace.
   - reading `ResolvedRefs` to confirm resolution; what a `false` condition means (missing source/key).
   - a complete worked example: Secret + Proxy with an inline filter referencing it; and a Policy `spec.files` example once 1E-ii lands.
@@ -639,21 +662,22 @@ root README link and remaining example validation still need completion.
 
 ---
 
-## Task 1H — E2E update/rollout lifecycle coverage
+## Task 1H — E2E lifecycle and runtime closeout
 
-Close the e2e gap: existing file-ref e2e specs (`proxy_files_test.go`,
-`proxy_policy_test.go`) only assert initial creation (flow 1). The update flows
-(2/3 content edit, 4 mount-layout change) had unit/envtest coverage but no proof
-on a running Proxy.
+Run and extend the existing file-reference specs (`proxy_files_test.go`,
+`proxy_policy_test.go`). Inline creation and content/layout update scenarios
+are written; the Policy file-reference fixture remains skipped. Complete both
+the controller lifecycle checks and the design's required evidence that a real
+consumer reads a mounted file before declaring M1 complete.
 
-Scope is the **controller contract**, not filter behaviour: a running Proxy's job
-is done when the Deployment and referenced resources are correct and pods roll
-only when the mount layout changes. The e2e therefore asserts pod identity
-(rolled vs not) and referenced resources (ConfigMap name, mounts, rewritten
-paths) — not that Praxis reads the file.
+Pod identity and resource checks establish rollout behaviour. They do not
+establish file consumption: require an observable request outcome that depends
+on mounted file contents. Follow the selected consumer's verified reload rules;
+an explicit test/operator restart must not be attributed to the controller.
 
 **Files:**
 - Modify: `test/e2e/proxy_files_test.go`
+- Modify: `test/e2e/proxy_policy_test.go`
 
 - [x] **Step 1 — Lifecycle spec (flows 1→2/3→4):** create (keyed ref) → rotate
   Secret content + edit a non-mount filter field → assert in-place republish,
@@ -661,35 +685,37 @@ paths) — not that Praxis reads the file.
   `Consistently`) → switch keyed→whole-source → assert **rollout** (new config
   ConfigMap name, fresh pod UID, whole-source volume). Added
   `staticResponseFileConfig` and `proxyPodUIDs` helpers. Gates green (vet,
-  gofmt, golangci-lint); not yet run under kind.
+  gofmt, golangci-lint); runtime execution evidence is tracked separately in Step 2.
 - [ ] **Step 2 — Run under kind** (`make test-e2e`) with a verified image.
   - Inline-filter file-ref specs (`proxy_files_test.go`) and the file-less
     Policy spec (`proxy_policy_test.go`) run against the pinned PPE image.
   - The **Policy file-ref** spec (`proxy_policy_test.go`, "resolves a Policy's
-    spec.files…") is **skipped** (`Skip`): see the PPE blocker below.
+    spec.files…") is **skipped** (`Skip`); replace or validate its fixture as
+    described below before counting it as runtime evidence.
+- [ ] **Step 3 — Verify actual file consumption:** assess the guide's
+  `global.attribute_files` example against the exact e2e runtime image and
+  replace the legacy Policy fixture if supported. Prove that mounted file data
+  affects a real request outcome. Verify update behaviour using the consumer's
+  documented reread/reload requirements; do not infer it from a rewritten path
+  or a ready Pod. A custom test filter is an option only if a suitable existing
+  consumer cannot demonstrate the required contract.
+- [ ] **Step 4 — Remove a reference and its use (flow 5):** prove mount removal,
+  the required layout rollout and post-rollout revision cleanup, while leaving
+  the user-owned source untouched.
+- [ ] **Step 5 — Delete and recreate a source (flow 6):** prove unresolved status
+  and recovery without editing the Proxy or Policy, including the deployed
+  manager's RBAC and watch wiring. Record the consumer's observed behaviour
+  separately from dependency status; do not assume immediate file loss or
+  credential revocation.
 
-**Blocked on PPE (not a controller defect):**
-- The **Policy file-ref e2e** cannot boot against the current pinned Praxis
-  Policy Engine image. A file-referencing Policy document must carry the
-  `praxis://files` URI in a registered policy-document plugin's config (the
-  smallest free-string carrier found is `audit/logger`'s `config.source`), but
-  PPE registers no such plugin — config load fails with `no factory registered
-  for plugin kind`. api-key / audit plugins are "not in the examples yet"
-  (user, 2026-12-04). The controller-side contract (URI rewrite, per-chain
-  document keying `<chain>_<ns>_<name>.yaml`, source projection/mount) is
-  covered by unit + integration tests. Un-skip the spec once PPE ships a
-  policy-document plugin whose config accepts a free string.
-
-**Deferred (follow-up, not this task):**
-- **Runtime consumption assertion.** The design doc's acceptance criteria
-  ("E2E must verify file consumption … in a running Proxy") is **not** met: no
-  spec proves Praxis reads a mounted file, because `static_response` cannot
-  surface file content. Needs a **custom test filter** compiled into the e2e
-  Praxis image whose response depends on file content (e.g. rotate a key →
-  observable response change). Until then, e2e covers the controller contract
-  only.
-- E2E for flows 5 (remove reference) and 6 (delete source → unresolved →
-  recover); currently envtest-only.
+**Historical fixture finding (2026-12-04):** the existing Policy spec carries a
+URI in `audit/logger.config.source`, a label rather than an opened file. Its
+plugin could not boot in the tested image (`no factory registered for plugin
+kind`); api-key/audit plugins were reported as "not in the examples yet".
+This explains the current `Skip`, but does not establish that every
+file-consuming Policy feature is unavailable. The newer guide's
+`global.attribute_files` example is a candidate to validate, not recorded e2e
+proof. Keep the runtime checks open until the replacement fixture runs.
 
 ---
 

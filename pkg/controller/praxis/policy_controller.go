@@ -216,6 +216,11 @@ func SetupIndexes(ctx context.Context, indexer client.FieldIndexer) error {
 	if err := indexer.IndexField(ctx, &praxisv1alpha1.Policy{}, IndexProgrammedBy, extractProgrammedBy); err != nil {
 		return fmt.Errorf("index policy programmedBy: %w", err)
 	}
+	for _, obj := range []client.Object{&praxisv1alpha1.Proxy{}, &praxisv1alpha1.Policy{}} {
+		if err := indexer.IndexField(ctx, obj, indexFileSource, extractFileSourceRefs); err != nil {
+			return fmt.Errorf("index %T file sources: %w", obj, err)
+		}
+	}
 	return nil
 }
 

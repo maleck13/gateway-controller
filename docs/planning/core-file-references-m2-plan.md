@@ -6,6 +6,10 @@ and seven remain pending. The remaining M1 ConfigMap work remains open.
 Task checkboxes are the canonical M2 task list, following the M1 convention.
 No additional GitHub issues have been created for these tasks.
 
+M1 update (2026-12-11): ConfigMap cache/importer safety and general source-event
+routing are implemented and verified in the combined 1F change. M1 guide and
+runtime verification remain open; the M2 task status above is unchanged.
+
 Tracking: [#93](https://github.com/praxis-proxy/gateway-controller/issues/93).
 Source: [design](../design/core-file-dependencies.md#proxy-owned-service-account-token-projections).
 Milestones: [overview](core-file-references-plan.md).

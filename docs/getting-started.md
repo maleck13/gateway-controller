@@ -333,12 +333,14 @@ kubectl -n praxis-demo get proxy demo -o jsonpath='{.status.servingReplicas}{"\n
 
 ## 7. Break a reference: unresolved refs and the 30-second poll
 
-Referenced Secrets are not watched, so their (re)appearance cannot trigger
-a reconcile. While a reference is unresolved, the reconcile polls for it
+Secrets referenced only by `secretEnv` have no event routing, so their
+(re)appearance cannot trigger a reconcile. While a reference is unresolved,
+the reconcile polls for it
 every 30 seconds; once a reconcile succeeds the polling stops, so a Secret
 deleted afterwards is not noticed until another event triggers a reconcile —
-`ResolvedRefs=True` goes stale in the meantime. (Policies are watched: a
-Policy's creation, edit, or deletion enqueues the proxies referencing it.)
+`ResolvedRefs=True` goes stale in the meantime. Listener TLS Secrets and
+inline/Policy file sources are watched, so their changes trigger rechecks.
+Policies are also watched: creation, edit and deletion enqueue their consumers.
 Create a Proxy whose `secretEnv` points at a Secret that does not exist
 yet:
 

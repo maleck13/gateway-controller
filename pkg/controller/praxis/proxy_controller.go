@@ -568,10 +568,7 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 	}
 	// File projections resolve against same-namespace Secrets/ConfigMaps.
 	// Both are read uncached via APIReader, like the TLS and SecretEnv
-	// Secrets above: the only Secret informer is metadata-only and holds no
-	// Data, and the ConfigMap informer cache is scoped to
-	// managed-by=gateway-controller, so a cached read would miss
-	// unlabeled user-owned ConfigMap sources. Every key a
+	// Secrets above: both source informers retain metadata only. Every key a
 	// reference explicitly requested (proj.RequiredKeys) must be present, even
 	// when the whole source is mounted — a sibling reference may mount the
 	// whole source while another names a specific key, and that key is still
@@ -679,7 +676,7 @@ func (r *ProxyReconciler) reconcileConfigMap(ctx context.Context, proxy *praxisv
 			Namespace: proxy.Namespace,
 		},
 	}
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, desired, func() error {
+	_, err := controllerutil.CreateOrUpdate(ctx, uncachedGetClient{Client: r.Client, reader: r.APIReader}, desired, func() error {
 		if err := ensureControlledBy(desired, proxy, schema.GroupResource{Group: "", Resource: "configmaps"}); err != nil {
 			return err
 		}
@@ -734,7 +731,7 @@ func (r *ProxyReconciler) reconcilePolicyDocuments(ctx context.Context, proxy *p
 			Namespace: proxy.Namespace,
 		},
 	}
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, desired, func() error {
+	_, err := controllerutil.CreateOrUpdate(ctx, uncachedGetClient{Client: r.Client, reader: r.APIReader}, desired, func() error {
 		if err := ensureControlledBy(desired, proxy, schema.GroupResource{Group: "", Resource: "configmaps"}); err != nil {
 			return err
 		}
@@ -815,7 +812,10 @@ func deploymentRolledOut(dep *appsv1.Deployment) bool {
 // every orphan regardless of age, and across proxy renames — is
 // deferred to a later milestone.
 func (r *ProxyReconciler) pruneOrphanConfigMaps(ctx context.Context, proxy *praxisv1alpha1.Proxy, keepNames ...string) (bool, error) {
-	var configMaps corev1.ConfigMapList
+	// The ownership watch already maintains this metadata informer. A typed
+	// list would create a second informer retaining complete ConfigMap data.
+	configMaps := metav1.PartialObjectMetadataList{}
+	configMaps.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMapList"))
 	if err := r.List(ctx, &configMaps, client.InNamespace(proxy.Namespace), client.MatchingLabels{managedByLabel: managedByValue}); err != nil {
 		return false, fmt.Errorf("list configmaps: %w", err)
 	}
@@ -842,7 +842,7 @@ func (r *ProxyReconciler) pruneOrphanConfigMaps(ctx context.Context, proxy *prax
 		}
 		return false
 	}
-	var orphans []corev1.ConfigMap
+	var orphans []metav1.PartialObjectMetadata
 	for _, cm := range configMaps.Items {
 		if keep[cm.Name] {
 			continue
@@ -853,6 +853,7 @@ func (r *ProxyReconciler) pruneOrphanConfigMaps(ctx context.Context, proxy *prax
 		if !metav1.IsControlledBy(&cm, proxy) {
 			continue
 		}
+		cm.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMap"))
 		orphans = append(orphans, cm)
 	}
 	if len(orphans) == 0 {
@@ -1466,7 +1467,7 @@ func (r *ProxyReconciler) updateReadyStatus(ctx context.Context, proxy *praxisv1
 func (r *ProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&praxisv1alpha1.Proxy{}, builder.WithPredicates(ignoreStatusOnlyProxyUpdates())).
-		Owns(&corev1.ConfigMap{}).
+		Owns(&corev1.ConfigMap{}, builder.OnlyMetadata).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Watches(&praxisv1alpha1.Policy{}, &handler.Funcs{
@@ -1474,13 +1475,13 @@ func (r *ProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			UpdateFunc: r.enqueuePolicyUpdateProxies,
 			DeleteFunc: r.enqueuePolicyDeleteProxies,
 		}).
-		// Referenced TLS Secrets are user-owned, so no owner reference
-		// enqueues their proxies. The watch is metadata-only: a changed
-		// resource version is signal enough to re-resolve, and contents
-		// stay out of the cache. It is unfiltered because no selector
-		// describes the referenced set; IndexTLSSecretRef bounds the
-		// fan-out.
-		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mapSecretToProxies)).
+		// User-owned sources have no owner reference to enqueue consumers.
+		// Metadata resource versions signal changes without caching contents;
+		// source and TLS indexes bound fan-out.
+		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mapSecretToProxies),
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
+		WatchesMetadata(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.mapConfigMapToProxies),
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
 		// Same rationale for ServiceAccounts: the watch retains only metadata;
 		// IndexServiceAccountRef bounds
 		// the fan-out to proxies that reference the changed account.
@@ -1488,26 +1489,9 @@ func (r *ProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// mapSecretToProxies returns the proxies whose listeners reference the
-// Secret the event carries. A dropped or renamed certificateRef needs
-// no untracking: the index is recomputed on every proxy update.
+// mapSecretToProxies maps Secret metadata events to file and TLS consumers.
 func (r *ProxyReconciler) mapSecretToProxies(ctx context.Context, obj client.Object) []reconcile.Request {
-	secretKey := client.ObjectKeyFromObject(obj).String()
-	var proxies praxisv1alpha1.ProxyList
-	if err := r.List(ctx, &proxies, client.MatchingFields{IndexTLSSecretRef: secretKey}); err != nil {
-		log.FromContext(ctx).Error(err, "list proxies referencing tls secret", "secret", secretKey)
-		return nil
-	}
-	requests := make([]reconcile.Request, 0, len(proxies.Items))
-	for i := range proxies.Items {
-		requests = append(requests, reconcile.Request{
-			NamespacedName: types.NamespacedName{
-				Namespace: proxies.Items[i].Namespace,
-				Name:      proxies.Items[i].Name,
-			},
-		})
-	}
-	return requests
+	return r.mapFileSourceToProxies(ctx, obj, sourceKindSecret)
 }
 
 // mapServiceAccountToProxies returns the proxies whose spec explicitly

@@ -152,6 +152,8 @@ func TestMapSecretToProxies(t *testing.T) {
 			cl := proxyTestClientBuilder(proxyTestScheme(t)).
 				WithObjects(proxies()...).
 				WithIndex(&praxisv1alpha1.Proxy{}, IndexTLSSecretRef, extractTLSSecretRefs).
+				WithIndex(&praxisv1alpha1.Proxy{}, indexFileSource, extractFileSourceRefs).
+				WithIndex(&praxisv1alpha1.Policy{}, indexFileSource, extractFileSourceRefs).
 				Build()
 			r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: cl.Scheme()}
 

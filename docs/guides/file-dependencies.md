@@ -385,7 +385,10 @@ reference values are published byte-for-byte after validation.
   trigger a rollout. Policy document edits that preserve those paths and mounts
   update in place.
 - Missing sources or required keys report `ResolvedRefs=False`. Correct the
-  dependency and allow reconciliation to retry. Missing token declarations
+  dependency; source creation, key updates, deletion and recreation trigger
+  rechecks for affected inline and Policy consumers. Unresolved references
+  also retry every 30 seconds. Source metadata edits recheck dependencies
+  without changing the Pod template. Missing token declarations
   also report `ResolvedRefs=False`, but allow otherwise valid publication as
   described under [Missing declarations and account changes](#missing-declarations-and-account-changes).
 - Generated Policy documents have a combined limit of 1 MiB per Proxy, including

@@ -90,38 +90,40 @@ annotation.
 
 ## 4. Manager options
 
-This layer ships `CacheOptions()` and `ClientOptions()`, which label-scope the
-informers for the child objects it owns (ConfigMap, Deployment, Service) and
-route reads of those types past the cache. They are an optimisation, not a
-requirement, and you are not expected to adopt your dependency's manager
-configuration wholesale.
+This layer ships `CacheOptions()` and `ClientOptions()`. The cache options
+label-scope Deployment and Service informers to controller-managed children.
+ConfigMaps, Secrets and ServiceAccounts use unscoped metadata-only informers.
+The client options route typed reads of these built-in types past the cache.
+You can merge these settings into your own manager configuration.
 
-One thing is worth knowing if you do adopt them: **take both or neither.** The
-scoped cache reports an unlabelled or foreign object as absent, and the
-controller's refusal to adopt or overwrite a foreign object occupying a child
-name depends on reading those objects live. Applying the cache scoping without
-the client settings turns that check into a silent overwrite. If that pairing
-is awkward for you, say so and we will export a single helper that merges both
-into options you already own.
+If you adopt the Deployment and Service label selectors, retain the matching
+direct-read client settings. A scoped cache reports an unlabelled or foreign
+child as absent, leading to repeated `AlreadyExists` failures when publication
+attempts to create it. Live reads let the ownership guard report the conflict.
 
-Secrets do need one decision from you. Secret *contents* are safe either way:
-the layer reads them through `mgr.GetAPIReader()`, which bypasses the cache
-whatever your manager is configured to do. But the proxy controller runs one
-cluster-wide Secret watch, so that a rotated listener certificate reaches the
-running proxy without an edit, and that informer lives in **your** manager's
-cache.
+ConfigMap publication and Secret/ServiceAccount content reads use
+`mgr.GetAPIReader()` independently of `ClientOptions()`. This includes the
+GETs inside `CreateOrUpdate` for native-configuration and Policy-document
+ConfigMaps. ConfigMap pruning lists metadata through the existing informer;
+it does not start a typed ConfigMap informer. Avoid typed ConfigMap or Secret
+cache reads in your own code too: they create a second informer holding full
+objects.
 
-The watch is metadata-only (`PartialObjectMetadata`), so no `data` is cached.
-Metadata alone is not harmless: `kubectl apply` records the whole object,
-base64 `data` included, in `kubectl.kubernetes.io/last-applied-configuration`,
-so an informer that keeps annotations keeps private keys. `CacheOptions()`
-installs a transform on `v1/Secret` that strips annotations and managed
-fields. If you do not adopt `CacheOptions()`, install an equivalent transform
-yourself:
+The proxy controller watches ConfigMap and Secret metadata to re-resolve file
+dependencies, and retains listener certificate routing on the same Secret
+informer. Field indexes select the inline consumers and Policies, then the
+Proxies referencing those Policies. Sources need no controller labels or writes.
+
+Metadata alone can contain the payload: `kubectl apply` records the whole
+object in `kubectl.kubernetes.io/last-applied-configuration`. `CacheOptions()`
+therefore strips annotations and managed fields from both ConfigMap and Secret
+metadata, retaining labels, identity, resourceVersion and owner references.
+If you do not adopt `CacheOptions()`, install equivalent transforms yourself:
 
 ```go
 ctrl.Options{Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
     &corev1.Secret{}: {Transform: yourStrip},  // nil annotations, nil managedFields
+    &corev1.ConfigMap{}: {Transform: yourStrip},
 }}}
 ```
 
@@ -138,11 +140,13 @@ the watch and the field index it uses. Your RBAC role must include `get`,
 `config/rbac/role.yaml` includes this. Regenerate your role (section 3) to
 pick it up.
 
-Both watches are unscoped (cluster-wide) and bounded only by the field
-indexes that look up which Proxy objects reference the changed resource.
-The role includes `get`, `list`, and `watch` on both `secrets` and
-`serviceaccounts` — read both grants as privileged, since they give
-broad read access to those types cluster-wide.
+The shipped manager's ConfigMap, Secret and ServiceAccount metadata watches
+are cluster-wide; indexed lookups bound event fan-out, not cache scope. An
+importer that scopes its manager must cover the namespaces whose resources it
+serves. The generated role's existing ConfigMap permissions cover both source
+watching and owned-child publication. The role includes `get`, `list`, and
+`watch` on `secrets` and `serviceaccounts`; treat these as broad read grants.
+Metadata-only requests reduce retained data, not Kubernetes API authority.
 
 ## What is not covered
 

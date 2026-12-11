@@ -2,7 +2,7 @@
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| M1 | Same-namespace file references and Policy documents | Resolution, mounting and Policy-document publication implemented. Secret metadata/TLS watches landed in #146; cache/importer safety (1F-i), general source routing with integration coverage (1F-ii), remaining guide coverage/validation (1G) and e2e verification remain open. |
+| M1 | Same-namespace file references and Policy documents | Resolution, mounting, Policy-document publication, metadata cache/importer safety and indexed source-event routing implemented. Remaining guide coverage/validation (1G) and runtime verification remain open. |
 | M2 | Proxy-owned service account token projections | Identity, token mounts, account resolution and inline/Policy token aliases are implemented; checkpoints A and B passed. Seven consolidated tasks remain, starting with withdrawal. Cross-namespace Secret/ConfigMap sources remain blocked. Runtime proof and operator guidance remain open. |
 | M3 | Cross-namespace Secret/ConfigMap delivery | Proposed; no detailed plan yet. |
 
