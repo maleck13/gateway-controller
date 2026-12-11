@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"time"
@@ -9,9 +10,13 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/remotecommand"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 )
@@ -159,19 +164,8 @@ var _ = Describe("Proxy policy documents", func() {
 			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
 		})
 
-	It("resolves a Policy's spec.files in the published document and mounts the source",
+	It("uses a Policy file and removes its projection after a rollout",
 		SpecTimeout(10*time.Minute), func(ctx context.Context) {
-			// Pending Praxis Policy Engine support. Booting this spec needs a
-			// registered policy-document plugin whose config can carry the
-			// praxis://files reference (e.g. audit/logger or an api-key
-			// provider); the pinned PPE image registers none, so a
-			// file-referencing document fails config load ("no factory
-			// registered for plugin kind"). The controller-side contract this
-			// spec asserts — URI rewrite, per-chain document keying, and source
-			// projection/mount — is covered by the unit and integration tests;
-			// un-skip once PPE ships a suitable plugin.
-			Skip("pending Praxis Policy Engine support for a policy-document plugin that accepts a file reference")
-
 			image := praxisImage()
 
 			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "proxy-policy-files-e2e-"}}
@@ -183,46 +177,31 @@ var _ = Describe("Proxy policy documents", func() {
 				return client.IgnoreNotFound(k8sClient.Delete(ctx, namespace))
 			})
 
-			// The file source the Policy document references through
-			// praxis://files/keys, resolved in the Policy's (same) namespace.
+			const allow = "data:\n  demo:\n    allow_requests: true\n"
+			const deny = "data:\n  demo:\n    allow_requests: false\n"
 			source := &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: "api-keys", Namespace: namespace.Name},
-				Data:       map[string]string{"api-keys.json": "{}"},
+				Data:       map[string]string{"settings.yaml": allow},
 			}
 			Expect(k8sClient.Create(ctx, source)).To(Succeed())
 
-			// The document rides the praxis://files/keys reference in the audit
-			// logger's config.source — a free-form label string the runtime
-			// accepts (destination is stderr, so nothing on disk is opened).
-			// rewriteFileURIs rewrites any string equal to a praxis://files URI
-			// regardless of field name, so this exercises controller-side
-			// resolution, projection, and mounting without asserting the runtime
-			// consumes the file. The rest of the document is lifted from a
-			// verified Praxis policy example.
+			keyName := "settings.yaml"
+			const document = `engine_settings:
+  dispatch: policy
+global:
+  attribute_files:
+    - "praxis://files/keys"
+  authorization:
+    pre_invocation:
+      - "require(data.demo.allow_requests == true)"
+`
 			policy := &praxisv1alpha1.Policy{
 				ObjectMeta: metav1.ObjectMeta{Name: "guard", Namespace: namespace.Name},
 				Spec: praxisv1alpha1.PolicySpec{
-					Document: `engine_settings:
-  dispatch: policy
-plugins:
-  - name: audit-log
-    kind: audit/logger
-    hooks:
-      - cmf.tool_pre_invoke
-    mode: sequential
-    on_error: ignore
-    capabilities:
-      - read_subject
-      - read_client
-      - read_meta
-      - read_delegated_tokens
-    config:
-      destination: stderr
-      source: praxis://files/keys
-`,
+					Document: document,
 					Files: []praxisv1alpha1.FileReference{{
 						Name:         "keys",
-						ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "api-keys"},
+						ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "api-keys", Key: &keyName},
 					}},
 				},
 			}
@@ -244,7 +223,7 @@ plugins:
 								Kind:  praxisv1alpha1.PolicyKind,
 								Name:  "guard",
 							},
-						}},
+						}, {Name: "response", InlineFilter: staticResponse(policyResponseBody)}},
 					}},
 				},
 			}
@@ -256,6 +235,7 @@ plugins:
 			// A file-referencing policy's document is published per consuming
 			// chain, so the key carries the chain name ("main") as well.
 			documentKey := fmt.Sprintf("main_%s_%s.yaml", namespace.Name, "guard")
+			var oldConfig, oldPolicies string
 
 			By("waiting for a running Proxy whose policy document resolves and mounts its file source")
 			Eventually(func(gom Gomega, ctx context.Context) {
@@ -281,13 +261,16 @@ plugins:
 				}
 				gom.Expect(policyVol).NotTo(BeNil(), "expected a policies volume projecting from a ConfigMap")
 				gom.Expect(policyVol.ConfigMap).NotTo(BeNil())
+				oldConfig = configVolumeConfigMapName(deployment)
+				oldPolicies = policyVol.ConfigMap.Name
+				gom.Expect(oldConfig).NotTo(BeEmpty())
 
 				// The published document points the policy at the mounted file.
 				policies := &corev1.ConfigMap{}
 				policiesKey := client.ObjectKey{Namespace: namespace.Name, Name: policyVol.ConfigMap.Name}
 				gom.Expect(k8sClient.Get(ctx, policiesKey, policies)).To(Succeed())
 				gom.Expect(policies.Data).To(HaveKey(documentKey))
-				gom.Expect(policies.Data[documentKey]).To(ContainSubstring(sourceMount))
+				gom.Expect(policies.Data[documentKey]).To(ContainSubstring(sourceMount + "/settings.yaml"))
 				gom.Expect(policies.Data[documentKey]).NotTo(ContainSubstring("praxis://files"))
 
 				// The file source is mounted read-only where the document points.
@@ -300,6 +283,131 @@ plugins:
 				}
 				gom.Expect(mount).NotTo(BeNil(), "expected the policy file source mounted at %q", sourceMount)
 				gom.Expect(mount.ReadOnly).To(BeTrue())
+				original := &praxisv1alpha1.Policy{}
+				gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(policy), original)).To(Succeed())
+				gom.Expect(original.Spec.Document).To(Equal(document))
+				body, err := proxyServiceBody(ctx, key, proxyInitialPort)
+				gom.Expect(err).NotTo(HaveOccurred())
+				gom.Expect(body).To(Equal(policyResponseBody))
+			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("updating the source and explicitly replacing the Pod to reload startup attributes")
+			sourceKey := client.ObjectKeyFromObject(source)
+			currentSource := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, sourceKey, currentSource)).To(Succeed())
+			currentSource.Data["settings.yaml"] = deny
+			Expect(k8sClient.Update(ctx, currentSource)).To(Succeed())
+			var pod corev1.Pod
+			Eventually(func(gom Gomega, ctx context.Context) {
+				pods := &corev1.PodList{}
+				gom.Expect(k8sClient.List(ctx, pods, client.InNamespace(namespace.Name))).To(Succeed())
+				gom.Expect(pods.Items).To(HaveLen(1))
+				pod = pods.Items[0]
+				contents, err := readPolicyFixtureFile(ctx, &pod, sourceMount+"/settings.yaml")
+				gom.Expect(err).NotTo(HaveOccurred())
+				gom.Expect(contents).To(Equal(deny))
+			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
+			oldPod := pod.UID
+			Expect(k8sClient.Delete(ctx, &pod)).To(Succeed())
+			Eventually(func(gom Gomega, ctx context.Context) {
+				expectRuntimeReady(gom, ctx, key)
+				currentPods, err := proxyPodRestarts(ctx, namespace.Name)
+				gom.Expect(err).NotTo(HaveOccurred())
+				gom.Expect(currentPods).To(HaveLen(1))
+				gom.Expect(currentPods).NotTo(HaveKey(oldPod))
+				requestCtx, cancel := context.WithTimeout(ctx, proxyRequestTimeout)
+				defer cancel()
+				_, err = coreClient.Services(key.Namespace).
+					ProxyGet("http", key.Name, fmt.Sprint(proxyInitialPort), "/", nil).DoRaw(requestCtx)
+				gom.Expect(apierrors.IsForbidden(err)).To(BeTrue(), "expected HTTP 403, got: %v", err)
+				gom.Expect(err.Error()).To(ContainSubstring("global.pre_invocation[0]: access denied"))
+			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("pausing rollout and removing both the file declaration and its use")
+			beforeRollout, err := proxyPodRestarts(ctx, namespace.Name)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(beforeRollout).To(HaveLen(1))
+			deployment := &appsv1.Deployment{}
+			Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
+			deployment.Spec.Paused = true
+			Expect(k8sClient.Update(ctx, deployment)).To(Succeed())
+			currentPolicy := &praxisv1alpha1.Policy{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(policy), currentPolicy)).To(Succeed())
+			currentPolicy.Spec.Document = "engine_settings:\n  dispatch: policy\n"
+			currentPolicy.Spec.Files = nil
+			Expect(k8sClient.Update(ctx, currentPolicy)).To(Succeed())
+			Eventually(func(gom Gomega, ctx context.Context) {
+				deployment := &appsv1.Deployment{}
+				gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
+				gom.Expect(deployment.Spec.Paused).To(BeTrue())
+				gom.Expect(configVolumeConfigMapName(deployment)).NotTo(BeEmpty())
+				gom.Expect(configVolumeConfigMapName(deployment)).NotTo(Equal(oldConfig))
+				for _, mount := range deployment.Spec.Template.Spec.Containers[0].VolumeMounts {
+					gom.Expect(mount.MountPath).NotTo(Equal(sourceMount))
+				}
+				for _, name := range []string{oldConfig, oldPolicies} {
+					cmKey := client.ObjectKey{Namespace: namespace.Name, Name: name}
+					gom.Expect(k8sClient.Get(ctx, cmKey, &corev1.ConfigMap{})).To(Succeed())
+				}
+			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
+			Consistently(func(gom Gomega, ctx context.Context) {
+				for _, name := range []string{oldConfig, oldPolicies} {
+					cmKey := client.ObjectKey{Namespace: namespace.Name, Name: name}
+					gom.Expect(k8sClient.Get(ctx, cmKey, &corev1.ConfigMap{})).To(Succeed())
+				}
+			}).WithContext(ctx).WithTimeout(6 * time.Second).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("resuming rollout and waiting for both old revisions to be pruned")
+			Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
+			deployment.Spec.Paused = false
+			Expect(k8sClient.Update(ctx, deployment)).To(Succeed())
+			Eventually(func(gom Gomega, ctx context.Context) {
+				expectRuntimeReady(gom, ctx, key)
+				deployment := &appsv1.Deployment{}
+				gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
+				gom.Expect(configVolumeConfigMapName(deployment)).NotTo(Equal(oldConfig))
+				currentPods, err := proxyPodRestarts(ctx, namespace.Name)
+				gom.Expect(err).NotTo(HaveOccurred())
+				gom.Expect(currentPods).To(HaveLen(1))
+				for uid := range currentPods {
+					gom.Expect(beforeRollout).NotTo(HaveKey(uid))
+				}
+				for _, name := range []string{oldConfig, oldPolicies} {
+					err := k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace.Name, Name: name}, &corev1.ConfigMap{})
+					gom.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "old ConfigMap %s: %v", name, err)
+				}
+				current := &corev1.ConfigMap{}
+				gom.Expect(k8sClient.Get(ctx, sourceKey, current)).To(Succeed())
+				gom.Expect(current.UID).To(Equal(source.UID))
+				gom.Expect(current.OwnerReferences).To(BeEmpty())
+				gom.Expect(current.Data).To(Equal(map[string]string{"settings.yaml": deny}))
+				body, err := proxyServiceBody(ctx, key, proxyInitialPort)
+				gom.Expect(err).NotTo(HaveOccurred())
+				gom.Expect(body).To(Equal(policyResponseBody))
 			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
 		})
 })
+
+// readPolicyFixtureFile waits on the kubelet's projection of the test data;
+// the policy engine reads the projected file only when the process starts.
+func readPolicyFixtureFile(ctx context.Context, pod *corev1.Pod, path string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, proxyRequestTimeout)
+	defer cancel()
+	config, err := ctrlconfig.GetConfig()
+	if err != nil {
+		return "", fmt.Errorf("load Kubernetes config: %w", err)
+	}
+	request := coreClient.RESTClient().Post().Namespace(pod.Namespace).Resource("pods").Name(pod.Name).
+		SubResource("exec").VersionedParams(&corev1.PodExecOptions{
+		Container: pod.Spec.Containers[0].Name, Command: []string{"/bin/cat", path}, Stdout: true, Stderr: true,
+	}, scheme.ParameterCodec)
+	executor, err := remotecommand.NewSPDYExecutor(config, "POST", request.URL())
+	if err != nil {
+		return "", fmt.Errorf("create exec for Pod %s: %w", pod.Name, err)
+	}
+	var stdout, stderr bytes.Buffer
+	if err := executor.StreamWithContext(ctx, remotecommand.StreamOptions{Stdout: &stdout, Stderr: &stderr}); err != nil {
+		return "", fmt.Errorf("read projected fixture in Pod %s: %w: %s", pod.Name, err, stderr.String())
+	}
+	return stdout.String(), nil
+}

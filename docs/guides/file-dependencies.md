@@ -121,8 +121,15 @@ and apply it again:
 kubectl apply -f file-demo.yaml
 ```
 
-The Policy Engine reads this attribute file at startup. Recreate the demo Pod
-to load the changed setting:
+The Policy Engine reads this attribute file at startup. First wait for
+Kubernetes to project the update: repeat this command until the file shows
+`allow_requests: false`:
+
+```bash
+kubectl -n file-demo exec deployment/file-demo -- /bin/cat /var/run/praxis/filter-chains/demo/files/file-demo/request-settings/settings.yaml
+```
+
+Then recreate the demo Pod to load the changed setting:
 
 ```bash
 kubectl -n file-demo delete pod -l app.kubernetes.io/instance=file-demo

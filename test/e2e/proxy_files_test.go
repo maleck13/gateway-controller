@@ -11,6 +11,7 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -293,6 +294,92 @@ var _ = Describe("Proxy file references", func() {
 				for uid := range pods {
 					gom.Expect(baselinePods).NotTo(HaveKey(uid), "expected a rolled pod, found a surviving baseline pod")
 				}
+			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("deleting the source and observing unresolved references without editing the Proxy")
+			sourceKey := client.ObjectKey{Namespace: namespace.Name, Name: "api-creds"}
+			beforeDelete := &corev1.Secret{}
+			Expect(k8sClient.Get(ctx, sourceKey, beforeDelete)).To(Succeed())
+			Expect(beforeDelete.OwnerReferences).To(BeEmpty())
+			Expect(beforeDelete.Data).To(Equal(map[string][]byte{"token": []byte("r0tated")}))
+			currentProxy := &praxisv1alpha1.Proxy{}
+			Expect(k8sClient.Get(ctx, objKey, currentProxy)).To(Succeed())
+			generation := currentProxy.Generation
+			published := currentProxy.Status.PublishedRevision
+			Expect(k8sClient.Delete(ctx, beforeDelete)).To(Succeed())
+			Eventually(func(gom Gomega, ctx context.Context) {
+				got := &praxisv1alpha1.Proxy{}
+				gom.Expect(k8sClient.Get(ctx, objKey, got)).To(Succeed())
+				gom.Expect(got.Generation).To(Equal(generation))
+				condition := meta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeResolvedRefs)
+				gom.Expect(condition).NotTo(BeNil())
+				gom.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+				gom.Expect(condition.Reason).To(Equal("UnresolvedRefs"))
+				gom.Expect(condition.ObservedGeneration).To(Equal(generation))
+				gom.Expect(got.Status.PublishedRevision).To(Equal(published))
+			}).WithContext(ctx).WithTimeout(25 * time.Second).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("recreating the source and observing recovery without editing the Proxy")
+			replacement := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: sourceKey.Name, Namespace: sourceKey.Namespace},
+				Data:       map[string][]byte{"token": []byte("r0tated")},
+			}
+			Expect(k8sClient.Create(ctx, replacement)).To(Succeed())
+			Expect(replacement.UID).NotTo(Equal(beforeDelete.UID))
+			Eventually(func(gom Gomega, ctx context.Context) {
+				got := &praxisv1alpha1.Proxy{}
+				gom.Expect(k8sClient.Get(ctx, objKey, got)).To(Succeed())
+				gom.Expect(got.Generation).To(Equal(generation))
+				condition := meta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeResolvedRefs)
+				gom.Expect(condition).NotTo(BeNil())
+				gom.Expect(condition.Status).To(Equal(metav1.ConditionTrue))
+				gom.Expect(condition.Reason).To(Equal("ResolvedRefs"))
+				gom.Expect(condition.ObservedGeneration).To(Equal(generation))
+				source := &corev1.Secret{}
+				gom.Expect(k8sClient.Get(ctx, sourceKey, source)).To(Succeed())
+				gom.Expect(source.UID).To(Equal(replacement.UID))
+				gom.Expect(source.OwnerReferences).To(BeEmpty())
+				gom.Expect(source.Data).To(Equal(replacement.Data))
+			}).WithContext(ctx).WithTimeout(25 * time.Second).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("removing the inline reference and its use")
+			deployment := &appsv1.Deployment{}
+			Expect(k8sClient.Get(ctx, objKey, deployment)).To(Succeed())
+			previousConfig := configVolumeConfigMapName(deployment)
+			previousPods, err := proxyPodRestarts(ctx, namespace.Name)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(previousPods).To(HaveLen(1))
+			updateProxy(ctx, objKey, func(spec *praxisv1alpha1.ProxySpec) {
+				filter := spec.FilterChains[0].Filters[0].InlineFilter
+				filter.Files = nil
+				filter.Config = staticResponseFileConfig(200, "removed")
+			})
+			Eventually(func(gom Gomega, ctx context.Context) {
+				expectRuntimeReady(gom, ctx, objKey)
+				deployment := &appsv1.Deployment{}
+				gom.Expect(k8sClient.Get(ctx, objKey, deployment)).To(Succeed())
+				newConfig := configVolumeConfigMapName(deployment)
+				gom.Expect(newConfig).NotTo(BeEmpty())
+				gom.Expect(newConfig).NotTo(Equal(previousConfig))
+				for _, mount := range deployment.Spec.Template.Spec.Containers[0].VolumeMounts {
+					gom.Expect(mount.MountPath).NotTo(Equal(sourceDir))
+				}
+				pods, err := proxyPodRestarts(ctx, namespace.Name)
+				gom.Expect(err).NotTo(HaveOccurred())
+				gom.Expect(pods).To(HaveLen(1))
+				for uid := range pods {
+					gom.Expect(previousPods).NotTo(HaveKey(uid))
+				}
+				err = k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace.Name, Name: previousConfig}, &corev1.ConfigMap{})
+				gom.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "old config: %v", err)
+				source := &corev1.Secret{}
+				gom.Expect(k8sClient.Get(ctx, sourceKey, source)).To(Succeed())
+				gom.Expect(source.UID).To(Equal(replacement.UID))
+				gom.Expect(source.OwnerReferences).To(BeEmpty())
+				gom.Expect(source.Data).To(Equal(replacement.Data))
+				body, err := proxyServiceBody(ctx, objKey, proxyInitialPort)
+				gom.Expect(err).NotTo(HaveOccurred())
+				gom.Expect(body).To(Equal("removed"))
 			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
 		})
 })

@@ -16,11 +16,11 @@ still required; publication and mounting do not prove that a runtime reads a fil
 | Stage | What a Core API user can do | Current status and limits |
 | --- | --- | --- |
 | 1A–1C — API and layout foundation | Submit file declarations using the validated Core API fields. | Implemented foundation; usable file delivery starts at 1D. Parsing and layout planning alone do not publish mounts. |
-| 1D — Inline file references | Declare same-namespace Secret/ConfigMap dependencies on an inline filter, use `praxis://files/<alias>` in its configuration and receive read-only mounts with missing-source/key status. | Implemented. Remaining runtime checks are open; successful mounting does not establish filter consumption. |
-| 1E-i / 1E-ii — Policy documents and files | Reference a Policy whose document is published and mounted; use aliases for files in the Policy's namespace when the consuming Proxy is in that namespace. | Implemented. Cross-namespace Policies declaring source files remain blocked until M3. The Policy file-reference runtime spec remains skipped. |
+| 1D — Inline file references | Declare same-namespace Secret/ConfigMap dependencies on an inline filter, use `praxis://files/<alias>` in its configuration and receive read-only mounts with missing-source/key status. | Implemented; E2E verifies projection and lifecycle. Actual file consumption is demonstrated by the Policy attribute-file consumer. |
+| 1E-i / 1E-ii — Policy documents and files | Reference a Policy whose document is published and mounted; use aliases for files in the Policy's namespace when the consuming Proxy is in that namespace. | Implemented; the active E2E fixture verifies file-backed allow/deny decisions. Cross-namespace Policies declaring source files remain blocked until M3. |
 | 1F-i — Metadata cache and importer safety | Embed Core in another manager while ConfigMap publication reads remain uncached and ownership watches retain metadata only, including without `ClientOptions()`. | Implemented and verified together with 1F-ii. ConfigMap/Secret annotations and managed fields are stripped; both ConfigMap publishers and pruning avoid typed cache reads. |
 | 1F-ii — Dependency event routing | Create, update, delete or recreate referenced sources and have affected inline/Policy consumers re-resolve without editing their Proxy or Policy. | Implemented with indexed metadata-event routing and real-manager coverage. Source metadata edits recheck dependencies without Deployment writes. Data updates do not themselves imply a rollout or runtime reload. |
-| 1G / 1H — Operator guidance and runtime closeout | Follow the operator guide and check update/rollout behaviour on a real cluster. | Guide complete; runtime evidence remains open. All outstanding M1 acceptance checks, including actual file-consumption evidence, must be resolved before declaring M1 complete. |
+| 1G / 1H — Operator guidance and runtime closeout | Follow the operator guide and check update/rollout behaviour on a real cluster. | Complete. The pinned Policy consumer and lifecycle checks pass under kind, together with the full IPv4 E2E suite. Reload behaviour remains consumer-specific. |
 
 ## Implementation context
 
@@ -32,8 +32,10 @@ still required; publication and mounting do not prove that a runtime reads a fil
 
 **Current status (2026-12-11):** The combined 1F implementation has passed
 verification, and its implementation and test files are committed. Task 1G
-operator guidance is complete; 1H runtime closeout remains open. Deliver 1G
-first as a separate commit, then 1H as a separate commit, in one eventual PR.
+operator guidance is committed as `196e8f1`. Task 1H completes the remaining
+runtime acceptance checks: four focused specs and the full IPv4 E2E suite
+pass. M1 implementation and acceptance coverage are complete. Deliver 1H as a
+separate commit in the same eventual PR as 1G.
 The following earlier audit records the pre-1F baseline.
 
 **Status audit (2026-12-10):** The 1A–1E controller implementation is committed
@@ -251,7 +253,7 @@ func configMapName(proxy *praxisv1alpha1.Proxy, layoutRev string) string
 **Progress:**
 - **1D-a** (render rewrite + projection recording): DONE, committed (`38e5678`, rebased onto merged #126).
 - **1D-b commit 1** (layout-keyed `configMapName` + `mountLayoutKey` + `deploymentRolledOut` + `pruneOrphanConfigMaps`): DONE, committed. Covers the folded 1C mechanism (Task 1C steps 1–4) and the isolation half of Step 4 below.
-- **1D-b commit 2** (`buildVolumes` projection volumes/mounts + `resolveReferences` file-ref status + e2e spec): DONE, committed in the file-mounting work merged in #137. Resolution gates publication (missing source/key → `ResolvedRefs=false` + requeue, nothing published). Task 1H retains the later runtime lifecycle and consumption gaps.
+- **1D-b commit 2** (`buildVolumes` projection volumes/mounts + `resolveReferences` file-ref status + e2e spec): DONE, committed in the file-mounting work merged in #137. Resolution gates publication (missing source/key → `ResolvedRefs=false` + requeue, nothing published). Task 1H supplies the runtime lifecycle and consumption evidence.
 
 **Files:**
 - Modify: `pkg/controller/praxis/proxy_config.go` (`renderFilterEntry` signature gains `chain string`; resolve inline `Files`, rewrite URI values in decoded config; append to `rendered.Projections`)
@@ -349,12 +351,12 @@ is deferred.
 
 - [x] **Step 3 — Implement** publication + mount. Reuse the `ensureControlledBy` + `CreateOrUpdate` pattern; proxy-owned; whole-mount (no `Items`).
 
-- [x] **Step 4 — Write e2e** (`test/e2e/proxy_policy_test.go`): a Proxy referencing a Policy renders a readable policy file at `config_path` (pod becomes ready). *Written; not yet run under kind.*
+- [x] **Step 4 — Write e2e** (`test/e2e/proxy_policy_test.go`): a Proxy referencing a Policy renders a readable policy file at `config_path` and serves a real request. Verified under kind in 1H.
 
-- [ ] **Step 5 — Run unit/integration/e2e, verify pass.** Unit/integration green (`go test`, `go vet`, `golangci-lint`, `gofmt` clean). e2e run under kind pending.
+- [x] **Step 5 — Run unit/integration/e2e, verify pass.** Unit, integration, vet and lint pass; the Policy-document E2E passes under kind in 1H.
 
 - [x] **Step 6 — Commit:** Policy-document publication is committed in #140
-  (`35abd4e`); this does not close the separate runtime-verification step.
+  (`35abd4e`); runtime verification is recorded separately in 1H.
 
 ---
 
@@ -421,9 +423,9 @@ required. Data-plane changes are outside this task.
 
 Unit tests enforce these controller-side invariants. Integration tests verify
 publication and mounting. Parsing output with the same Go YAML library does
-not establish equivalent interpretation by Praxis: the file-reference E2E
-test remains skipped pending a suitable runtime plugin. Do not count that
-skipped test as evidence of runtime compatibility or file consumption.
+not establish equivalent interpretation by Praxis. Task 1H replaces the
+original skipped plugin fixture with `global.attribute_files` and verifies
+allow/deny decisions against the pinned runtime image.
 
 **Verification follow-up (2026-12-07):** tests in
 `pkg/controller/praxis/policy_document_test.go` cover the following contracts:
@@ -489,12 +491,12 @@ renderer. Keep runtime verification tracked separately in Step 5.
     and ordering; `TestReconcileProxy_PolicyReplacementKeepsPublishedPairUntilRollout`
     verifies the matching new pair, unchanged old data and pruning after rollout.
 
-- [x] **Step 4 — Write failing e2e:** Policy with `spec.files` consumed via a Proxy; policy-referenced file mounted and readable, document path resolved. *Written in `test/e2e/proxy_policy_test.go`; not yet run under kind.*
+- [x] **Step 4 — Write failing e2e:** Policy with `spec.files` consumed via a Proxy; policy-referenced file mounted and readable, document path resolved. The replacement attribute-file fixture in `test/e2e/proxy_policy_test.go` passes under kind in 1H.
 
-- [ ] **Step 5 — Run unit/integration/e2e, verify pass.** *Unit/integration green (`go test ./pkg/controller/praxis/`, lint, vet, gofmt all clean); e2e run under kind pending (operator step).*
+- [x] **Step 5 — Run unit/integration/e2e, verify pass.** Unit, integration, vet and lint pass; real file-backed Policy decisions and removal/cleanup pass under kind in 1H.
 
 - [x] **Step 6 — Commit:** Policy file resolution is committed in #140
-  (`35abd4e`); the Policy file-reference runtime spec remains skipped.
+  (`35abd4e`); runtime coverage is completed separately in Task 1H.
 
 ---
 
@@ -645,8 +647,8 @@ references.
 
 **Current status:** complete. The existing guide includes the full inline
 Secret and Proxy example, Policy example, paths, status and source rules. The
-root README links it. Runtime consumption and image-specific verification remain
-in 1H.
+root README links it. Policy consumption and image-specific verification are
+recorded in 1H.
 
 **Interfaces — Consumes:** the `files` field (1A), `praxis://files/<name>` and bare `praxis://files` URIs (1B), the `ResolvedRefs` condition (1D), Policy `spec.files` (1E-ii).
 
@@ -657,7 +659,7 @@ in 1H.
   - reading `ResolvedRefs` to confirm resolution; what a `false` condition means (missing source/key).
   - a complete worked example: Secret + Proxy with an inline filter referencing it; and a Policy `spec.files` example.
 - [x] **Step 2 — Link from `README.md`.**
-- [x] **Step 3 — Verify** examples against actual field names/CEL and the URI grammar (`parseFileURI`); no invented fields. Both full Proxy examples and the Policy were admitted by envtest using generated CRDs; focused URI, path and rendering tests passed. Native router and TLS fields were checked against current upstream documentation, not against the pinned image. Runtime consumption remains 1H.
+- [x] **Step 3 — Verify** examples against actual field names/CEL and the URI grammar (`parseFileURI`); no invented fields. Both full Proxy examples and the Policy were admitted by envtest using generated CRDs; focused URI, path and rendering tests passed. Native router and TLS fields were checked against current upstream documentation, not against the pinned image. Policy runtime consumption is verified in 1H.
 - [x] **Step 4 — Initial guide committed:** #140 (`35abd4e`). At that point,
   guide coverage, validation and the root link still needed completion.
 
@@ -665,11 +667,10 @@ in 1H.
 
 ## Task 1H — E2E lifecycle and runtime closeout
 
-Run and extend the existing file-reference specs (`proxy_files_test.go`,
-`proxy_policy_test.go`). Inline creation and content/layout update scenarios
-are written; the Policy file-reference fixture remains skipped. Complete both
-the controller lifecycle checks and the design's required evidence that a real
-consumer reads a mounted file before declaring M1 complete.
+The file-reference specs (`proxy_files_test.go`, `proxy_policy_test.go`) cover
+inline creation, content/layout updates, source recovery, reference removal and
+revision cleanup. The Policy fixture uses `global.attribute_files`, replacing
+the skipped audit/logger fixture with a consumer that opens the mounted file.
 
 Pod identity and resource checks establish rollout behaviour. They do not
 establish file consumption: require an observable request outcome that depends
@@ -687,36 +688,60 @@ an explicit test/operator restart must not be attributed to the controller.
   ConfigMap name, fresh pod UID, whole-source volume). Added
   `staticResponseFileConfig` and `proxyPodUIDs` helpers. Gates green (vet,
   gofmt, golangci-lint); runtime execution evidence is tracked separately in Step 2.
-- [ ] **Step 2 — Run under kind** (`make test-e2e`) with a verified image.
+- [x] **Step 2 — Run under kind** (`make test-e2e`) with a verified image.
   - Inline-filter file-ref specs (`proxy_files_test.go`) and the file-less
-    Policy spec (`proxy_policy_test.go`) run against the pinned PPE image.
-  - The **Policy file-ref** spec (`proxy_policy_test.go`, "resolves a Policy's
-    spec.files…") is **skipped** (`Skip`); replace or validate its fixture as
-    described below before counting it as runtime evidence.
-- [ ] **Step 3 — Verify actual file consumption:** assess the guide's
-  `global.attribute_files` example against the exact e2e runtime image and
-  replace the legacy Policy fixture if supported. Prove that mounted file data
-  affects a real request outcome. Verify update behaviour using the consumer's
-  documented reread/reload requirements; do not infer it from a rewritten path
-  or a ready Pod. A custom test filter is an option only if a suitable existing
-  consumer cannot demonstrate the required contract.
-- [ ] **Step 4 — Remove a reference and its use (flow 5):** prove mount removal,
-  the required layout rollout and post-rollout revision cleanup, while leaving
-  the user-owned source untouched.
-- [ ] **Step 5 — Delete and recreate a source (flow 6):** prove unresolved status
-  and recovery without editing the Proxy or Policy, including the deployed
-  manager's RBAC and watch wiring. Record the consumer's observed behaviour
-  separately from dependency status; do not assume immediate file loss or
-  credential revocation.
+    Policy spec (`proxy_policy_test.go`) pass against the pinned PPE image.
+  - The active **Policy file-ref** spec ("uses a Policy file and removes its
+    projection after a rollout") also passes. All four focused specs are green.
+    The full race-enabled E2E run passes: 15 passed, zero failed, one expected
+    IPv6-primary skip on this IPv4 cluster. No file-reference spec is skipped.
+- [x] **Step 3 — Verify actual file consumption:** the pinned image reads
+  `global.attribute_files` from a projected ConfigMap. The unchanged Policy
+  allows HTTP 200 with `allow_requests: true`; changing the file to `false`
+  produces HTTP 403 with the Policy's denial message after an explicit test
+  restart. The test waits for the updated projected file before replacing the
+  Pod, and verifies the stored Policy document retains its original URI.
+  No custom filter or Praxis image is needed.
+- [x] **Step 4 — Remove a reference and its use (flow 5):** inline and Policy
+  removal checks prove mount removal, fresh Pod identity and a working response.
+  The Policy test pauses the Deployment, verifies both old ConfigMaps survive,
+  then resumes rollout and waits for both to be pruned. Sources retain their
+  UID, contents and lack of owner references.
+- [x] **Step 5 — Delete and recreate a source (flow 6):** the Secret lifecycle
+  test observes current-generation `ResolvedRefs=False/UnresolvedRefs`, then
+  `True/ResolvedRefs` after recreation, without editing the Proxy. The last
+  published revision survives the failure. Each transition has a 25-second
+  budget; integration tests separately verify the indexed event mapping.
+
+**Runtime evidence (2026-12-11):** the four focused file-reference and Policy
+specs pass with the deployed manager and generated RBAC on local kind
+(Kubernetes v1.37.0), using the unchanged production image:
+`ghcr.io/praxis-proxy/praxis@sha256:02a5e7f8b7999516e5311cb80deb40b43dd30ef98e0a1a8c92d6d6fdd15ace2b`.
+Full-suite regression validation is recorded in Step 2.
+
+`make test-unit`, `make test-integration` (201 Ginkgo specs plus isolated
+watch tests), `make lint`, `make build`, generated-manifest/deepcopy checks and
+the Praxis Core importer check pass. `go mod tidy -diff` is clean. The new
+client-go exec helper requires only the transitive module versions already
+selected by client-go; controller code and generated API/RBAC output are
+unchanged.
+
+An additional source-only ConfigMap smoke check observed the Policy consumer
+continue returning HTTP 200 immediately after source deletion while dependency
+status became unresolved. Recreating only the ConfigMap restored resolution
+at the same Proxy generation. This consumer caches startup attributes; the
+observation is not a file-disappearance or credential-revocation guarantee.
+Runtime consumption proof covers ConfigMap-backed Policy attributes. Secret
+coverage proves projection and lifecycle; inline TLS examples and token
+consumers are not runtime-verified by this scenario.
 
 **Historical fixture finding (2026-12-04):** the existing Policy spec carries a
 URI in `audit/logger.config.source`, a label rather than an opened file. Its
 plugin could not boot in the tested image (`no factory registered for plugin
 kind`); api-key/audit plugins were reported as "not in the examples yet".
-This explains the current `Skip`, but does not establish that every
-file-consuming Policy feature is unavailable. The newer guide's
-`global.attribute_files` example is a candidate to validate, not recorded e2e
-proof. Keep the runtime checks open until the replacement fixture runs.
+This explained the former `Skip`; it did not establish that every
+file-consuming Policy feature was unavailable. The replacement attribute-file
+fixture above now supplies the runtime evidence.
 
 ---
 

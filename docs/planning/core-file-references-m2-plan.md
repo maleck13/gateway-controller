@@ -7,9 +7,10 @@ Task checkboxes are the canonical M2 task list, following the M1 convention.
 No additional GitHub issues have been created for these tasks.
 
 M1 update (2026-12-11): ConfigMap cache/importer safety and general source-event
-routing are implemented and verified in the combined 1F change. The M1 operator
-guide is complete; runtime verification remains open. The M2 task status above
-is unchanged.
+routing are implemented and verified in the combined 1F change. Tasks 1G and 1H
+complete the operator guide and runtime acceptance checks. The M2 task status
+above is unchanged; M1's file-backed Policy test does not prove token
+authentication, rotation or withdrawal.
 
 Tracking: [#93](https://github.com/praxis-proxy/gateway-controller/issues/93).
 Source: [design](../design/core-file-dependencies.md#proxy-owned-service-account-token-projections).
@@ -32,7 +33,7 @@ guide; task checkboxes below remain the completion record.
 | 2D-1 — First authenticated request | Exercise a verified token-file consumer through a real Proxy and authenticate to the test receiver as the selected ServiceAccount with the configured audience. | Pending. Supplies runtime evidence for that consumer/image; does not establish rotation or support in every filter. |
 | 2D-2 — Rotation proof | Rely on demonstrated rereading and use of the rotated token by the verified consumer in the same Pod. | Pending. Must compare the presented token's digest with the rotated file; successful authentication alone is insufficient. |
 | 2D-3 — Runtime withdrawal and recovery | Observe mount withdrawal, stalled rollout reporting, recovery and automatic-mount behaviour on a real cluster. | Pending. The controller does not force old Pods to terminate or promise immediate credential invalidation. |
-| 2D-4 / checkpoint D — M2 complete | Follow verified examples and the operator runbook, including intervention when old Pods retain token access. | Pending. Requires all M2 checks and remaining M1 verification; neither the alias milestone nor one authenticated request completes M2. |
+| 2D-4 / checkpoint D — M2 complete | Follow verified examples and the operator runbook, including intervention when old Pods retain token access. | Pending. Requires all M2 checks; neither the alias milestone nor one authenticated request completes M2. |
 
 ## Outcome and boundaries
 
@@ -42,9 +43,9 @@ projections through local file aliases. Removing a declaration changes the
 Deployment even if its consumers remain configured. Normal rolling behaviour
 applies; the controller reports impact and stalls rather than terminating Pods.
 
-M1 mounting, Policy publication and revision isolation are prerequisites.
-Complete the outstanding M1 verification before declaring M2 complete. M2 does
-not require M3 Secret/ConfigMap copying or M4 general revision garbage collection.
+M1 mounting, Policy publication, revision isolation and acceptance checks are
+complete. M2 does not require M3 Secret/ConfigMap copying or M4 general revision
+garbage collection.
 Never introduce an import from the Core layer into the AI Gateway layer.
 
 No ServiceAccount/RBAC creation, token minting by the controller, token Secrets,
