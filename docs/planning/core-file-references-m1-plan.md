@@ -20,7 +20,7 @@ still required; publication and mounting do not prove that a runtime reads a fil
 | 1E-i / 1E-ii — Policy documents and files | Reference a Policy whose document is published and mounted; use aliases for files in the Policy's namespace when the consuming Proxy is in that namespace. | Implemented. Cross-namespace Policies declaring source files remain blocked until M3. The Policy file-reference runtime spec remains skipped. |
 | 1F-i — Metadata cache and importer safety | Embed Core in another manager while ConfigMap publication reads remain uncached and ownership watches retain metadata only, including without `ClientOptions()`. | Implemented and verified together with 1F-ii. ConfigMap/Secret annotations and managed fields are stripped; both ConfigMap publishers and pruning avoid typed cache reads. |
 | 1F-ii — Dependency event routing | Create, update, delete or recreate referenced sources and have affected inline/Policy consumers re-resolve without editing their Proxy or Policy. | Implemented with indexed metadata-event routing and real-manager coverage. Source metadata edits recheck dependencies without Deployment writes. Data updates do not themselves imply a rollout or runtime reload. |
-| 1G / 1H — Operator guidance and runtime closeout | Follow verified examples and check the demonstrated update/rollout behaviour on a real cluster. | Guide completion and runtime evidence remain open. All outstanding M1 acceptance checks, including actual file-consumption evidence, must be resolved before declaring M1 complete. |
+| 1G / 1H — Operator guidance and runtime closeout | Follow the operator guide and check update/rollout behaviour on a real cluster. | Guide complete; runtime evidence remains open. All outstanding M1 acceptance checks, including actual file-consumption evidence, must be resolved before declaring M1 complete. |
 
 ## Implementation context
 
@@ -31,9 +31,10 @@ still required; publication and mounting do not prove that a runtime reads a fil
 **Spec:** [docs/design/core-file-dependencies.md](../design/core-file-dependencies.md), [docs/design/example-mappings.md](../design/example-mappings.md). Breakdown: [core-file-references-plan.md](core-file-references-plan.md).
 
 **Current status (2026-12-11):** The combined 1F implementation has passed
-verification, and its implementation and test files are committed. M1 guide
-completion and runtime closeout remain open. The following earlier audit records
-the pre-1F baseline.
+verification, and its implementation and test files are committed. Task 1G
+operator guidance is complete; 1H runtime closeout remains open. Deliver 1G
+first as a separate commit, then 1H as a separate commit, in one eventual PR.
+The following earlier audit records the pre-1F baseline.
 
 **Status audit (2026-12-10):** The 1A–1E controller implementation is committed
 in this checkout; remaining Policy runtime checks are still open. PR
@@ -635,30 +636,30 @@ Reference: [controller-runtime v0.25.3 metadata watches](https://pkg.go.dev/sigs
 ## Task 1G — Operator usage documentation
 
 Document how an operator declares and references files, so the shipped M1
-feature is usable without reading the source. Covers inline filters and, once
-1E lands, Policy references.
+feature is usable without reading the source. Covers inline filters and Policy
+references.
 
 **Files:**
 - Existing: `docs/guides/file-dependencies.md` (published in #140, `35abd4e`).
-- Existing link: `docs/README.md`; root `README.md` does not yet link this guide.
+- Direct links: `docs/README.md` and root `README.md`.
 
-**Current status:** the guide already documents inline TLS Secret references,
-Policy attribute files, source rules and troubleshooting. Do not create a
-second guide. The full Secret-plus-Proxy manifest, explicit mount-path examples,
-root README link and remaining example validation still need completion.
+**Current status:** complete. The existing guide includes the full inline
+Secret and Proxy example, Policy example, paths, status and source rules. The
+root README links it. Runtime consumption and image-specific verification remain
+in 1H.
 
 **Interfaces — Consumes:** the `files` field (1A), `praxis://files/<name>` and bare `praxis://files` URIs (1B), the `ResolvedRefs` condition (1D), Policy `spec.files` (1E-ii).
 
-- [ ] **Step 1 — Complete the existing guide:**
+- [x] **Step 1 — Complete the existing guide:**
   - the `files` field: `name`, `secretRef`/`configMapRef`, optional `key`.
   - `praxis://files/<name>` (single source) and bare `praxis://files` (chain root) URI forms, where each resolves on disk (`/var/run/praxis/filter-chains/<chain>/files/<ns>/<source>[/<key>]`). The bare root requires a Secret/ConfigMap declaration in that inline filter's or Policy's own files list; another filter's declarations or token-only references do not satisfy it.
   - **same-namespace rule** for M1 (Policy cross-namespace copy is M3, out of scope); for Policy refs, note the file lives in the Policy's namespace.
   - reading `ResolvedRefs` to confirm resolution; what a `false` condition means (missing source/key).
-  - a complete worked example: Secret + Proxy with an inline filter referencing it; and a Policy `spec.files` example once 1E-ii lands.
-- [ ] **Step 2 — Link from `README.md`.**
-- [ ] **Step 3 — Verify** examples against actual field names/CEL and the URI grammar (`parseFileURI`); no invented fields.
-- [x] **Step 4 — Initial guide committed:** #140 (`35abd4e`). This does not
-  complete the remaining guide coverage, validation or root-link work above.
+  - a complete worked example: Secret + Proxy with an inline filter referencing it; and a Policy `spec.files` example.
+- [x] **Step 2 — Link from `README.md`.**
+- [x] **Step 3 — Verify** examples against actual field names/CEL and the URI grammar (`parseFileURI`); no invented fields. Both full Proxy examples and the Policy were admitted by envtest using generated CRDs; focused URI, path and rendering tests passed. Native router and TLS fields were checked against current upstream documentation, not against the pinned image. Runtime consumption remains 1H.
+- [x] **Step 4 — Initial guide committed:** #140 (`35abd4e`). At that point,
+  guide coverage, validation and the root link still needed completion.
 
 ---
 
