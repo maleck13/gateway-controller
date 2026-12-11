@@ -31,6 +31,9 @@ func TestPolicyTokenAliasesAcrossEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(got.chainPolicyFiles) != 0 {
+		t.Fatalf("completed chains retain temporary Policy files: %v", got.chainPolicyFiles)
+	}
 	if len(got.UnresolvedRefs) != 0 || got.MissingTokenProjections.Total != 3 {
 		t.Fatalf("unresolved=%v missing=%+v", got.UnresolvedRefs, got.MissingTokenProjections)
 	}

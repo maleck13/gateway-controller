@@ -522,6 +522,7 @@ func planChainProjections(chain *praxisv1alpha1.ProxyFilterChain, namespace stri
 	if err != nil {
 		return err
 	}
+	delete(rendered.chainPolicyFiles, chain.Name)
 	rendered.Projections = append(rendered.Projections, projections...)
 	return nil
 }
