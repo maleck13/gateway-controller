@@ -502,24 +502,29 @@ func TestBlockedReadinessIgnoresForeignDeployment(t *testing.T) {
 	}
 }
 
-func TestWithdrawalWithDanglingAliases(t *testing.T) {
+func danglingAliasFixture(kind string) (*praxisv1alpha1.Proxy, *praxisv1alpha1.Policy, *corev1.ServiceAccount) {
+	proxy := guardTestProxy()
+	proxy.Spec.ServiceAccountName = "caller"
+	proxy.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "api"}}
+	account := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "caller", Namespace: proxy.Namespace}}
+	alias := praxisv1alpha1.FileReference{Name: "credential", ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: "api"}}
+	policy := guardPolicy("token: praxis://files/credential\n")
+	if kind == "inline" {
+		filter := proxy.Spec.FilterChains[0].Filters[0].InlineFilter
+		filter.Files = []praxisv1alpha1.FileReference{alias}
+		filter.Config = &runtime.RawExtension{Raw: []byte(`{"token":"praxis://files/credential"}`)}
+	} else {
+		proxy.Spec.FilterChains = policyRefProxy().Spec.FilterChains
+		policy.Spec.Files = []praxisv1alpha1.FileReference{alias}
+	}
+	return proxy, policy, account
+}
+
+func TestWithdrawalWithDanglingAliasesPublicationSucceeds(t *testing.T) {
 	for _, kind := range []string{"inline", "policy"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx := t.Context()
-			proxy := guardTestProxy()
-			proxy.Spec.ServiceAccountName = "caller"
-			proxy.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "api"}}
-			account := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "caller", Namespace: proxy.Namespace}}
-			alias := praxisv1alpha1.FileReference{Name: "credential", ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: "api"}}
-			policy := guardPolicy("token: praxis://files/credential\n")
-			if kind == "inline" {
-				filter := proxy.Spec.FilterChains[0].Filters[0].InlineFilter
-				filter.Files = []praxisv1alpha1.FileReference{alias}
-				filter.Config = &runtime.RawExtension{Raw: []byte(`{"token":"praxis://files/credential"}`)}
-			} else {
-				proxy.Spec.FilterChains = policyRefProxy().Spec.FilterChains
-				policy.Spec.Files = []praxisv1alpha1.FileReference{alias}
-			}
+			proxy, policy, account := danglingAliasFixture(kind)
 			scheme := proxyTestScheme(t)
 			cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(proxy, policy, account).Build()
 			key := client.ObjectKeyFromObject(proxy)
@@ -538,6 +543,115 @@ func TestWithdrawalWithDanglingAliases(t *testing.T) {
 			}
 			assertDanglingAliasPublication(t, kind, r, cl, scheme, req, proxy, previous)
 		})
+	}
+}
+
+func TestWithdrawalWithDanglingAliasesPublicationFails(t *testing.T) {
+	for _, kind := range []string{"inline", "policy"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := t.Context()
+			proxy, policy, account := danglingAliasFixture(kind)
+			scheme := proxyTestScheme(t)
+			injected := errors.New("config publication failed")
+			blockPublication := false
+			cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(proxy, policy, account).WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*corev1.ConfigMap); ok && blockPublication {
+						return injected
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}).Build()
+			key := client.ObjectKeyFromObject(proxy)
+			req := ctrl.Request{NamespacedName: key}
+			r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+			if _, outcome, err := r.reconcile(ctx, req); err != nil || outcome != outcomeSucceeded {
+				t.Fatalf("baseline outcome %q: %v", outcome, err)
+			}
+			if err := cl.Get(ctx, key, proxy); err != nil {
+				t.Fatal(err)
+			}
+			published := proxy.Status.PublishedRevision
+			if published == "" {
+				t.Fatal("baseline did not publish")
+			}
+			var deployment appsv1.Deployment
+			if err := cl.Get(ctx, key, &deployment); err != nil {
+				t.Fatal(err)
+			}
+			assertAliasTokenProjection(t, &deployment, true)
+			var mapsBefore corev1.ConfigMapList
+			if err := cl.List(ctx, &mapsBefore, client.InNamespace(proxy.Namespace)); err != nil {
+				t.Fatal(err)
+			}
+			if len(mapsBefore.Items) == 0 {
+				t.Fatal("baseline ConfigMaps missing")
+			}
+			proxy.Spec.ServiceAccountTokens = nil
+			if err := cl.Update(ctx, proxy); err != nil {
+				t.Fatal(err)
+			}
+			blockPublication = true
+			assertDanglingAliasPublicationFailure(t, r, cl, scheme, req, published, mapsBefore, injected)
+		})
+	}
+}
+
+func assertDanglingAliasPublicationFailure(t *testing.T, r *ProxyReconciler, cl client.Client, scheme *runtime.Scheme, req ctrl.Request, published string, mapsBefore corev1.ConfigMapList, injected error) {
+	t.Helper()
+	ctx := t.Context()
+	var version string
+	for attempt := range 3 {
+		if attempt == 2 {
+			r = &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+		}
+		if _, _, err := r.reconcile(ctx, req); !errors.Is(err, injected) {
+			t.Fatalf("publication error = %v, want %v", err, injected)
+		}
+		var proxy praxisv1alpha1.Proxy
+		if err := cl.Get(ctx, req.NamespacedName, &proxy); err != nil {
+			t.Fatal(err)
+		}
+		if proxy.Status.PublishedRevision != published {
+			t.Fatalf("published revision = %q, want %q", proxy.Status.PublishedRevision, published)
+		}
+		var deployment appsv1.Deployment
+		if err := cl.Get(ctx, req.NamespacedName, &deployment); err != nil {
+			t.Fatal(err)
+		}
+		assertAliasTokenProjection(t, &deployment, false)
+		if attempt == 0 {
+			version = deployment.ResourceVersion
+		} else if deployment.ResourceVersion != version {
+			t.Fatal("repeat wrote Deployment")
+		}
+		var mapsAfter corev1.ConfigMapList
+		if err := cl.List(ctx, &mapsAfter, client.InNamespace(proxy.Namespace)); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(mapsBefore.Items, mapsAfter.Items) {
+			t.Fatal("previous ConfigMaps changed")
+		}
+	}
+}
+
+func assertAliasTokenProjection(t *testing.T, deployment *appsv1.Deployment, want bool) {
+	t.Helper()
+	plans, err := planServiceAccountTokens([]praxisv1alpha1.ServiceAccountToken{{Name: "api"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var volume, mount bool
+	for _, v := range deployment.Spec.Template.Spec.Volumes {
+		volume = volume || v.Name == plans[0].Volume.Name
+	}
+	for _, c := range deployment.Spec.Template.Spec.Containers {
+		for _, m := range c.VolumeMounts {
+			mount = mount || m.Name == plans[0].Mount.Name
+		}
+	}
+	if volume != want || mount != want {
+		t.Fatalf("token volume = %t, mount = %t, want %t", volume, mount, want)
 	}
 }
 
@@ -567,22 +681,7 @@ func assertDanglingAliasPublication(t *testing.T, kind string, r *ProxyReconcile
 		if err := cl.Get(ctx, key, &deployment); err != nil {
 			t.Fatal(err)
 		}
-		plans, err := planServiceAccountTokens([]praxisv1alpha1.ServiceAccountToken{{Name: "api"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, v := range deployment.Spec.Template.Spec.Volumes {
-			if v.Name == plans[0].Volume.Name {
-				t.Fatal("removed token volume restored")
-			}
-		}
-		for _, c := range deployment.Spec.Template.Spec.Containers {
-			for _, m := range c.VolumeMounts {
-				if m.Name == plans[0].Volume.Name {
-					t.Fatal("removed token mount restored")
-				}
-			}
-		}
+		assertAliasTokenProjection(t, &deployment, false)
 		if attempt == 0 {
 			version = deployment.ResourceVersion
 		} else if version != deployment.ResourceVersion {
