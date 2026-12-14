@@ -362,6 +362,7 @@ selects `backend`. `client-cert` and `client-key` are local aliases;
 ```bash
 kubectl apply -f inline-secret-proxy.yaml
 kubectl -n file-demo get proxies.praxis.io inline-secret -o yaml
+kubectl -n file-demo wait --for=create deployment/inline-secret --timeout=120s
 kubectl -n file-demo rollout status deployment/inline-secret --timeout=120s
 ```
 
