@@ -261,12 +261,15 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   at different times, and status must not claim an unrendered generation.
 - Stale success vs. stage-scoped retention: an invalid spec resets all four
   conditions to False (`ValidationError`), while later failure paths write
-  only the conditions of the stages that ran and retain the rest — on a
-  render error `Programmed` and `Ready` keep describing the last valid
-  configuration still serving, each carrying the `observedGeneration` it was
-  computed for. Retention is documented design (`docs/status-reference.md`),
-  not an oversight: read conditions together with their generations, and
-  recompute every condition of every stage a path runs.
+  the conditions of the stages that ran and refresh workload readiness. On a
+  render error `Programmed` retains the last published generation, while
+  `Ready` is recomputed against the current generation by
+  `refreshBlockedReadyStatus`. An unchanged startup configuration can remain
+  `Ready=True/DeploymentReady` even though `Accepted` and `ResolvedRefs` are
+  False; a changed startup configuration can report `Ready=False/RollingOut`
+  while the old workload still serves. Read conditions together with their
+  generations (`docs/status-reference.md`), and recompute every condition of
+  every stage a path runs.
 - Concurrent patches: merge patches replace the conditions array. Two writers
   on one object need optimistic lock plus retry, or strictly disjoint fields
   and a patch shape that cannot clobber — state which, and test it.

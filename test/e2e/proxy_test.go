@@ -176,11 +176,11 @@ var _ = Describe("Proxy runtime", func() {
 			// A rejected update must leave the running configuration
 			// untouched. Reference resolution completes before anything is
 			// published, so a render that cannot resolve its Policy writes
-			// no child at all: Programmed and Ready keep describing the
-			// configuration still on the wire, each carrying the
-			// observedGeneration it was computed for, while Accepted and
-			// ResolvedRefs report the failure against the new generation
-			// (docs/status-reference.md, condition retention). The same
+			// no child at all. Programmed retains the published generation;
+			// Ready is refreshed against the current generation and stays
+			// True because the startup configuration is unchanged. Accepted
+			// and ResolvedRefs report the failure for the new generation
+			// (docs/status-reference.md, blocked publication). The same
 			// edit also changes the response body, so a render that leaked
 			// past the failure would be visible on live traffic rather
 			// than only in the ConfigMap.
@@ -289,6 +289,8 @@ var _ = Describe("Proxy runtime", func() {
 				gom.Expect(k8sClient.Get(ctx, client.ObjectKey{
 					Namespace: key.Namespace, Name: configName,
 				}, config)).To(Succeed())
+				gom.Expect(config.Data["config.yaml"]).To(ContainSubstring("v2"),
+					"the previously published configuration must be retained")
 				gom.Expect(config.Data["config.yaml"]).NotTo(ContainSubstring("v3"),
 					"the rejected render must not be published")
 
@@ -337,9 +339,8 @@ var _ = Describe("Proxy runtime", func() {
 					condition := meta.FindStatusCondition(proxy.Status.Conditions, conditionType)
 					gom.Expect(condition).NotTo(BeNil(), "%s is missing", conditionType)
 					gom.Expect(condition.Status).To(Equal(metav1.ConditionTrue), "%s", conditionType)
-					// The retained generations are recomputed now that every
-					// stage ran: no condition may still describe the
-					// configuration the rejected update left serving.
+					// Every stage now describes the restored generation,
+					// including Programmed, which the rejection retained.
 					gom.Expect(condition.ObservedGeneration).To(Equal(proxy.Generation), "%s", conditionType)
 				}
 				gom.Expect(proxy.Status.PublishedRevision).To(Equal(proxy.Status.DesiredRevision))
@@ -568,10 +569,10 @@ func expectRuntimeReady(gom Gomega, ctx context.Context, key client.ObjectKey) {
 }
 
 // expectRejectedUpdateStatus asserts the condition split a rejected update
-// must produce: the failure reported against the generation that was
-// rejected, and the publication conditions still describing the generation
-// that is serving, with neither revision moved. Rendering fails before a
-// revision is computed, so the recorded intent cannot advance either —
+// must produce: failure and refreshed readiness for the current generation,
+// retained publication for the previously published generation, and neither
+// revision moved. Rendering fails before a revision is computed, so the
+// recorded intent cannot advance either —
 // unlike the oversized-output path, where desiredRevision advances to the
 // render that was rejected at publication.
 func expectRejectedUpdateStatus(
@@ -593,7 +594,8 @@ func expectRejectedUpdateStatus(
 		gom.Expect(condition.Status).To(Equal(metav1.ConditionFalse), "%s", conditionType)
 		// False for the wrong reason is a different defect: an absent Policy
 		// is a render failure, not a schema one, and ValidationError resets
-		// all four conditions instead of retaining two.
+		// all four conditions instead of retaining publication and refreshing
+		// readiness.
 		gom.Expect(condition.Reason).To(Equal("ConfigRenderError"), "%s", conditionType)
 		gom.Expect(condition.ObservedGeneration).To(Equal(proxy.Generation),
 			"%s must report the rejected generation", conditionType)
@@ -601,19 +603,22 @@ func expectRejectedUpdateStatus(
 			"%s must name the unresolved reference", conditionType)
 	}
 
-	for _, conditionType := range []string{
-		praxisv1alpha1.ConditionTypeProgrammed,
-		praxisv1alpha1.ConditionTypeReady,
-	} {
-		condition := meta.FindStatusCondition(proxy.Status.Conditions, conditionType)
-		gom.Expect(condition).NotTo(BeNil(), "%s is missing", conditionType)
-		gom.Expect(condition.Status).To(Equal(metav1.ConditionTrue), "%s", conditionType)
-		// Retention is the assertion: True alone would also pass against a
-		// controller that restamped the condition with a generation it never
-		// published.
-		gom.Expect(condition.ObservedGeneration).To(Equal(publishedGeneration),
-			"%s must still describe the published generation", conditionType)
-	}
+	programmed := meta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed)
+	gom.Expect(programmed).NotTo(BeNil(), "Programmed is missing")
+	gom.Expect(programmed.Status).To(Equal(metav1.ConditionTrue))
+	gom.Expect(programmed.Reason).To(Equal("ConfigPublished"))
+	// Only publication retains its generation: this render never published.
+	gom.Expect(programmed.ObservedGeneration).To(Equal(publishedGeneration),
+		"Programmed must still describe the published generation")
+
+	ready := meta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
+	gom.Expect(ready).NotTo(BeNil(), "Ready is missing")
+	gom.Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+	gom.Expect(ready.Reason).To(Equal("DeploymentReady"))
+	// The blocked-render path refreshes readiness. This filter-only change
+	// leaves the desired startup configuration and its ready workload intact.
+	gom.Expect(ready.ObservedGeneration).To(Equal(proxy.Generation),
+		"Ready must describe the current generation's workload observation")
 
 	gom.Expect(proxy.Status.PublishedRevision).To(Equal(publishedRevision))
 	gom.Expect(proxy.Status.DesiredRevision).To(Equal(publishedRevision))

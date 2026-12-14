@@ -95,6 +95,14 @@ and `Ready` from the owned Deployment. An invalid spec keeps
 observation in place and is retried. These observations do not advance
 `publishedRevision` or mark the configuration programmed.
 
+For example, adding a missing Policy reference without changing startup
+settings sets `Accepted=False` and `ResolvedRefs=False` with reason
+`ConfigRenderError` at the current generation. `Programmed=True/ConfigPublished`
+retains the previously published generation, while `Ready=True/DeploymentReady`
+is refreshed at the current generation if the existing workload remains ready.
+Both revision fields stay unchanged because rendering failed before a new
+revision could be computed.
+
 ### Status fields
 
 | Field | Writer | Meaning |

@@ -653,7 +653,7 @@ kubectl -n praxis-demo get proxy demo -o jsonpath='{range .status.conditions[*]}
 Accepted      True  Valid           Proxy specification is valid
 ResolvedRefs  True  ResolvedRefs    All references resolved
 Programmed    False ServiceFamilyConflict the Service praxis-demo/demo retains IPv4, but the proxy requests IPv6 (listener "http" binds fd00::1, ...); Service IP families are immutable, so revert the bindAddress or delete the Service to reallocate
-Ready         True  DeploymentReady 2/2 replicas ready     # from the last successful rollout
+Ready         False RollingOut     2/2 updated, 2/2 ready
 ```
 
 The message names the two ways out: revert the `bindAddress`, or delete the
@@ -663,8 +663,10 @@ is single-stack IPv4, where an IPv6 reallocation is impossible and reverting
 the `bindAddress` is the only way out. On a dual-stack cluster
 (`kubectl -o jsonpath='{.spec.ipFamilies}'` on any Service reports what it
 allocates), deleting the Service re-allocates addresses and interrupts
-traffic while it is recreated, so it is the heavier path either way. Note
-`Ready` keeps its previous value on this path — see the
+traffic while it is recreated, so it is the heavier path either way.
+`Ready` is refreshed against the current generation. Here it reports
+`False/RollingOut` because the existing Deployment does not match the changed
+listener's startup revision, even though its two replicas remain ready — see the
 [status reference](status-reference.md#what-each-failure-path-writes).
 
 ## 10. Clean up
