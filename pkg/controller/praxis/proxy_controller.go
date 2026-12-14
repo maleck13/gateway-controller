@@ -123,9 +123,10 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		return ctrl.Result{}, "", err
 	}
 	readyPublished := false
+	blockedCondition := ""
 	defer func() {
 		if !readyPublished {
-			resultErr = errors.Join(resultErr, r.refreshBlockedReadyStatus(ctx, &proxy))
+			resultErr = errors.Join(resultErr, r.refreshBlockedReadyStatus(ctx, &proxy, blockedCondition))
 		}
 	}()
 	patch := client.MergeFrom(proxy.DeepCopy())
@@ -195,6 +196,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
 			return ctrl.Result{}, "", patchErr
 		}
+		blockedCondition = praxisv1alpha1.ConditionTypeAccepted
 		return ctrl.Result{}, outcomeRenderError, nil
 	}
 
@@ -222,6 +224,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
 			return ctrl.Result{}, "", patchErr
 		}
+		blockedCondition = praxisv1alpha1.ConditionTypeResolvedRefs
 		return ctrl.Result{RequeueAfter: unresolvedRefRequeueInterval}, outcomeUnresolvedRefs, nil
 	}
 
@@ -241,6 +244,9 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 	// pair, preserving the running configuration and its PublishedRevision.
 	if err := validateConfigMapSizes(configData, rendered.PolicyDocuments); err != nil {
 		outcome, patchErr := r.reportConfigMapSizeFailure(ctx, &proxy, patch, err.Error())
+		if patchErr == nil {
+			blockedCondition = praxisv1alpha1.ConditionTypeProgrammed
+		}
 		return ctrl.Result{}, outcome, patchErr
 	}
 
@@ -265,6 +271,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
 			return ctrl.Result{}, "", patchErr
 		}
+		blockedCondition = praxisv1alpha1.ConditionTypeProgrammed
 		return ctrl.Result{}, outcomeServiceFamilyConflict, nil
 	}
 
@@ -1425,7 +1432,7 @@ func (r *ProxyReconciler) updateReadyStatus(ctx context.Context, proxy *praxisv1
 
 // refreshBlockedReadyStatus observes the workload even when publication stops
 // early. Read the persisted Proxy so this patch preserves the failure status.
-func (r *ProxyReconciler) refreshBlockedReadyStatus(ctx context.Context, reconciled *praxisv1alpha1.Proxy) error {
+func (r *ProxyReconciler) refreshBlockedReadyStatus(ctx context.Context, reconciled *praxisv1alpha1.Proxy, blockedCondition string) error {
 	var proxy praxisv1alpha1.Proxy
 	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(reconciled), &proxy); err != nil {
 		return client.IgnoreNotFound(err)
@@ -1457,6 +1464,20 @@ func (r *ProxyReconciler) refreshBlockedReadyStatus(ctx context.Context, reconci
 		}
 	} else {
 		err = setDeploymentReadyStatus(&proxy, observed)
+		ready := apimeta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
+		// A False condition can describe nonblocking diagnostics. Only the
+		// reconcile path that persisted an actual blocker supplies its type.
+		// Recompute from the base observation so context cannot accumulate or
+		// survive recovery, and do not attribute a prior generation's blocker.
+		blocked := apimeta.FindStatusCondition(proxy.Status.Conditions, blockedCondition)
+		if err == nil && ready != nil && proxy.Generation == reconciled.Generation && blocked != nil && blocked.Status == metav1.ConditionFalse && blocked.ObservedGeneration == proxy.Generation {
+			ready.Message += fmt.Sprintf(". Configuration publication is blocked by %s=False (%s); ", blocked.Type, blocked.Reason)
+			if ready.Status == metav1.ConditionTrue {
+				ready.Message += "the ready workload matches the requested startup settings, which does not confirm the latest filter configuration is active"
+			} else {
+				ready.Message += "resolve the publication failure before further workload changes can be applied"
+			}
+		}
 	}
 	if !apiequality.Semantic.DeepEqual(before.Status, proxy.Status) {
 		patchErr := r.Status().Patch(ctx, &proxy, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))

@@ -58,7 +58,7 @@ Every reason the proxy controller writes, and what it claims:
 | `Programmed` | `False` | `ValidationError` | The spec failed validation (set together with the other conditions). |
 | `Ready` | `True` | `DeploymentReady` | The Deployment rolled out the startup revision, including the declared token volumes and mounts: replicas, updated replicas, and ready replicas all equal the desired count. |
 | `Ready` | `False` | `NoReadyReplicas` | The Deployment is missing, or zero of the desired replicas are ready. |
-| `Ready` | `False` | `RollingOut` | A rollout is in progress: some replicas are updated/ready but the rollout is not complete. |
+| `Ready` | `False` | `RollingOut` | The Deployment has not reached the requested startup settings and replica readiness. A rollout may be in progress, or publication may be blocked before the requested workload changes can be applied. |
 | `Ready` | `False` | `ValidationError` | The spec failed validation (set together with the other conditions). |
 
 ### What each failure path writes
@@ -94,6 +94,16 @@ and `Ready` from the owned Deployment. An invalid spec keeps
 `Ready=False/ValidationError`; an unavailable workload read leaves the last
 observation in place and is retried. These observations do not advance
 `publishedRevision` or mark the configuration programmed.
+
+On render, blocking-reference, oversized-output, and family-conflict failures,
+the refreshed `Ready` message identifies the current-generation condition
+and reason blocking configuration publication, alongside the workload's
+replica counts. A ready workload does not confirm that the latest filter
+configuration is active. When the workload is not ready, the message directs
+the user to resolve the publication failure before further workload changes
+can be applied; `RollingOut` alone does not establish that a rollout has
+started. Failure conditions from older generations and non-blocking token
+reference diagnostics do not add this context to the current observation.
 
 For example, adding a missing Policy reference without changing startup
 settings sets `Accepted=False` and `ResolvedRefs=False` with reason

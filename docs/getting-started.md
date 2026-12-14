@@ -2,9 +2,9 @@
 
 This walkthrough takes you from an empty machine to a Praxis gateway serving
 traffic on a kind cluster, through the status progression a Proxy goes
-through as it converges. Every command and every status transition shown
-here was executed against this repository's controller on a kind cluster;
-outputs are real, trimmed only for brevity.
+through as it converges. The main walkthrough's commands and rollout
+snapshots come from a kind cluster; outputs are trimmed for brevity.
+Illustrative status examples are labelled explicitly.
 
 Commands are separated from their output, so GitHub's copy button copies
 the command alone — ready to paste. Where a short sequence has to run
@@ -231,6 +231,70 @@ demo-55ccc67cb4-b5t5j   0
 ConfigMap projection is asynchronous — the kubelet propagates the updated
 volume on its own schedule (the e2e suite budgets four minutes), so a hot
 reload is not immediate.
+
+### Example: a rejected update with ready pods
+
+Your Proxy has **the configuration you requested** and **a workload currently
+running**. Those can differ when an update fails. Each condition answers a
+different question:
+
+- `Accepted`: could the controller validate and render your configuration?
+- `ResolvedRefs`: could it resolve the referenced resources, such as Policies?
+- `Programmed`: did it publish the configuration and workload resources?
+- `Ready`: does the Deployment match your requested startup settings, with
+  the required replicas ready?
+
+A **generation** is the version number Kubernetes gives each spec edit.
+Each condition's `observedGeneration` identifies the spec version it describes.
+Inspect the generations as well as the condition values:
+
+```console
+kubectl -n praxis-demo get proxy demo -o jsonpath='{.metadata.generation}{"\n"}{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.observedGeneration}{"\t"}{.message}{"\n"}{end}'
+```
+
+For an illustrative example, suppose generation **2** is serving
+`hello from praxis v2`. You submit generation **3**, requesting
+`hello from praxis v3` and referencing a Policy named `missing-guard` that
+does not exist. The listener, image and replica count stay the same.
+After the controller reports the rejection, the conditions are:
+
+```text
+TYPE          STATUS REASON            OBSERVED GENERATION
+Accepted      False  ConfigRenderError  3
+ResolvedRefs  False  ConfigRenderError  3
+Programmed    True   ConfigPublished    2
+Ready         True   DeploymentReady   3
+```
+
+`Accepted` and `ResolvedRefs` report that the new configuration failed; their
+messages name `missing-guard`. `Programmed` still describes the successful
+publication of generation 2. `Ready` describes a fresh observation at generation
+3: the existing workload still matches the requested startup settings because
+this filter-only edit requires no restart.
+
+**You still receive `hello from praxis v2`. `Ready=True` does not mean your
+`v3` update succeeded.** Neither revision field advances because the missing
+Policy prevented rendering a new configuration. The `Ready` message also
+identifies the condition blocking publication:
+
+> 1/1 replicas ready. Configuration publication is blocked by Accepted=False
+> (ConfigRenderError); the ready workload matches the requested startup settings,
+> which does not confirm the latest filter configuration is active
+
+If that rejected edit also changes the listener port, the existing Deployment
+still uses the old port. `Ready` becomes `False/RollingOut` at generation 3,
+even though the old workload can continue serving on the old port. Here
+`RollingOut` means the workload has not reached the requested settings;
+publication is blocked, so it does not establish that a rollout has started.
+The readiness message directs you to resolve the publication failure before
+further workload changes can be applied.
+
+Check all four conditions and their generations when assessing an update.
+After fixing or removing the missing reference, the controller can publish
+the valid spec. Successful publication still needs a live request to confirm
+that a hot reload has reached the runtime. See the
+[status reference](status-reference.md#what-each-failure-path-writes) for the
+other failure paths.
 
 ## 6. Change the listener: rollout
 
@@ -649,11 +713,14 @@ proxy.praxis.io/demo patched
 kubectl -n praxis-demo get proxy demo -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
 ```
 
+Illustrative status after the rejected bind change, with two existing ready
+replicas:
+
 ```text
 Accepted      True  Valid           Proxy specification is valid
 ResolvedRefs  True  ResolvedRefs    All references resolved
 Programmed    False ServiceFamilyConflict the Service praxis-demo/demo retains IPv4, but the proxy requests IPv6 (listener "http" binds fd00::1, ...); Service IP families are immutable, so revert the bindAddress or delete the Service to reallocate
-Ready         False RollingOut     2/2 updated, 2/2 ready
+Ready         False RollingOut     2/2 updated, 2/2 ready. Configuration publication is blocked by Programmed=False (ServiceFamilyConflict); resolve the publication failure before further workload changes can be applied
 ```
 
 The message names the two ways out: revert the `bindAddress`, or delete the

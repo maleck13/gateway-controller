@@ -2,11 +2,17 @@ package praxis
 
 import (
 	"context"
+	"errors"
+	"reflect"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 )
@@ -78,5 +84,196 @@ func TestUpdateReadyStatus_StaleScale(t *testing.T) {
 	condition := meta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
 	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "RollingOut" {
 		t.Errorf("Ready = %+v, want False/RollingOut for desired scale", condition)
+	}
+}
+
+func TestRefreshBlockedReadyStatus_PublicationContext(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, blocker, reason, workload, wantBase   string
+		stale, advanced, observationOnly, wantError bool
+	}{
+		{name: "rejected filter", blocker: "Accepted", reason: "ConfigRenderError", wantBase: "1/1 replicas ready"},
+		{name: "missing reference at the same generation", blocker: "ResolvedRefs", reason: "UnresolvedRefs", wantBase: "1/1 replicas ready"},
+		{name: "rejected publication", blocker: "Programmed", reason: "ConfigMapSizeLimitExceeded", wantBase: "1/1 replicas ready"},
+		{name: "stale rejection", blocker: "Accepted", reason: "ConfigRenderError", stale: true, wantBase: "1/1 replicas ready"},
+		{name: "no persisted rejection", wantBase: "1/1 replicas ready"},
+		{name: "nonblocking reference diagnostic", blocker: "ResolvedRefs", reason: "UnresolvedRefs", observationOnly: true, wantBase: "1/1 replicas ready"},
+		{name: "generation advanced during observation", blocker: "Accepted", reason: "ConfigRenderError", advanced: true, wantBase: "1/1 replicas ready"},
+		{name: "changed listener", blocker: "Accepted", reason: "ConfigRenderError", workload: "listener", wantBase: "1/1 updated, 1/1 ready"},
+		{name: "existing rollout", blocker: "Accepted", reason: "ConfigRenderError", workload: "rolling", wantBase: "1/1 updated, 1/1 ready"},
+		{name: "unready workload", blocker: "Accepted", reason: "ConfigRenderError", workload: "unready", wantBase: "0/1 replicas ready"},
+		{name: "missing workload", blocker: "Accepted", reason: "ConfigRenderError", workload: "missing", wantBase: "Deployment not found"},
+		{name: "invalid startup revision", blocker: "Accepted", reason: "ConfigRenderError", workload: "invalid startup", wantBase: "Cannot determine the desired startup revision", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			proxy := guardTestProxy()
+			proxy.Generation = 2
+			proxy.Status.DesiredRevision = "published"
+			proxy.Status.PublishedRevision = "published"
+			meta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
+				Type: "Programmed", Status: metav1.ConditionTrue, Reason: "ConfigPublished", Message: "Configuration published", ObservedGeneration: 1,
+			})
+			if tc.blocker != "" {
+				generation := proxy.Generation
+				if tc.stale {
+					generation--
+				}
+				meta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
+					Type: tc.blocker, Status: metav1.ConditionFalse, Reason: tc.reason, Message: "Configuration rejected", ObservedGeneration: generation,
+				})
+			}
+			// A previous message must be replaced by the new observation, not
+			// appended to it or left behind once its blocker is stale.
+			meta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
+				Type: "Ready", Status: metav1.ConditionTrue, Reason: "DeploymentReady", Message: "outdated blocked publication message", ObservedGeneration: 1,
+			})
+			startupRevision, err := computeStartupRevision(&proxy.Spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			deployment := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: proxy.Name, Namespace: proxy.Namespace, Generation: 1, OwnerReferences: []metav1.OwnerReference{controllerRefFor(proxy)}},
+				Spec:       appsv1.DeploymentSpec{Replicas: new(int32(1)), Template: buildPodTemplate(proxy, startupRevision, configMapName(proxy, "test"), nil, "", "", nil)},
+				Status:     appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1},
+			}
+			switch tc.workload {
+			case "listener":
+				proxy.Spec.Listeners[0].Port++
+			case "rolling":
+				deployment.Status.UnavailableReplicas = 1
+			case "unready":
+				deployment.Status.ReadyReplicas = 0
+			case "invalid startup":
+				proxy.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "../invalid"}}
+			}
+			objects := []client.Object{proxy}
+			if tc.workload != "missing" {
+				objects = append(objects, deployment)
+			}
+			scheme := proxyTestScheme(t)
+			cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(objects...).Build()
+			r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(proxy), proxy); err != nil {
+				t.Fatal(err)
+			}
+			reconciled := proxy.DeepCopy()
+			if tc.advanced {
+				reconciled.Generation--
+			}
+			blockedCondition := tc.blocker
+			if tc.observationOnly {
+				blockedCondition = ""
+			}
+			var previous *praxisv1alpha1.Proxy
+			for range 2 {
+				err := r.refreshBlockedReadyStatus(ctx, reconciled, blockedCondition)
+				if (err != nil) != tc.wantError {
+					t.Fatalf("refresh error = %v, want error = %t", err, tc.wantError)
+				}
+				var current praxisv1alpha1.Proxy
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(proxy), &current); err != nil {
+					t.Fatal(err)
+				}
+				ready := meta.FindStatusCondition(current.Status.Conditions, "Ready")
+				wantStatus, wantReason := metav1.ConditionTrue, "DeploymentReady"
+				if tc.workload == "listener" || tc.workload == "rolling" || tc.wantError {
+					wantStatus, wantReason = metav1.ConditionFalse, "RollingOut"
+				} else if tc.workload == "unready" || tc.workload == "missing" {
+					wantStatus, wantReason = metav1.ConditionFalse, "NoReadyReplicas"
+				}
+				if ready == nil || ready.Status != wantStatus || ready.Reason != wantReason || ready.ObservedGeneration != proxy.Generation {
+					t.Fatalf("Ready = %+v, want %s/%s at generation %d", ready, wantStatus, wantReason, proxy.Generation)
+				}
+				wantMessage := tc.wantBase
+				if tc.blocker != "" && !tc.stale && !tc.advanced && !tc.observationOnly && !tc.wantError {
+					wantMessage += ". Configuration publication is blocked by " + tc.blocker + "=False (" + tc.reason + "); "
+					if wantStatus == metav1.ConditionTrue {
+						wantMessage += "the ready workload matches the requested startup settings, which does not confirm the latest filter configuration is active"
+					} else {
+						wantMessage += "resolve the publication failure before further workload changes can be applied"
+					}
+				}
+				if ready.Message != wantMessage {
+					t.Errorf("Ready message = %q, want %q", ready.Message, wantMessage)
+				}
+				for _, before := range proxy.Status.Conditions {
+					if before.Type != "Ready" && !reflect.DeepEqual(&before, meta.FindStatusCondition(current.Status.Conditions, before.Type)) {
+						t.Errorf("readiness observation changed %s", before.Type)
+					}
+				}
+				if current.Status.DesiredRevision != "published" || current.Status.PublishedRevision != "published" {
+					t.Error("readiness observation changed configuration revisions")
+				}
+				if previous != nil && (!reflect.DeepEqual(previous.Status, current.Status) || previous.ResourceVersion != current.ResourceVersion) {
+					t.Error("repeated readiness observation changed persisted status")
+				}
+				previous = current.DeepCopy()
+			}
+		})
+	}
+}
+
+func TestBlockedReadiness_NonblockingTokenDiagnosticWithAPIError(t *testing.T) {
+	ctx := t.Context()
+	proxy, _, account := danglingAliasFixture("inline")
+	proxy.Generation = 1
+	proxy.Spec.ServiceAccountTokens = nil
+	scheme := proxyTestScheme(t)
+	injected := errors.New("cluster family lookup failed")
+	fail := false
+	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(proxy, account).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Service); ok && fail && key.Namespace == "default" && key.Name == "kubernetes" {
+				return injected
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	key := client.ObjectKeyFromObject(proxy)
+	req := ctrl.Request{NamespacedName: key}
+	if _, outcome, err := r.reconcile(ctx, req); err != nil || outcome != outcomeUnresolvedRefs {
+		t.Fatalf("initial outcome %q: %v", outcome, err)
+	}
+	var deployment appsv1.Deployment
+	if err := cl.Get(ctx, key, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	deployment.Status = appsv1.DeploymentStatus{ObservedGeneration: deployment.Generation, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1}
+	if err := cl.Status().Update(ctx, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	if _, outcome, err := r.reconcile(ctx, req); err != nil || outcome != outcomeUnresolvedRefs {
+		t.Fatalf("ready outcome %q: %v", outcome, err)
+	}
+	var before praxisv1alpha1.Proxy
+	if err := cl.Get(ctx, key, &before); err != nil {
+		t.Fatal(err)
+	}
+	refs := meta.FindStatusCondition(before.Status.Conditions, "ResolvedRefs")
+	if refs == nil || refs.Status != metav1.ConditionFalse || refs.Reason != "UnresolvedRefs" || refs.ObservedGeneration != before.Generation {
+		t.Fatalf("missing nonblocking token diagnostic: %+v", refs)
+	}
+	programmed := meta.FindStatusCondition(before.Status.Conditions, "Programmed")
+	if programmed == nil || programmed.Status != metav1.ConditionTrue || programmed.Reason != "ConfigPublished" || programmed.ObservedGeneration != before.Generation {
+		t.Fatalf("configuration should already be published: %+v", programmed)
+	}
+	fail = true
+	if _, _, err := r.reconcile(ctx, req); !errors.Is(err, injected) {
+		t.Fatalf("reconcile error = %v, want injected API failure", err)
+	}
+	var after praxisv1alpha1.Proxy
+	if err := cl.Get(ctx, key, &after); err != nil {
+		t.Fatal(err)
+	}
+	ready := meta.FindStatusCondition(after.Status.Conditions, "Ready")
+	if ready == nil || ready.Status != metav1.ConditionTrue || ready.Reason != "DeploymentReady" || ready.Message != "1/1 replicas ready" || ready.ObservedGeneration != after.Generation {
+		t.Fatalf("nonblocking diagnostic was described as blocked publication: Ready = %+v", ready)
+	}
+	if !reflect.DeepEqual(before.Status, after.Status) {
+		t.Fatal("API failure changed already published status")
 	}
 }

@@ -386,7 +386,7 @@ func TestBlockedReadinessInvalidStartupRevision(t *testing.T) {
 	scheme := proxyTestScheme(t)
 	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(proxy, deployment).Build()
 	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
-	if err := r.refreshBlockedReadyStatus(ctx, proxy); err == nil {
+	if err := r.refreshBlockedReadyStatus(ctx, proxy, ""); err == nil {
 		t.Fatal("invalid startup revision should return an error")
 	}
 	var current praxisv1alpha1.Proxy
@@ -490,7 +490,7 @@ func TestBlockedReadinessIgnoresForeignDeployment(t *testing.T) {
 	scheme := proxyTestScheme(t)
 	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(proxy, deployment).Build()
 	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
-	if err := r.refreshBlockedReadyStatus(ctx, proxy); err != nil {
+	if err := r.refreshBlockedReadyStatus(ctx, proxy, ""); err != nil {
 		t.Fatal(err)
 	}
 	var current praxisv1alpha1.Proxy
