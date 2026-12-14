@@ -119,6 +119,9 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		}
 		return ctrl.Result{}, "", err
 	}
+	if err := r.withdrawServiceAccountTokens(ctx, &proxy); err != nil {
+		return ctrl.Result{}, "", err
+	}
 	patch := client.MergeFrom(proxy.DeepCopy())
 
 	logger.V(1).Info("reconciling proxy", "name", req.Name, "namespace", req.Namespace)

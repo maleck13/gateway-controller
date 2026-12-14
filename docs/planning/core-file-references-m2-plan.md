@@ -1,16 +1,19 @@
 # M2 — Proxy-owned service account token projections
 
-Status (2026-12-10): Tasks 2A-1 through 2A-4, 2B-1 and 2B-3 are
-implemented; checkpoints A and B are complete. Six of 13 tasks are complete
-and seven remain pending. The remaining M1 ConfigMap work remains open.
+Status (2026-12-14): Tasks 2A-1 through 2A-4, 2B-1, 2B-3 and 2C-1a are
+implemented. Seven of 13 tasks are complete and six remain pending.
+Checkpoints A and B are complete; checkpoint C still requires 2C-1b and 2C-2.
 Task checkboxes are the canonical M2 task list, following the M1 convention.
 No additional GitHub issues have been created for these tasks.
 
 M1 update (2026-12-11): ConfigMap cache/importer safety and general source-event
 routing are implemented and verified in the combined 1F change. Tasks 1G and 1H
-complete the operator guide and runtime acceptance checks. The M2 task status
-above is unchanged; M1's file-backed Policy test does not prove token
-authentication, rotation or withdrawal.
+complete the operator guide and runtime acceptance checks. M1's file-backed
+Policy test does not prove token authentication, rotation or withdrawal.
+
+Reference visibility decision (2026-12-14): Task 2C-2 also adds a compact
+per-token reference state and debug logs identifying declared consumers. This
+is pending work; it does not expand the withdrawal mechanism in 2C-1a.
 
 Tracking: [#93](https://github.com/praxis-proxy/gateway-controller/issues/93).
 Source: [design](../design/core-file-dependencies.md#proxy-owned-service-account-token-projections).
@@ -28,8 +31,8 @@ guide; task checkboxes below remain the completion record.
 | 2A-3 — Identity and token mounts | Select a ServiceAccount, declare additional token projections and configure a compatible consumer with the mounted absolute token path. | Implemented; inline aliases are added by 2B-1. Runtime token consumption and rotation are not proven. |
 | 2A-4 / checkpoint A — Account resolution | Get dependency status when the selected account is missing/unreadable and automatic reconciliation when that account is created, changed, deleted or recreated. | Implemented; checkpoint A passed. Account metadata edits do not cause a rollout. |
 | 2B-1 — Inline token aliases | Declare `files[].serviceAccountTokenRef` on an inline filter and use `praxis://files/<alias>` instead of hardcoding its token path. | Implemented. |
-| 2B-3 / checkpoint B — Complete alias flow | Use the Core API to declare the Proxy's token inventory, reference it from inline filters or Policies through local file aliases, and see affected-use diagnostics and recovery. | Implemented. Policies cannot create projections or override their parameters. Cross-namespace Secret/ConfigMap files remain blocked. Failure-path withdrawal and runtime consumption proof remain outstanding. |
-| 2C / checkpoint C — Withdrawal guarantees | Remove a declaration even alongside an unrelated invalid edit, have its managed mount removed from the owned Deployment template, and distinguish projection application from publication and rollout readiness. | Pending. Required before broader use. Normal rolling behaviour applies; old Pods can retain access during a stalled rollout. Mount removal does not revoke credentials. |
+| 2B-3 / checkpoint B — Complete alias flow | Use the Core API to declare the Proxy's token inventory, reference it from inline filters or Policies through local file aliases, and see affected-use diagnostics and recovery. | Implemented. Policies cannot create projections or override their parameters. Cross-namespace Secret/ConfigMap files remain blocked. The withdrawal mechanism is implemented in 2C-1a; full failure-path and runtime verification remain outstanding. |
+| 2C / checkpoint C — Withdrawal guarantees and visibility | See whether each declared token is referenced, remove a declaration even alongside an unrelated invalid edit, and distinguish projection application from publication and rollout readiness. | 2C-1a implemented. The failure matrix, reference states and projection/rollout reporting remain pending in 2C-1b and 2C-2. Old Pods can retain access during a stalled rollout; mount removal does not revoke credentials. |
 | 2D-1 — First authenticated request | Exercise a verified token-file consumer through a real Proxy and authenticate to the test receiver as the selected ServiceAccount with the configured audience. | Pending. Supplies runtime evidence for that consumer/image; does not establish rotation or support in every filter. |
 | 2D-2 — Rotation proof | Rely on demonstrated rereading and use of the rotated token by the verified consumer in the same Pod. | Pending. Must compare the presented token's digest with the rotated file; successful authentication alone is insufficient. |
 | 2D-3 — Runtime withdrawal and recovery | Observe mount withdrawal, stalled rollout reporting, recovery and automatic-mount behaviour on a real cluster. | Pending. The controller does not force old Pods to terminate or promise immediate credential invalidation. |
@@ -159,6 +162,37 @@ contract; change the design first if implementation evidence requires a change.
   explicit total/omitted count when needed. Never claim complete discovery
   when a Policy could not be read. Do not set a reusable Policy globally
   unresolved merely because one consuming Proxy lacks a projection.
+- Task 2C-2 adds optional `status.serviceAccountTokens`, a map-list keyed by
+  `name`, with one entry per current `spec.serviceAccountTokens` declaration.
+  Each entry contains `name`, `referenceStatus`, optional `referenceCount` and
+  `observedGeneration` for the Proxy generation evaluated. Define `referenceStatus` as
+  `Referenced`, `Unreferenced` or `Unknown`; this is not a consumer list.
+  A typed `files[].serviceAccountTokenRef` on an inline filter or a referenced
+  Policy establishes a reference, even if its alias is unused in configuration.
+  This does not discover hardcoded file paths or establish runtime token use.
+  `Referenced` needs one known reference. `Unreferenced` requires complete
+  inspection of the Proxy's inline and Policy file declarations. If a Policy
+  cannot be inspected and no reference is known for a token, report `Unknown`.
+  Publish an exact `referenceCount` only after complete inspection: zero for
+  Unreferenced and a positive count for Referenced. Omit it for Unknown and
+  for Referenced based on partial discovery; a known reference proves presence
+  but not the total. Count each typed token-file alias declaration per consuming
+  filter entry, including repeated uses of a Policy. Multiple URI occurrences
+  do not increase the count. Accumulate counts during the same reference scan,
+  independently of bounded log samples, without extra API reads or retaining
+  a consumer list. Preserve the difference between an omitted count and zero.
+  Evaluate declarations independently of document/config rendering, after the
+  withdrawal mechanism and before validation/render/publication early exits;
+  an unrelated render failure must not leave a stale Unreferenced claim for
+  the current generation. Reuse Policy snapshots within the reconcile rather
+  than fetching once per filter. Sort entries by name, remove entries when
+  their declarations are removed, and omit the field for an empty inventory.
+  References to undeclared names remain in existing `ResolvedRefs` diagnostics.
+- Log known references at debug level (`V(1)`), with Proxy namespace/name,
+  projection name, chain, filter, alias and optional Policy namespace/name.
+  Use structured fields, bound records per reconcile with an omitted count,
+  and identify incomplete discovery. Do not retain or expose a public consumer
+  list, log token contents, or add a normal-level record on every reconcile.
 - Add condition `TokenProjectionsApplied` on the Proxy. True means the
   owned Deployment Pod template matches the requested identity and additional
   Core-managed inventory. It does not attest to Kubernetes' automatic mount or
@@ -572,7 +606,7 @@ failed the focused tests. Envtest does not demonstrate runtime token consumption
 
 #### Task 2C-1a — Withdrawal mechanism: owned patch, concurrency, idempotency
 
-- [ ] Add the narrow owned-Deployment patch described above. Pin its exact
+- [x] Add the narrow owned-Deployment patch described above. Pin its exact
   insertion point: immediately after the Proxy is read and **before** every
   existing early return in `ProxyReconciler.reconcile` (validation, render,
   dependency and size gates). Read the existing Deployment uncached, verify the
@@ -584,7 +618,7 @@ failed the focused tests. Envtest does not demonstrate runtime token consumption
   create a Deployment, add tokens, switch identity, rewrite configuration,
   change replicas, alter rollout strategy, or touch `automountServiceAccountToken`
   or Kubernetes default token volumes.
-- [ ] Core unit tests for the mechanism only: happy-path volume+mount removal,
+- [x] Core unit tests for the mechanism only: happy-path volume+mount removal,
   owner-UID mismatch refused, optimistic-concurrency conflict retried, repeated
   reconcile is a no-op, no Deployment present is a no-op. Leave the full
   early-exit scenario matrix to 2C-1b.
@@ -593,6 +627,25 @@ failed the focused tests. Envtest does not demonstrate runtime token consumption
 **Files:** `token_withdrawal.go`, `token_withdrawal_test.go` (new),
 `proxy_controller.go` under `pkg/controller/praxis`.
 **Verify:** `go test -race ./pkg/controller/praxis`.
+
+**Evidence (2026-12-14):** `withdrawServiceAccountTokens` runs immediately
+after the Proxy read, before validation. It reads the Deployment through
+`APIReader`, checks the Proxy controller reference and recognises dedicated
+token volumes using their token-only source shape and canonical mount path/hash.
+Mount indexing makes detection linear in volumes and mounts. Only obsolete
+volumes and their mounts are patched, with a resource-version precondition.
+Tests cover realistic default projections and unrelated workload preservation,
+last-token removal, foreign ownership/no writes, no Deployment/no creation,
+idempotency, a concurrent owner change, a concurrent template edit and a fresh
+reconciler retry. One validation-failure test proves the insertion point and
+preserved published revision; the complete early-exit matrix remains 2C-1b.
+
+The package race suite, final full unit/integration suites (201 Ginkgo specs
+plus isolated watch tests), lint, build, tidy and `make verify` pass. A compiler
+overlay removing optimistic locking made both conflict tests fail; the original
+implementation passes. No API, generated output or dependency changes were
+required. This task does not establish kubelet withdrawal or add the status
+fields planned for 2C-2. Stop here before starting 2C-1b.
 
 #### Task 2C-1b — Withdrawal early-exit scenario matrix
 
@@ -616,6 +669,11 @@ lifecycle proof ship together; envtest does not establish kubelet behaviour.
 
 **Projection status:**
 
+- [ ] Add the per-token `status.serviceAccountTokens` reference states, optional
+  exact reference counts and generation semantics defined above, without exposing consumer lists.
+  Collect declared references before render/validation failure exits, after
+  withdrawal, and keep this observation separate from token mount application.
+  Add bounded structured debug logs identifying the known filter/Policy uses.
 - [ ] Implement `TokenProjectionsApplied` and API reason constants. Compute its
   result from the actual owned template; do not report desired changes applied
   on a failed patch. Keep publishedRevision unchanged on fallback-only removal.
@@ -633,13 +691,24 @@ lifecycle proof ship together; envtest does not establish kubelet behaviour.
 - [ ] Assert condition transitions, generation/revision handling, per-Proxy
   diagnostics, ownership protection, stale-cache/API conflict recovery and
   preservation of previous ConfigMaps. Envtest does not claim kubelet rotation.
+- [ ] Verify referenced and unreferenced declarations, unused aliases,
+  cross-namespace Policy aliases, incomplete Policy discovery (including a
+  known inline reference alongside an unreadable Policy), and rendering errors
+  with readable file declarations. A Policy reference edit must refresh status
+  without a Proxy generation change. Verify counts for repeated Policy entries
+  and multiple aliases to one token, explicit zero for Unreferenced, and omitted
+  counts during incomplete discovery even with a known reference. Bounded log
+  output must not truncate counts. Check deterministic ordering, declaration
+  removal/empty inventory, and that logs identify consumers without token
+  contents and respect their output bound.
 
 **Dependencies:** 2C-1b. **Scope:** medium.
-**Files:** `api/praxis/v1alpha1/proxy_types.go` (constants),
+**Files:** `api/praxis/v1alpha1/proxy_types.go` (reference-status types and constants),
 `pkg/controller/praxis/proxy_controller.go`, `token_withdrawal.go`,
 `token_withdrawal_test.go`, `proxy_ready_test.go` in that controller directory,
 `test/integration/proxy_serviceaccounts_test.go` and `proxy_cache_scoping_test.go`
-only if a cache-specific regression needs it.
+only if a cache-specific regression needs it. Include generated deepcopy/CRD
+output and update `docs/status-reference.md` when the API is implemented.
 **Verify:** `go test -race ./pkg/controller/praxis`; `make test-integration`,
 plus the common handoff checks above.
 

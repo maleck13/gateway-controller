@@ -3,7 +3,7 @@
 | Milestone | Scope | Status |
 | --- | --- | --- |
 | M1 | Same-namespace file references and Policy documents | Complete. Resolution, mounting, Policy publication, metadata cache/importer safety and source-event routing are verified. The pinned Policy attribute-file consumer and lifecycle checks pass under kind; reload behaviour remains consumer-specific. |
-| M2 | Proxy-owned service account token projections | Identity, token mounts, account resolution and inline/Policy token aliases are implemented; checkpoints A and B passed. Seven consolidated tasks remain, starting with withdrawal. Cross-namespace Secret/ConfigMap sources remain blocked. Runtime proof and operator guidance remain open. |
+| M2 | Proxy-owned service account token projections | Identity, mounts, account resolution, aliases and the 2C-1a withdrawal mechanism are implemented; checkpoints A and B passed. Six tasks remain, starting with the withdrawal failure matrix and status. Cross-namespace Secret/ConfigMap sources remain blocked. Runtime proof and operator guidance remain open. |
 | M3 | Cross-namespace Secret/ConfigMap delivery | Proposed; no detailed plan yet. |
 
 The current implementation supports cross-namespace Policies without file
@@ -459,6 +459,43 @@ Proxy status identifies affected chains, filter entries, Policy identities and
 local aliases. Long diagnostic lists include an explicit omitted count.
 `ResolvedRefs` reports dependencies, `Programmed` reports configuration
 publication and `Ready` reports desired workload readiness.
+
+Task 2C-2 will add a compact reference summary for each declared token:
+
+```yaml
+status:
+  serviceAccountTokens:
+    - name: guardrails-auth
+      referenceStatus: Referenced
+      referenceCount: 2
+      observedGeneration: 7
+    - name: unused-auth
+      referenceStatus: Unreferenced
+      referenceCount: 0
+      observedGeneration: 7
+```
+
+The summary reports declared inline-filter and Policy file aliases, including
+aliases unused in configuration; it does not establish runtime token use.
+`Referenced` means at least one declaration points to the token. `Unreferenced`
+requires complete inspection. When a Policy cannot be inspected and no
+reference is known, report `Unknown`. Inspect file declarations independently
+of rendering their documents, and refresh the summary when a referenced Policy
+changes even if the Proxy generation is unchanged. Each entry identifies the
+Proxy generation evaluated. Removed token declarations disappear from the
+summary; remaining aliases naming them use existing `ResolvedRefs` diagnostics.
+
+`referenceCount` is an optional exact count from the same declaration scan,
+with no additional API reads. Count each alias declaration per consuming filter
+entry; repeated Policy uses count separately, while repeated URI occurrences
+do not. A complete scan reports zero for Unreferenced and a positive count for
+Referenced. Omit the count when inspection is incomplete, including when a
+known reference establishes Referenced but other Policies could not be read.
+Unknown never carries a count. Bounded debug output does not limit the count.
+
+Consumer details stay in bounded structured debug logs: projection, chain,
+filter, alias and optional Policy identity. Logs identify incomplete discovery
+and never include token contents. There is no public per-token consumer list.
 
 `TokenProjectionsApplied` separately reports whether the Deployment template
 matches the requested identity and projections. It does not confirm that tokens
