@@ -460,7 +460,7 @@ local aliases. Long diagnostic lists include an explicit omitted count.
 `ResolvedRefs` reports dependencies, `Programmed` reports configuration
 publication and `Ready` reports desired workload readiness.
 
-Task 2C-2 will add a compact reference summary for each declared token:
+We will add a compact reference summary for each declared token:
 
 ```yaml
 status:
