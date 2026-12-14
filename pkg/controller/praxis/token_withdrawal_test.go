@@ -47,7 +47,7 @@ func TestWithdrawTokens(t *testing.T) {
 	original := deployment.DeepCopy()
 	scheme := proxyTestScheme(t)
 	writes := 0
-	cl := proxyTestClientBuilder(scheme).WithObjects(deployment).WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	cl := proxyTestClientBuilder(scheme).WithObjects(proxy, deployment).WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 		writes++
 		return c.Patch(ctx, obj, patch, opts...)
 	}}).Build()
@@ -71,7 +71,14 @@ func TestWithdrawTokens(t *testing.T) {
 	if writes != 1 {
 		t.Fatalf("writes = %d, want 1", writes)
 	}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(proxy), proxy); err != nil {
+		t.Fatal(err)
+	}
 	proxy.Spec.ServiceAccountTokens = nil
+	proxy.Generation++
+	if err := cl.Update(ctx, proxy); err != nil {
+		t.Fatal(err)
+	}
 	if err := r.withdrawServiceAccountTokens(ctx, proxy); err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +145,7 @@ func TestWithdrawTokensConflictRetry(t *testing.T) {
 	proxy, deployment := withdrawalFixture(t)
 	scheme := proxyTestScheme(t)
 	attempts := 0
-	cl := proxyTestClientBuilder(scheme).WithObjects(deployment).WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	cl := proxyTestClientBuilder(scheme).WithObjects(proxy, deployment).WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 		attempts++
 		if attempts == 1 {
 			current := &appsv1.Deployment{}
@@ -209,7 +216,7 @@ func TestWithdrawTokensPreservesLookalikesAndUsesAPIReader(t *testing.T) {
 	deployment.Spec.Template.Spec.Volumes = append(deployment.Spec.Template.Spec.Volumes, *mismatched)
 	deployment.Spec.Template.Spec.Containers[0].VolumeMounts = append(deployment.Spec.Template.Spec.Containers[0].VolumeMounts, lookalikeMount)
 	scheme := proxyTestScheme(t)
-	authoritative := proxyTestClientBuilder(scheme).WithObjects(deployment).Build()
+	authoritative := proxyTestClientBuilder(scheme).WithObjects(proxy, deployment).Build()
 	cached := proxyTestClientBuilder(scheme).Build()
 	// Writes reach the authoritative client, while a cached read would see no Deployment.
 	r := &ProxyReconciler{Client: authoritative, APIReader: authoritative}
@@ -242,7 +249,7 @@ func TestWithdrawTokensConflictRetryPreservesConcurrentTemplate(t *testing.T) {
 	ctx := context.Background()
 	proxy, deployment := withdrawalFixture(t)
 	attempts := 0
-	cl := proxyTestClientBuilder(proxyTestScheme(t)).WithObjects(deployment).WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	cl := proxyTestClientBuilder(proxyTestScheme(t)).WithObjects(proxy, deployment).WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 		attempts++
 		if attempts == 1 {
 			current := &appsv1.Deployment{}

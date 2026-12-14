@@ -73,6 +73,15 @@ func (r *ProxyReconciler) withdrawServiceAccountTokens(ctx context.Context, prox
 	for i := range pod.EphemeralContainers {
 		pod.EphemeralContainers[i].VolumeMounts = slices.DeleteFunc(pod.EphemeralContainers[i].VolumeMounts, removeMount)
 	}
+	// Check the decision against the API server immediately before patching.
+	// A later Proxy edit can still race this cross-object operation.
+	var current praxisv1alpha1.Proxy
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(proxy), &current); err != nil {
+		return fmt.Errorf("read proxy for token withdrawal: %w", err)
+	}
+	if current.UID != proxy.UID || current.Generation != proxy.Generation {
+		return fmt.Errorf("proxy %s/%s changed during token withdrawal", proxy.Namespace, proxy.Name)
+	}
 	if err := r.Patch(ctx, deployment, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("withdraw token projections: %w", err)
 	}
