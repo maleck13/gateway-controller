@@ -75,7 +75,7 @@ required. Cross-namespace Policy reference handling must distinguish a token
 declaration on the consuming Proxy from a source in the Policy's namespace.
 
 The [detailed M2 plan](core-file-references-m2-plan.md) contains the finalised
-contract and 13 consolidated tasks (seven complete, six pending), retaining
+contract and 13 consolidated tasks (eight complete, five pending), retaining
 all original acceptance checks and verification requirements.
 It defines defaults/bounds, Proxy-scoped token paths, revision rules, status and
 ServiceAccount metadata watches/direct reads. Pod automatic mounting is left to
@@ -86,8 +86,8 @@ default token mount. Tasks 2A-1 through 2A-3 are implemented and reviewed;
 the Secret metadata-watch foundation merged in #146 (`e3ef03f`). Checkpoint A
 and inline and Policy token aliases are implemented; checkpoint B passed.
 Task 2C-1a implements the narrow withdrawal mechanism and core concurrency
-tests; its full failure matrix and projection/reference status remain in
-2C-1b and 2C-2. Checkpoint C is not yet complete.
+tests; 2C-1b verifies the controller failure matrix. Projection/reference status
+and real-apiserver lifecycle checks remain in 2C-2. Checkpoint C is not yet complete.
 M1 ConfigMap conversion and general source routing are implemented and verified
 in the combined 1F change. Its cache/importer and source-routing stages retain
 separate acceptance checks in the M1 plan. M1 operator guidance and runtime

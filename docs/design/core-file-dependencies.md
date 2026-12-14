@@ -3,7 +3,7 @@
 | Milestone | Scope | Status |
 | --- | --- | --- |
 | M1 | Same-namespace file references and Policy documents | Complete. Resolution, mounting, Policy publication, metadata cache/importer safety and source-event routing are verified. The pinned Policy attribute-file consumer and lifecycle checks pass under kind; reload behaviour remains consumer-specific. |
-| M2 | Proxy-owned service account token projections | Identity, mounts, account resolution, aliases and the 2C-1a withdrawal mechanism are implemented; checkpoints A and B passed. Six tasks remain, starting with the withdrawal failure matrix and status. Cross-namespace Secret/ConfigMap sources remain blocked. Runtime proof and operator guidance remain open. |
+| M2 | Proxy-owned service account token projections | Identity, mounts, account resolution, aliases, withdrawal and its controller failure matrix are implemented; checkpoints A and B passed. Five tasks remain, starting with status and envtest lifecycle checks. Cross-namespace Secret/ConfigMap sources remain blocked. Runtime proof and operator guidance remain open. |
 | M3 | Cross-namespace Secret/ConfigMap delivery | Proposed; no detailed plan yet. |
 
 The current implementation supports cross-namespace Policies without file

@@ -1,8 +1,8 @@
 # M2 — Proxy-owned service account token projections
 
-Status (2026-12-14): Tasks 2A-1 through 2A-4, 2B-1, 2B-3 and 2C-1a are
-implemented. Seven of 13 tasks are complete and six remain pending.
-Checkpoints A and B are complete; checkpoint C still requires 2C-1b and 2C-2.
+Status (2026-12-14): Tasks 2A-1 through 2A-4, 2B-1, 2B-3, 2C-1a and
+2C-1b are implemented. Eight of 13 tasks are complete and five remain pending.
+Checkpoints A and B are complete; checkpoint C still requires 2C-2.
 Task checkboxes are the canonical M2 task list, following the M1 convention.
 No additional GitHub issues have been created for these tasks.
 
@@ -31,8 +31,8 @@ guide; task checkboxes below remain the completion record.
 | 2A-3 — Identity and token mounts | Select a ServiceAccount, declare additional token projections and configure a compatible consumer with the mounted absolute token path. | Implemented; inline aliases are added by 2B-1. Runtime token consumption and rotation are not proven. |
 | 2A-4 / checkpoint A — Account resolution | Get dependency status when the selected account is missing/unreadable and automatic reconciliation when that account is created, changed, deleted or recreated. | Implemented; checkpoint A passed. Account metadata edits do not cause a rollout. |
 | 2B-1 — Inline token aliases | Declare `files[].serviceAccountTokenRef` on an inline filter and use `praxis://files/<alias>` instead of hardcoding its token path. | Implemented. |
-| 2B-3 / checkpoint B — Complete alias flow | Use the Core API to declare the Proxy's token inventory, reference it from inline filters or Policies through local file aliases, and see affected-use diagnostics and recovery. | Implemented. Policies cannot create projections or override their parameters. Cross-namespace Secret/ConfigMap files remain blocked. The withdrawal mechanism is implemented in 2C-1a; full failure-path and runtime verification remain outstanding. |
-| 2C / checkpoint C — Withdrawal guarantees and visibility | See whether each declared token is referenced, remove a declaration even alongside an unrelated invalid edit, and distinguish projection application from publication and rollout readiness. | 2C-1a implemented. The failure matrix, reference states and projection/rollout reporting remain pending in 2C-1b and 2C-2. Old Pods can retain access during a stalled rollout; mount removal does not revoke credentials. |
+| 2B-3 / checkpoint B — Complete alias flow | Use the Core API to declare the Proxy's token inventory, reference it from inline filters or Policies through local file aliases, and see affected-use diagnostics and recovery. | Implemented. Policies cannot create projections or override their parameters. Cross-namespace Secret/ConfigMap files remain blocked. The withdrawal mechanism and controller failure matrix are implemented in 2C-1a/2C-1b; runtime verification remains outstanding. |
+| 2C / checkpoint C — Withdrawal guarantees and visibility | See whether each declared token is referenced, remove a declaration even alongside an unrelated invalid edit, and distinguish projection application from publication and rollout readiness. | 2C-1a/2C-1b implemented. Reference states/counts, projection/rollout reporting and envtest lifecycle checks remain in 2C-2. Old Pods can retain access during a stalled rollout; mount removal does not revoke credentials. |
 | 2D-1 — First authenticated request | Exercise a verified token-file consumer through a real Proxy and authenticate to the test receiver as the selected ServiceAccount with the configured audience. | Pending. Supplies runtime evidence for that consumer/image; does not establish rotation or support in every filter. |
 | 2D-2 — Rotation proof | Rely on demonstrated rereading and use of the rotated token by the verified consumer in the same Pod. | Pending. Must compare the presented token's digest with the rotated file; successful authentication alone is insufficient. |
 | 2D-3 — Runtime withdrawal and recovery | Observe mount withdrawal, stalled rollout reporting, recovery and automatic-mount behaviour on a real cluster. | Pending. The controller does not force old Pods to terminate or promise immediate credential invalidation. |
@@ -649,7 +649,7 @@ fields planned for 2C-2. Stop here before starting 2C-1b.
 
 #### Task 2C-1b — Withdrawal early-exit scenario matrix
 
-- [ ] With the mechanism from 2C-1a in place, prove withdrawal fires on every
+- [x] With the mechanism from 2C-1a in place, prove withdrawal fires on every
   early-return path: dangling inline/Policy references, malformed Policy YAML,
   missing Policy/source/account, invalid config, oversized output, API
   conflicts, retry, restart, last declaration removal, last declaration plus
@@ -658,9 +658,32 @@ fields planned for 2C-2. Stop here before starting 2C-1b.
   volumes untouched on every path.
 
 **Dependencies:** 2C-1a. **Scope:** medium.
-**Files:** `token_withdrawal_test.go`, `proxy_controller.go` (only if a gate
-needs a seam for a scenario) under `pkg/controller/praxis`.
+**Files:** `pkg/controller/praxis/token_withdrawal_reconcile_test.go` keeps the
+reconciliation matrix separate from the existing mechanism tests. No production
+changes or test seams were needed.
 **Verify:** `go test -race ./pkg/controller/praxis`.
+
+**Evidence (2026-12-14):** twelve fallback rows exercise controller validation,
+malformed/missing Policy, missing ServiceAccount/Secret/ConfigMap, both native
+and Policy output-size limits, cluster-family reads, retained Service families,
+native ConfigMap publication failure, and removal of the last declaration plus
+identity. Each starts from a published baseline and verifies exactly the removed
+token volume/mount, preserved default projection and automount setting, old
+ConfigMaps and unchanged published revision. Repeated reconciliation and a fresh
+reconciler must leave the projection removed without additional Deployment writes.
+
+Separate tests cover inline/Policy dangling aliases that remain non-blocking,
+API read/conflict recovery, missing/foreign Deployments and a late Service-write
+failure after Deployment publication. Dangling-alias checks inspect the currently
+mounted ConfigMap, not a retained old revision. Late publication permits normal
+template updates while preserving old ConfigMaps and published revision on failure.
+
+A compiler overlay disabling withdrawal made all twelve fallback rows fail.
+The original implementation passes the package race suite; the unit/integration
+regression suites, lint, tidy, build and `make verify` pass. Only tests changed.
+These cases use the controller's fake Kubernetes client: real-apiserver lifecycle
+proof remains 2C-2, and actual Pod mount/withdrawal evidence remains 2D-3.
+Stop here before starting 2C-2.
 
 #### Task 2C-2 — Projection status and controller lifecycle
 
