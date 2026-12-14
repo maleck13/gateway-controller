@@ -51,22 +51,24 @@ secretFiles:
 Each selected value must be a same-namespace Secret reference with `name` and
 `key`. Pointers describe configuration fields, not filesystem paths. Escaped
 tokens use `~0` for `~` and `~1` for `/`; malformed pointers and unknown declaration
-fields are rejected. The catalog validates declarations; S05 resolves the actual
-entry and authorizes its references.
+fields are rejected. The catalog validates declarations; reference mapping
+validates the entry's reference structure after Tenant type authorization.
 
-A slot is a name for a template input, not a filesystem layout. The controller
-derives its path as `/var/run/praxis/auth/secrets/<secret-name>/<data-key>`.
-Slots selecting the same Secret/key receive the same path, regardless of auth
-type or instance name. Content changes and same-name replacement retain paths.
+A slot is a template input, not a filesystem layout. The AI layer allocates a
+deterministic, collision-checked Policy-local alias and supplies its
+`praxis://files/<alias>` URI. It maps that alias to a selected same-namespace
+Secret/key in `Policy.spec.files`. Reference metadata contains no Secret bytes.
+Core validates source/key existence, reports unresolved references and rewrites
+the URI into a physical path in the published document. See the
+[existing core contract](../../guides/file-dependencies.md).
 
-The metadata-only plan keeps slot paths separate from projection requirements.
-For each namespace/Secret, it records one read-only directory mount and the
-sorted union of referenced keys, preserving each key as its filename. Unreferenced
-keys are excluded. The controller chooses valid volume names and rejects reserved
-volume/path conflicts; packages cannot request alternate filenames or layouts.
-Actual mounts are deferred to core workload integration and must use directories
-without `subPath`. The convention assumes one source namespace per workload,
-matching the gateway's namespace.
+Packages cannot request mount paths, volumes or filenames. Core groups selected
+keys by source within each consuming filter chain and builds read-only directory
+mounts without `subPath`. Separate chains can have different physical paths;
+the AI layer must not promise workload-wide path equality. Content changes and
+same-name Secret replacement retain logical bindings. A gateway follows core
+reference failures through its owned Proxy rather than reading Secret contents
+through an AI-layer informer. The former auth-specific fixed path is superseded.
 
 A package needing no files omits this file or declares an empty `secretFiles`
 map. HTTP-backed authentication therefore has no artificial verifier Secret
@@ -92,14 +94,17 @@ context:
   pluginName: auth-consumers
   files:
     keys:
-      path: /var/run/praxis/auth/secrets/consumer-keys/keys.yaml
+      uri: praxis://files/auth-consumers-keys
 ```
+
+The plugin name and file alias above are illustrative controller allocations;
+an implementation may use deterministic digest-based names.
 
 `entry` is the flat public authentication object; these wrappers exist only in
 Helm values. The controller constructs `context` independently. User fields or
-chart defaults cannot replace its namespace, allocated plugin name or resolved
-file paths. Templates consume the supplied path rather than reconstructing it
-from the entry.
+chart defaults cannot replace its namespace, allocated plugin name or logical
+file URIs. Templates consume the supplied URI rather than constructing a path
+from the entry. The assembler maps each file alias to a core file reference.
 
 The package's `values.schema.json` validates this complete values object,
 including its own entry fields and the context it consumes. Apply entry defaults
@@ -107,10 +112,10 @@ through `values.yaml` or template logic; a JSON Schema `default` annotation alon
 does not populate values. Secret names/keys remain references in `entry`; Secret
 bytes never enter either values object.
 
-For example, the API-key template's provider path uses:
+For example, the API-key template's PPE provider `path` field uses:
 
 ```gotmpl
-path: {{ .Values.context.files.keys.path | quote }}
+path: {{ .Values.context.files.keys.uri | quote }}
 ```
 
 ## Render output and assembly
@@ -126,8 +131,16 @@ The rendered `templates/contribution.yaml` contains three fields:
 S06 validates this structure and rejects other top-level fields, including
 workload volumes/mounts or a replacement global policy. S11 owns document
 assembly, the global authenticated-caller requirement and subsequent route/PDP
-composition. The first milestone accepts one configured API-key instance;
-this list is not an implementation of general OR selection.
+composition. Reference metadata stays separate from the three-field contribution
+and is translated into `Policy.spec.files`; charts do not emit Kubernetes objects.
+The first milestone accepts one configured API-key instance. It attaches the
+assembled Policy before the MCP static-catalog handler and proves authenticated
+`tools/list` responses. This list is not an implementation of general OR selection.
+
+The runtime can answer MCP discovery directly. S00 must establish an admission
+gate that rejects unauthenticated `initialize` and `tools/list` exchanges before
+any catalog response; tool-invocation rules alone are insufficient. Supplying
+`require(authenticated)` in YAML is not proof that this gate runs for list methods.
 
 ## Admission resources
 
@@ -174,6 +187,13 @@ the effective intervals.
 
 Named `authType` entries and Tenant grants use exact, case-sensitive type IDs.
 The default API-key package uses `apiKey`.
+
+## Contract changes
+
+- 2026-12-14: replace physical auth paths with controller-supplied logical file
+  URIs and core `Policy.spec.files`; require a live authenticated MCP-discovery
+  proof. This reuses implemented core source handling and avoids a second mount
+  layout. Earlier source checks above do not establish runtime compatibility.
 
 Sources:
 

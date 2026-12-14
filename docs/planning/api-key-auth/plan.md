@@ -1,216 +1,214 @@
-# Implementation plan: generate a core Policy for Secret-backed API-key auth
+# Implementation plan: authenticated MCP discovery through an AIGateway
 
 Source design: [Gateway authentication](../../design/gateway-auth/gateway-authentication.md).
-Task checklist: [Policy-generation tasks](tasks/todo.md#gateway-authentication-implementation).
+Task checklist: [Gateway-authentication tasks](tasks/todo.md#gateway-authentication-implementation).
+Package contract: [Discovery and rendering](package-contract.md).
 Follow-up example: [MaaS HTTP validation](../../design/gateway-auth/mass-auth-example.md).
-Package implementation contract: [Discovery and rendering](package-contract.md).
 
-## Goal
+## Goal and scope
 
-**Given a Tenant-authorized AIGateway with one `apiKey` authentication instance
-and a referenced Secret, the controller creates and maintains one valid,
-gateway-owned core `Policy` resource (`praxis.io/v1alpha1`).** Its `spec.document`
-contains the generated PPE API-key authentication configuration.
+**Given a Tenant-authorized AIGateway with one `apiKey` instance and a verifier
+Secret, a valid caller receives an MCP `tools/list` response from a small static
+catalog. Missing, invalid and expired keys cannot retrieve that catalog.**
 
-This is a control-plane delivery. It is complete when that Policy object is
-correctly generated, accepted by the core API and verified by tests. Proxy
-creation, filter-chain attachment, actual Secret mounting, serving readiness and
-live traffic enforcement are later core integration work and do not block this
-milestone. Creating the Policy must not make the AIGateway report serving readiness.
+The first live checkpoint is authenticated MCP discovery. The controller creates
+one gateway-owned core Policy, attaches it to the gateway's existing Proxy and
+replaces the MCP `501` placeholder with the runtime's MCP filter. A generated
+Policy or a Ready condition alone is not proof of authentication: real requests
+must establish the boundary.
 
-The agreed scope is one configured `apiKey` instance per AIGateway. Its Secret can
-contain multiple verifier records for consumers and rotation. Reject multiple
-configured instances before publication; keep the API list extensible for later
-OR selection. Keep the generic package contract and discovery, with a second
-package fixture proving dispatch without auth-specific controller code.
+The static catalog is a temporary, controller-supplied demo fixture in an isolated
+MCP renderer. It is separate from authentication packages and introduces no public
+catalog fields, Model/ModelProvider resources or upstream MCP discovery API.
+Use the existing runtime example as the starting point, then verify the minimum
+configuration; no live upstream or successful `tools/call` is required. Inference
+handlers can retain their current placeholders, but must not bypass configured
+gateway authentication.
 
-## Prerequisites and output boundary
+Keep one configured auth instance per gateway; its Secret can contain multiple
+verifier records. Reject multiple instances before publication. Preserve generic
+package discovery/rendering and a second package fixture. OIDC, general OR
+selection, MaaS validation and model/tool authorization remain follow-up work.
 
-Policy generation integrates the Tenant and AIGateway layer with the core Policy
-API. The AIGateway reconciler resolves Tenant readiness and authorizes flat
-authentication entries by exact type ID. The first delivery rejects more than
-one configured instance while the CRD retains an extensible list. S12 extends
-this reconciliation path to own the generated Policy. The
-[test structure guide](../../../test/README.md#api-layers) describes the two layers.
+## Existing baseline and integration boundary
 
-Spec validation and Tenant readiness do not establish serving readiness.
-Policy generation must not be presented as proof of traffic enforcement.
+- The AI layer already resolves a ready Tenant, checks permitted identity types,
+  creates and owns a Proxy, and follows its readiness. Its renderer deliberately
+  ignores governance and returns `501` for selected capabilities today:
+  [controller](../../../pkg/controller/aigateway/aigateway_controller.go),
+  [renderer](../../../pkg/controller/aigateway/proxy_render.go).
+- Core already accepts `Policy.spec.document`, `spec.filter` and `spec.files`.
+  It rewrites `praxis://files/<alias>` in documents, validates sources and keys,
+  and projects the selected files read-only. Reuse
+  [PolicySpec](../../../api/praxis/v1alpha1/policy_types.go),
+  [file planning](../../../pkg/controller/praxis/filerefs.go) and
+  [document rewriting](../../../pkg/controller/praxis/policy_document.go).
+- Authentication implementation work exists separately from this design branch.
+  Its flat envelope, catalog, chart and Helm renderer must be integrated with the
+  current layered controllers. Checked historical tasks do not establish that
+  these components are deployed or that this new milestone passes.
+- The runtime MCP filter has a
+  [static-catalog example](https://github.com/praxis-proxy/ai/blob/main/examples/configs/payload-processing/mcp-static-catalog.yaml)
+  that directly answers `initialize` and `tools/list`. Its early response is an authentication bypass
+  unless the auth gate completes first. Package names or configuration ordering
+  alone are insufficient evidence; S00 proves the combined runtime behavior.
 
-The core Policy API already accepts a YAML `spec.document` and optional filter
-settings. Its current controller checks YAML parsing and records acceptance;
-that status does not establish PPE runtime validity or traffic enforcement.
-Generated-document tests must also assert the expected plugin settings, identity
-mapping, authentication requirement and credential stripping.
+The [existing Policy-file e2e case](../../../test/e2e/proxy_policy_test.go) is
+skipped because its pinned image lacked a suitable plugin. Do not infer current
+runtime compatibility from core unit/integration coverage or that historical skip.
 
-The Policy API has no workload-mount fields. The controller derives file paths
-from the fixed convention below and supplies them to rendering. It retains
-selected-key projection requirements in an internal plan for future integration.
-This milestone neither adds mounts to Policy nor introduces a new binding resource.
-The generated path need not exist in a running container for this control-plane
-artifact to be valid. Actual projection must later honor the same path contract.
+Core Policy acceptance checks YAML, not the complete PPE runtime contract. Keep
+structural output assertions and actual enforcement tests as independent proofs.
 
-Related boundaries: [API-key mapping #52](https://github.com/praxis-proxy/gateway-controller/issues/52),
-[shared policy wiring #51](https://github.com/praxis-proxy/gateway-controller/issues/51),
-[AIGateway API #34](https://github.com/praxis-proxy/gateway-controller/issues/34),
-[AIGateway reconciliation #35](https://github.com/praxis-proxy/gateway-controller/issues/35)
-and [core control plane #11](https://github.com/praxis-proxy/gateway-controller/issues/11).
-These identify responsibilities, not current completion claims. The unfinished
-core workload path is a future consumer, not a prerequisite for Policy generation.
+## Delivery sequence and checkpoints
 
-## Delivery sequence
+1. **S00 — Prove the runtime combination first.** Run a core Policy + Proxy smoke
+   fixture with the MCP static catalog and Secret-backed API-key authentication.
+   Pin a verified image containing both filters; establish a compatible protocol
+   exchange, authentication ordering and rejection before MCP short-circuits.
+2. **S01–S06 — Reuse and align authentication components.** Revalidate the
+   integration baseline, port the extensible input/catalog/chart components and
+   use logical file URIs throughout reference mapping and Helm rendering.
+3. **S09–S12 — Publish the owned Policy.** Bundle/load packages, assemble the
+   complete document and translate logical references into `Policy.spec.files`.
+   Core owns source reads, physical paths and mounts; no parallel mount API.
+4. **S13a, S13, S15a — Deliver the first live checkpoint.** Render the fixed MCP
+   catalog, attach the auth gate before all gateway handlers, and prove real
+   authenticated discovery from Tenant + Secret + AIGateway inputs. No manual
+   edits to generated Proxy/Deployment resources are allowed.
+5. **S07, S14, S15b, S16 — Complete validation and lifecycle coverage.** Supply
+   administrator-installed admission assets; prove dependency loss/recovery,
+   rotation/staleness, Tenant grant withdrawal and cleanup; document the workflow.
 
-1. **Contract and inputs — S01–S03:** establish the AI Gateway input baseline,
-   define the package and trusted-context contracts, add the flat auth API/Tenant
-   grant handling, and discover packages generically.
-2. **Default rendering — S04–S06:** create the API-key chart, resolve Secret
-   references, derive fixed paths and group shared projections, then render
-   through Helm validation. S05a replaces the earlier per-instance allocation.
-3. **Admission assets and packaging — S07–S09:** provide a shared default
-   AIGateway VAP/binding with parity tests and administrator instructions, remove
-   controller admission ownership, and ship the default template package.
-4. **Policy output — S11–S12:** assemble the document and reconcile exactly one
-   gateway-owned core Policy from authorized inputs.
-5. **Lifecycle and completion — S14, S16:** test changes and errors at the Policy
-   boundary and document the Tenant + Secret + AIGateway to Policy workflow.
+S08's removal of controller-owned admission remains in force. S07 is required for
+full delivery, but is not a prerequisite for the first live checkpoint: Tenant
+authorization, Helm validation and core reference resolution must enforce their
+own boundaries without an installed VAP. S10, S13 and S15 are now active work.
 
-S10 (core file projection), S13 (listener attachment) and S15 (live gateway tests)
-remain explicit deferred integration tasks. Their IDs are retained for tracking;
-no current task depends on them. Checkpoints in the checklist assess only the
-active control-plane deliverable.
+## File-reference and package contract
 
-## Contracts to preserve
-
-- Flat auth entries use reserved `name` and `authType`, with package-owned fields
-  such as `header`, optional `prefix`, `keySource.secretRef`, `refreshSeconds` and
-  `maxStalenessSeconds`. Preserve arbitrary JSON for future types. Tenant grants
-  match auth type IDs exactly, including case.
-- Discover `aigateway/governance/auth/<authType>/` from default and extension roots
-  at startup. Reject duplicate IDs and incomplete packages; use no separate
-  registry or auth-specific switch. Default packages are controller-maintained.
-- The project provides a shared AIGateway VAP and enforcing binding for default
-  auth types, initially `apiKey`. Platform administrators install these resources
-  and extend the VAP with rules supplied by extension owners. The controller does
-  not manage or check readiness of cluster admission resources. Helm validation
-  and Tenant grants are sufficient controller gates for now; shared cases check
-  admission/render parity.
-- Packages declare Secret input locations. The controller checks same-namespace
-  access and data-key existence, derives fixed paths and supplies trusted
-  context. Templates cannot override that context or create workload bindings.
-  Secret contents stay out of rendering, policy documents, status and logs.
-- The internal plan separates per-slot template paths from shared Secret
-  projections. Templates specify neither filenames nor filesystem layouts.
-  Verifier Secrets remain distinct from upstream credentials.
-- The default emits `identity/api-key` with `provider.kind: file`, the resolved
-  path and refresh/staleness settings. Map `user` to `subject.id` and `groups` to
-  `subject.roles`. The assembler adds global authentication,
-  `require(authenticated)` and caller-header stripping to the same document.
-- A route-authorization fixture verifies future composition without template
-  placeholders or production Model CEL support. Existing model contributions,
-  where available, must not be overwritten by the auth generator.
-- Invalid input or lost permission cannot generate a new valid-looking fallback
-  Policy with authentication removed. Reconcile owned output and input errors
-  consistently; Policy generation and AIGateway serving readiness remain distinct.
-
-## Secret path and projection convention
-
-The controller derives each path directly from the validated Secret name and key:
+Packages declare Secret-reference fields through `references.yaml`. The AI layer
+validates reference structure and same-namespace scope, allocates Policy-local
+aliases, and supplies `context.files.<slot>.uri` to Helm:
 
 ```text
-/var/run/praxis/auth/secrets/<secret-name>/<data-key>
-
-consumer-keys / keys.yaml
-  -> /var/run/praxis/auth/secrets/consumer-keys/keys.yaml
+package slot -> praxis://files/<controller-allocated-alias>
+             -> Policy.spec.files alias + secretRef(name, key)
+             -> core-owned path and read-only mount
 ```
 
-Paths do not depend on auth type, instance/slot names, object UIDs or Secret
-contents. The same Secret/key resolves to the same file for every consumer in
-the workload; different keys retain their own filenames. No separate mount list
-is required in the AIGateway API.
+The provider's PPE `path` field contains that logical URI in the stored Policy.
+Core substitutes the physical path in the published document. Packages and the AI
+layer neither choose mount directories nor copy Secret contents into Helm values,
+Policies, status or logs. The previous `/var/run/praxis/auth/secrets/...` convention
+is superseded. Repeated references use core's per-chain source/key merging;
+there is no promise of one physical path or mount shared across different chains.
+Content changes and same-name source replacement do not change logical bindings.
 
-For future workload integration, group references by namespace and Secret name.
-Each group has one read-only directory mount containing the union of referenced
-keys, in deterministic order. Unreferenced keys are excluded. Volume names are
-controller-generated Kubernetes identifiers; they do not determine file paths.
-The reserved directory belongs to the controller. Reject incompatible volumes
-or overlapping mounts rather than relocating files; repeated references to the
-same controller-managed projection are valid sharing.
+Core checks source/key existence and reports unresolved references. The gateway
+must follow those failures through its backing Proxy's current conditions. Keep
+Tenant permission to use an auth type distinct from upstream credential grants.
+The first package supports Secret references only; core's ConfigMap capability
+already exists but does not expand the public auth contract in this milestone.
 
-This contract assumes one source namespace per workload, matching the gateway's
-namespace. Combining namespaces in one workload is outside this design. Mount
-directories without `subPath` so Secret updates can propagate eventually; PPE's
-reload and staleness handling remain separate. Content changes and same-name
-Secret replacement retain paths, without claiming immediate runtime updates.
-A future ConfigMap source uses a separate `configmaps` directory.
+Retain flat `name`/`authType` entries with arbitrary package fields, exact
+case-sensitive Tenant grants, startup snapshots from additive default/extension
+roots, duplicate rejection, and Helm schema/template validation. Templates cannot
+replace trusted context or supply workload bindings or global policy. The shared
+assembler owns authentication activation, `require(authenticated)` and credential
+stripping; a declaration alone does not prove enforcement for MCP list methods.
 
-## Contract decisions and remaining lifecycle work
+The API-key package keeps `X-API-Key`, a 5-second refresh and 30-second staleness
+ceiling, with staleness at least refresh. It emits `identity/api-key`, a file
+provider, `on_error: fail` and `user`/`groups` identity mapping. Retain the pinned
+Helm APIs and PPE source checks in the [package contract](package-contract.md).
 
-The API-key package defaults are `X-API-Key`, a 5-second refresh and a 30-second
-staleness ceiling, with staleness at least refresh. These are explicit package
-defaults, checked against the targeted PPE contract. No Helm CLI is assumed in
-the controller image, and Secret contents are never template inputs.
+## Runtime gate, publication and lifecycle
 
-The [package contract](package-contract.md) records the chosen reference file,
-startup snapshot, separate `entry`/`context` values and structured contribution.
-Helm v3.22.1 APIs and the targeted PPE source revision have been inspected. S04
-introduces the SDK for chart tests, and S06 adds the production renderer. S07
-provides the shared default AIGateway VAP as administrator-installed manifests;
-S08 removes the earlier per-package admission requirement. These are new APIs;
-existing-resource migration and backward compatibility are outside this work.
+S00 must determine the verified auth placement and filter options for the chosen
+runtime. An MCP handler can answer before later filters execute. Test the full
+protocol exchange, including `initialize` where required, `tools/list`, repeat
+requests and any catalog/cache response path. An auth failure must prevent catalog
+disclosure. Do not substitute a tool-invocation-only authorization rule. If the
+runtime cannot enforce this ordering, record and fix that blocker before S13.
 
-S14 defines the disposition of an existing owned Policy when its Tenant grant or
-Secret reference becomes invalid.
-Tests must distinguish publication of current desired output from the future
-runtime's response to Policy removal or changes. Do not claim runtime access
-withdrawal in this milestone.
+Use one complete owned Policy and the existing owned Proxy. Refuse foreign-object
+adoption. Publish no partially assembled output or authentication-free fallback.
+Resolve invalid input before exposing a new listener. For an existing protected
+listener, retain the last valid protected configuration during transient failures;
+a deliberate Tenant grant withdrawal must eventually deny access, not merely set
+Ready=False. S00 verifies a deny-all gate; S14 uses it on withdrawal and documents
+bounded convergence. Policy deletion alone is not evidence of access withdrawal.
 
-## Verification and definition of done
+Ready remains tied to the backing Proxy's current ResolvedRefs and Ready conditions
+and the configuration actually applied. Authentication generation failure prevents
+a fresh Ready claim even if an older runtime remains available. Keep condition
+reasons actionable and observedGeneration current. Runtime traffic tests prove
+enforcement separately from these control-plane signals.
 
-Unit tests cover JSON preservation, catalog discovery, schema validation,
-reference resolution, fixed paths, shared projections, collisions, rendering and
-assembly. The generated PPE YAML must contain the expected plugin/header,
-file path, mapping, intervals,
-`on_error: fail`, global authentication and credential stripping. It must contain
-no Secret bytes. Core YAML acceptance alone is not enough to prove those fields.
+No Secret watch carrying Secret data is added to the AI layer. Reuse core's source
+validation/recovery mechanisms and Proxy events. S14 audits the events required
+for Tenant grants, owned Policy changes and source loss/recovery, adding indexed
+mapping or bounded polling where an event cannot reach the queue. Verify these
+mechanisms rather than assuming a Secret update always triggers reconciliation.
 
-Integration tests follow [test/README.md](../../../test/README.md) and run the real API
-server. They create Tenant, Secret and AIGateway inputs; install the supplied VAP
-manifests directly and verify rejection; exercise Helm validation and reference
-failures; and read back the owned Policy from the core API. Check repeat
-reconciliation, input updates,
-ownership conflicts, dependency loss/recovery and cleanup. Run the existing core
-Policy controller to observe acceptance without manually writing its status.
+## Verification and acceptance
 
-Completion requires all of the following:
+**Unit:** JSON preservation, exact grants, package discovery, offline schema
+validation, logical reference mapping, contribution validation, document assembly,
+MCP fixture rendering and auth-before-handler structure. Assert reasons as well
+as condition statuses, ownership safeguards and unchanged-reconcile stability.
 
-- A valid, authorized input produces exactly one correctly owned core Policy.
-- The Policy passes core API validation and the core controller's current checks;
-  focused tests establish the generated PPE configuration's expected structure.
-- Invalid input, missing Secret/key, denied grants, failed rendering
-  and unsupported auth combinations do not produce partially generated output.
-- Paths follow the fixed convention; repeated references share paths/projections
-  and only selected keys appear in the internal projection plan. No actual Pod,
-  mount or Proxy instance is required for this proof.
-- Changes reconcile idempotently, Secret contents remain confidential, and Policy
-  generation is not reported as a serving-ready AIGateway.
-- The documented control-plane example and relevant unit/integration/build/lint
-  checks pass with generated outputs included.
+**Integration (envtest):** real API storage/defaulting, installed VAP rejection and
+Helm parity, owned Policy + Proxy output, `spec.files` persistence, core reference
+resolution, generated mounts/documents, dependency failures/recovery and current
+readiness. Run the actual controllers; do not fabricate Policy acceptance.
+Envtest cannot establish protocol responses, PPE enforcement or garbage collection.
 
-Commands verified for this plan are `make test-unit`, `make test-integration`,
-`make lint`, `make lint-extra`, `make build`, `make generate` and `make manifests`.
-A live gateway e2e suite is not a completion gate for this milestone. `make verify`
-and `make test` invoke Git internally and require permission before execution.
-No Git commands are run by this planning change.
+**E2E (kind):** deploy the controller with the verified image, apply Tenant + Secret
++ AIGateway, and run real MCP requests. The first live checkpoint requires:
 
-## Deferred integration and broader providers
+- Valid key: successful MCP exchange and a parsed `tools/list` result containing
+  the expected named tools and schemas. An empty response or HTTP 200 alone fails.
+- Missing, incorrect and expired keys: rejected, with no catalog content returned.
+  Repeat these probes after warming the catalog with an authenticated request.
+- Where the selected protocol requires initialization, both it and subsequent
+  requests obey the auth boundary. Other enabled gateway paths cannot bypass it.
+- The controller generates the Policy, file bindings and Proxy; no manual patch
+  supplies missing wiring. No running upstream MCP or model server is needed.
 
-- S10, S13 and S15: core Secret projection, Proxy/filter-chain attachment, serving
-  readiness, runtime rotation/staleness, grant withdrawal and live traffic tests.
-- Multiple auth instances and general OR selection, credential precedence,
-  conflicting identities and mixed provider failures.
-- Deployed mounted-extension proof and MaaS HTTP validation; generic fixture
-  coverage remains active. OIDC and TokenReview packages are follow-up work.
-- Production Model CEL/metadata authorization and subscription lookup, ConfigMap
-  references and live catalog reload.
+Full completion additionally proves rotation/removal and malformed-file staleness
+behavior with bounded eventual assertions, denied access after Tenant withdrawal,
+recovery without an AIGateway spec edit, and owned-resource cleanup. Check mapped
+identity and credential stripping through runtime-observable evidence in the
+smoke/lifecycle fixture; list success alone cannot prove either. Keep verifier
+bytes out of generated configuration and diagnostics.
+
+Run the repository's `make test-unit`, `make test-integration`, `make lint`,
+`make lint-extra` and `make build` for implementation; regenerate API output with
+`make generate` and `make manifests` when required. Use `make kind-up` and
+`make test-e2e` for the live milestone. Missing plugins or an unavailable runtime
+must fail verification rather than skip it. `make verify` and `make test` invoke
+Git and require permission under the repository instructions.
+
+No scale limit is established by this demo. The demonstrated scope is one Tenant,
+one gateway, one auth instance and a small fixed catalog; assess broader fan-out,
+resource sizes and performance separately.
+
+## Deferred follow-up work
+
+- Upstream MCP discovery, tool execution/routing and a production MCP catalog API.
+- Model/ModelProvider integration, inference delivery and model/tool authorization.
+- Multiple auth instances, OR selection, credential precedence and mixed failures.
+- Deployed mounted-extension proof, MaaS HTTP validation, OIDC and TokenReview.
+- Auth-package ConfigMap inputs and live package-catalog reload.
+
+## Plan changes
+
+- 2026-12-14: make authenticated MCP discovery the first live checkpoint; reuse
+  core `Policy.spec.files` and logical URIs, activate listener wiring and e2e work,
+  and preserve later lifecycle checks. The former Policy-only milestone could
+  not demonstrate gateway authentication despite existing core/runtime support.
 
 
 ---
