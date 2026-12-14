@@ -87,12 +87,14 @@ func TestUpdateReadyStatus_StaleScale(t *testing.T) {
 	}
 }
 
+type blockedReadinessCase struct {
+	name, blocker, reason, workload, wantBase   string
+	stale, advanced, observationOnly, wantError bool
+}
+
 func TestRefreshBlockedReadyStatus_PublicationContext(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name, blocker, reason, workload, wantBase   string
-		stale, advanced, observationOnly, wantError bool
-	}{
+	for _, tc := range []blockedReadinessCase{
 		{name: "rejected filter", blocker: "Accepted", reason: "ConfigRenderError", wantBase: "1/1 replicas ready"},
 		{name: "missing reference at the same generation", blocker: "ResolvedRefs", reason: "UnresolvedRefs", wantBase: "1/1 replicas ready"},
 		{name: "rejected publication", blocker: "Programmed", reason: "ConfigMapSizeLimitExceeded", wantBase: "1/1 replicas ready"},
@@ -177,42 +179,47 @@ func TestRefreshBlockedReadyStatus_PublicationContext(t *testing.T) {
 				if err := cl.Get(ctx, client.ObjectKeyFromObject(proxy), &current); err != nil {
 					t.Fatal(err)
 				}
-				ready := meta.FindStatusCondition(current.Status.Conditions, "Ready")
-				wantStatus, wantReason := metav1.ConditionTrue, "DeploymentReady"
-				if tc.workload == "listener" || tc.workload == "rolling" || tc.wantError {
-					wantStatus, wantReason = metav1.ConditionFalse, "RollingOut"
-				} else if tc.workload == "unready" || tc.workload == "missing" {
-					wantStatus, wantReason = metav1.ConditionFalse, "NoReadyReplicas"
-				}
-				if ready == nil || ready.Status != wantStatus || ready.Reason != wantReason || ready.ObservedGeneration != proxy.Generation {
-					t.Fatalf("Ready = %+v, want %s/%s at generation %d", ready, wantStatus, wantReason, proxy.Generation)
-				}
-				wantMessage := tc.wantBase
-				if tc.blocker != "" && !tc.stale && !tc.advanced && !tc.observationOnly && !tc.wantError {
-					wantMessage += ". Configuration publication is blocked by " + tc.blocker + "=False (" + tc.reason + "); "
-					if wantStatus == metav1.ConditionTrue {
-						wantMessage += "the ready workload matches the requested startup settings, which does not confirm the latest filter configuration is active"
-					} else {
-						wantMessage += "resolve the publication failure before further workload changes can be applied"
-					}
-				}
-				if ready.Message != wantMessage {
-					t.Errorf("Ready message = %q, want %q", ready.Message, wantMessage)
-				}
-				for _, before := range proxy.Status.Conditions {
-					if before.Type != "Ready" && !reflect.DeepEqual(&before, meta.FindStatusCondition(current.Status.Conditions, before.Type)) {
-						t.Errorf("readiness observation changed %s", before.Type)
-					}
-				}
-				if current.Status.DesiredRevision != "published" || current.Status.PublishedRevision != "published" {
-					t.Error("readiness observation changed configuration revisions")
-				}
+				assertBlockedReadinessObservation(t, tc, proxy, &current)
 				if previous != nil && (!reflect.DeepEqual(previous.Status, current.Status) || previous.ResourceVersion != current.ResourceVersion) {
 					t.Error("repeated readiness observation changed persisted status")
 				}
 				previous = current.DeepCopy()
 			}
 		})
+	}
+}
+
+func assertBlockedReadinessObservation(t *testing.T, tc blockedReadinessCase, before, current *praxisv1alpha1.Proxy) {
+	t.Helper()
+	ready := meta.FindStatusCondition(current.Status.Conditions, "Ready")
+	wantStatus, wantReason := metav1.ConditionTrue, "DeploymentReady"
+	if tc.workload == "listener" || tc.workload == "rolling" || tc.wantError {
+		wantStatus, wantReason = metav1.ConditionFalse, "RollingOut"
+	} else if tc.workload == "unready" || tc.workload == "missing" {
+		wantStatus, wantReason = metav1.ConditionFalse, "NoReadyReplicas"
+	}
+	if ready == nil || ready.Status != wantStatus || ready.Reason != wantReason || ready.ObservedGeneration != before.Generation {
+		t.Fatalf("Ready = %+v, want %s/%s at generation %d", ready, wantStatus, wantReason, before.Generation)
+	}
+	wantMessage := tc.wantBase
+	if tc.blocker != "" && !tc.stale && !tc.advanced && !tc.observationOnly && !tc.wantError {
+		wantMessage += ". Configuration publication is blocked by " + tc.blocker + "=False (" + tc.reason + "); "
+		if wantStatus == metav1.ConditionTrue {
+			wantMessage += "the ready workload matches the requested startup settings, which does not confirm the latest filter configuration is active"
+		} else {
+			wantMessage += "resolve the publication failure before further workload changes can be applied"
+		}
+	}
+	if ready.Message != wantMessage {
+		t.Errorf("Ready message = %q, want %q", ready.Message, wantMessage)
+	}
+	for _, condition := range before.Status.Conditions {
+		if condition.Type != "Ready" && !reflect.DeepEqual(&condition, meta.FindStatusCondition(current.Status.Conditions, condition.Type)) {
+			t.Errorf("readiness observation changed %s", condition.Type)
+		}
+	}
+	if current.Status.DesiredRevision != "published" || current.Status.PublishedRevision != "published" {
+		t.Error("readiness observation changed configuration revisions")
 	}
 }
 

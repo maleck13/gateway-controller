@@ -136,19 +136,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 	proxy.Status.ObservedGeneration = proxy.Generation
 
 	if validationErrs := validateProxySpec(&proxy.Spec); len(validationErrs) > 0 {
-		message := joinValidationErrors(validationErrs)
-		for _, conditionType := range []string{
-			praxisv1alpha1.ConditionTypeAccepted, praxisv1alpha1.ConditionTypeResolvedRefs,
-			praxisv1alpha1.ConditionTypeProgrammed, praxisv1alpha1.ConditionTypeReady,
-		} {
-			apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
-				Type:               conditionType,
-				Status:             metav1.ConditionFalse,
-				Reason:             "ValidationError",
-				Message:            message,
-				ObservedGeneration: proxy.Generation,
-			})
-		}
+		setProxyValidationConditions(&proxy, joinValidationErrors(validationErrs))
 		if err := r.Status().Patch(ctx, &proxy, patch); err != nil {
 			return ctrl.Result{}, "", err
 		}
@@ -368,6 +356,21 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 
 	result, outcome := publicationResult(rendered.MissingTokenProjections.Total > 0, pendingPrune)
 	return result, outcome, nil
+}
+
+func setProxyValidationConditions(proxy *praxisv1alpha1.Proxy, message string) {
+	for _, conditionType := range []string{
+		praxisv1alpha1.ConditionTypeAccepted, praxisv1alpha1.ConditionTypeResolvedRefs,
+		praxisv1alpha1.ConditionTypeProgrammed, praxisv1alpha1.ConditionTypeReady,
+	} {
+		apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
+			Type:               conditionType,
+			Status:             metav1.ConditionFalse,
+			Reason:             "ValidationError",
+			Message:            message,
+			ObservedGeneration: proxy.Generation,
+		})
+	}
 }
 
 func publicationResult(missingTokens, pendingPrune bool) (ctrl.Result, reconcileOutcome) {
