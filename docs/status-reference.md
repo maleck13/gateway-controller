@@ -36,7 +36,8 @@ All four condition types are set on it.
 The intended steady state is `Accepted=True`, `ResolvedRefs=True`,
 `Programmed=True`, `Ready=True`, with `status.observedGeneration` equal to
 `metadata.generation`. A Proxy converges through these conditions in order:
-each stage's failure is reported before the next stage runs.
+publication stages run in order; workload readiness is also observed when a
+publication stage is blocked.
 
 ### Reason vocabulary
 
@@ -55,7 +56,7 @@ Every reason the proxy controller writes, and what it claims:
 | `Programmed` | `False` | `ServiceFamilyConflict` | A `bindAddress` change conflicts with the IP families the existing Service retains; the change is rejected before anything is published. |
 | `Programmed` | `False` | `ConfigMapSizeLimitExceeded` | The rendered native configuration or the collected policy documents exceed the ConfigMap admission limit; the publication is rejected before any child is written, so the previously published configuration and its `publishedRevision` are retained. |
 | `Programmed` | `False` | `ValidationError` | The spec failed validation (set together with the other conditions). |
-| `Ready` | `True` | `DeploymentReady` | The Deployment rolled out the startup revision: replicas, updated replicas, and ready replicas all equal the desired count. |
+| `Ready` | `True` | `DeploymentReady` | The Deployment rolled out the startup revision, including the declared token volumes and mounts: replicas, updated replicas, and ready replicas all equal the desired count. |
 | `Ready` | `False` | `NoReadyReplicas` | The Deployment is missing, or zero of the desired replicas are ready. |
 | `Ready` | `False` | `RollingOut` | A rollout is in progress: some replicas are updated/ready but the rollout is not complete. |
 | `Ready` | `False` | `ValidationError` | The spec failed validation (set together with the other conditions). |
@@ -74,10 +75,10 @@ until the next reconcile. Read the conditions together.
 | Path | Conditions written | Other conditions |
 |---|---|---|
 | Spec invalid (`ValidationError`) | All four set `False` | — |
-| Render failed (`ConfigRenderError`) | `Accepted=False`, `ResolvedRefs=False` | `Programmed`, `Ready` retain previous values |
-| Unresolved Secret (`UnresolvedRefs`) | `ResolvedRefs=False` | `Accepted=True` (set for this generation before the check); `Programmed`, `Ready` retain previous values |
-| Oversized output (`ConfigMapSizeLimitExceeded`) | `Programmed=False` | `Accepted=True`, `ResolvedRefs=True` from this generation; `Ready` retains previous value. `desiredRevision` records the rejected render; `publishedRevision` is retained. |
-| Family conflict (`ServiceFamilyConflict`) | `Programmed=False` | `Accepted=True`, `ResolvedRefs=True` from this generation; `Ready` retains previous value |
+| Render failed (`ConfigRenderError`) | `Accepted=False`, `ResolvedRefs=False`; `Ready` refreshed | `Programmed` retains its previous value |
+| Unresolved Secret (`UnresolvedRefs`) | `ResolvedRefs=False`; `Ready` refreshed | `Accepted=True` (set for this generation before the check); `Programmed` retains its previous value |
+| Oversized output (`ConfigMapSizeLimitExceeded`) | `Programmed=False`; `Ready` refreshed | `Accepted=True`, `ResolvedRefs=True` from this generation. `desiredRevision` records the rejected render; `publishedRevision` is retained. |
+| Family conflict (`ServiceFamilyConflict`) | `Programmed=False`; `Ready` refreshed | `Accepted=True`, `ResolvedRefs=True` from this generation |
 | Success | All four recomputed | — |
 
 On the validation, render, unresolved-reference, oversized-output, and
@@ -85,14 +86,20 @@ family-conflict paths the reconcile does **not** requeue on error: the status
 is the report, and the next reconcile comes from the next spec change, the
 Policy event path (creating, editing, or deleting a referenced Policy
 enqueues every referencing proxy), or, for unresolved references, the
-30-second poll. Unexpected errors (API failures) are returned to the
-workqueue and retried with backoff.
+30-second poll. Owned Deployment updates also trigger a reconcile. Unexpected
+errors (API failures) are returned to the workqueue and retried with backoff.
+
+On blocked publication paths the controller also refreshes `servingReplicas`
+and `Ready` from the owned Deployment. An invalid spec keeps
+`Ready=False/ValidationError`; an unavailable workload read leaves the last
+observation in place and is retried. These observations do not advance
+`publishedRevision` or mark the configuration programmed.
 
 ### Status fields
 
 | Field | Writer | Meaning |
 |---|---|---|
-| `observedGeneration` | proxy controller | The generation this reconcile inspected. Set at the start of every reconcile, on every path. Not redundant with the per-condition `observedGeneration`: the per-condition value is stage-scoped (a condition retained through a later stage's failure carries the generation it was computed for), while the top-level value reports the generation the reconcile started from. |
+| `observedGeneration` | proxy controller | The generation inspected by the last reconcile that persisted this field. Set in memory at the start of reconciliation; unexpected errors can leave its previous stored value. Per-condition `observedGeneration` is stage-scoped, so a retained condition may carry an older generation. |
 | `desiredRevision` | proxy controller | A 12-hex-character digest of the rendered main configuration, image, `secretEnv` declarations, ServiceAccount name, and canonical token projection plan. Computed once rendering and reference resolution succeed, **before** children are written: it records intent. |
 | `publishedRevision` | proxy controller | The digest assigned only after the ConfigMap, Deployment, and Service writes all succeeded. Records completed publishes, never partial ones. `desiredRevision` differing from `publishedRevision` is the publication-drift signal: the spec rendered, but the publish has not completed. |
 | `servingReplicas` | proxy controller | Ready replicas reported by the Deployment (`0` when the Deployment is missing). Kept alongside the `Ready` condition deliberately: `Ready` is the boolean gate whose message is human-oriented, while `servingReplicas` is the numeric signal automation can read without parsing condition messages. |

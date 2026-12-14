@@ -91,6 +91,7 @@ func TestWithdrawalBeforeReconcileGates(t *testing.T) {
 			if _, outcome, err := r.reconcile(ctx, req); err != nil || outcome != outcomeSucceeded {
 				t.Fatalf("baseline outcome %q: %v", outcome, err)
 			}
+			makeWithdrawalBaselineReady(t, cl, r, req)
 			if err := cl.Get(ctx, key, proxy); err != nil {
 				t.Fatal(err)
 			}
@@ -157,11 +158,48 @@ func TestWithdrawalBeforeReconcileGates(t *testing.T) {
 	}
 }
 
+func makeWithdrawalBaselineReady(t *testing.T, cl client.Client, r *ProxyReconciler, req ctrl.Request) {
+	t.Helper()
+	ctx := t.Context()
+	var deployment appsv1.Deployment
+	if err := cl.Get(ctx, req.NamespacedName, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	deployment.Status = appsv1.DeploymentStatus{ObservedGeneration: deployment.Generation, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1}
+	if err := cl.Status().Update(ctx, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	if _, outcome, err := r.reconcile(ctx, req); err != nil || outcome != outcomeSucceeded {
+		t.Fatalf("healthy outcome %q: %v", outcome, err)
+	}
+	var proxy praxisv1alpha1.Proxy
+	if err := cl.Get(ctx, req.NamespacedName, &proxy); err != nil {
+		t.Fatal(err)
+	}
+	ready := apimeta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
+	if ready == nil || ready.Status != metav1.ConditionTrue || proxy.Status.ServingReplicas != 1 {
+		t.Fatalf("baseline ready = %+v, serving = %d", ready, proxy.Status.ServingReplicas)
+	}
+}
+
 func assertWithdrawalGate(t *testing.T, tc withdrawalGateCase, r *ProxyReconciler, cl client.Client, scheme *runtime.Scheme, req ctrl.Request, proxy *praxisv1alpha1.Proxy, before appsv1.Deployment, mapsBefore corev1.ConfigMapList, published string, injected error) {
 	t.Helper()
 	ctx := t.Context()
 	key := client.ObjectKeyFromObject(proxy)
 	for attempt := range 3 {
+		if attempt == 1 {
+			var deployment appsv1.Deployment
+			if err := cl.Get(ctx, key, &deployment); err != nil {
+				t.Fatal(err)
+			}
+			deployment.Status.ReadyReplicas = 0
+			deployment.Status.UpdatedReplicas = 0
+			deployment.Status.UnavailableReplicas = 1
+			if err := cl.Status().Update(ctx, &deployment); err != nil {
+				t.Fatal(err)
+			}
+			before.ResourceVersion = deployment.ResourceVersion
+		}
 		if attempt == 2 {
 			r = &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 		}
@@ -190,6 +228,8 @@ func assertWithdrawalGate(t *testing.T, tc withdrawalGateCase, r *ProxyReconcile
 		if current.Status.PublishedRevision != published {
 			t.Fatal("published revision changed")
 		}
+		assertBlockedReadiness(t, tc, &current, attempt)
+		assertProgrammedRetained(t, tc, proxy, &current)
 		var after appsv1.Deployment
 		if err := cl.Get(ctx, key, &after); err != nil {
 			t.Fatal(err)
@@ -228,6 +268,237 @@ func assertWithdrawalGate(t *testing.T, tc withdrawalGateCase, r *ProxyReconcile
 		if !reflect.DeepEqual(mapsBefore.Items, mapsAfter.Items) {
 			t.Fatal("previous ConfigMaps changed")
 		}
+	}
+}
+
+func assertProgrammedRetained(t *testing.T, tc withdrawalGateCase, before, after *praxisv1alpha1.Proxy) {
+	t.Helper()
+	if tc.condition == "Programmed" || tc.reason == "ValidationError" {
+		return
+	}
+	previous := apimeta.FindStatusCondition(before.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed)
+	programmed := apimeta.FindStatusCondition(after.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed)
+	if !reflect.DeepEqual(previous, programmed) {
+		t.Fatalf("fallback changed Programmed: before %+v, after %+v", previous, programmed)
+	}
+}
+
+func assertBlockedReadiness(t *testing.T, tc withdrawalGateCase, current *praxisv1alpha1.Proxy, attempt int) {
+	t.Helper()
+	ready := apimeta.FindStatusCondition(current.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
+	if ready == nil || ready.Status != metav1.ConditionFalse {
+		t.Fatalf("attempt %d: Ready = %+v, want False", attempt, ready)
+	}
+	if tc.reason == "ValidationError" && ready.Reason != "ValidationError" {
+		t.Fatalf("attempt %d: validation Ready = %+v", attempt, ready)
+	}
+	if tc.reason == "ValidationError" {
+		for _, conditionType := range []string{praxisv1alpha1.ConditionTypeAccepted, praxisv1alpha1.ConditionTypeResolvedRefs, praxisv1alpha1.ConditionTypeProgrammed} {
+			condition := apimeta.FindStatusCondition(current.Status.Conditions, conditionType)
+			if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "ValidationError" {
+				t.Fatalf("attempt %d: validation %s = %+v", attempt, conditionType, condition)
+			}
+		}
+	}
+	if attempt > 0 && tc.reason != "ValidationError" && ready.Reason != "NoReadyReplicas" {
+		t.Fatalf("attempt %d: Ready = %+v, want NoReadyReplicas", attempt, ready)
+	}
+	want := int32(0)
+	if attempt == 0 {
+		want = 1
+	}
+	if current.Status.ServingReplicas != want {
+		t.Fatalf("attempt %d: servingReplicas = %d, want %d", attempt, current.Status.ServingReplicas, want)
+	}
+}
+
+func TestBlockedReadinessPreservesPublicationError(t *testing.T) {
+	for _, failure := range []string{"deployment read", "status patch"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx := t.Context()
+			proxy := guardTestProxy()
+			scheme := proxyTestScheme(t)
+			publicationErr := errors.New("publication failure")
+			refreshErr := errors.New("readiness refresh failure")
+			active := false
+			deploymentReads := 0
+			cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(proxy).WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if active {
+						if _, ok := obj.(*appsv1.Deployment); ok {
+							deploymentReads++
+							if failure == "deployment read" && deploymentReads == 2 {
+								return refreshErr
+							}
+						}
+						if _, ok := obj.(*corev1.Service); ok && key.Namespace == "default" && key.Name == "kubernetes" {
+							return publicationErr
+						}
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if active && failure == "status patch" && subResource == "status" {
+						return refreshErr
+					}
+					return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+			r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(proxy)}
+			if _, _, err := r.reconcile(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			var deployment appsv1.Deployment
+			if err := cl.Get(ctx, req.NamespacedName, &deployment); err != nil {
+				t.Fatal(err)
+			}
+			deployment.Status.ReadyReplicas = 1
+			if err := cl.Status().Update(ctx, &deployment); err != nil {
+				t.Fatal(err)
+			}
+			active = true
+			_, _, err := r.reconcile(ctx, req)
+			if !errors.Is(err, publicationErr) || !errors.Is(err, refreshErr) {
+				t.Fatalf("error %v does not preserve both failures", err)
+			}
+			var current praxisv1alpha1.Proxy
+			if err := cl.Get(ctx, req.NamespacedName, &current); err != nil {
+				t.Fatal(err)
+			}
+			if current.Status.ServingReplicas != 0 {
+				t.Fatalf("failed refresh changed serving replicas to %d", current.Status.ServingReplicas)
+			}
+		})
+	}
+}
+
+func TestBlockedReadinessInvalidStartupRevision(t *testing.T) {
+	ctx := t.Context()
+	proxy := guardTestProxy()
+	proxy.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "../invalid"}}
+	proxy.Status.ServingReplicas = 3
+	apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{Type: praxisv1alpha1.ConditionTypeReady, Status: metav1.ConditionTrue, Reason: "DeploymentReady", Message: "3 replicas ready"})
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: proxy.Name, Namespace: proxy.Namespace, OwnerReferences: []metav1.OwnerReference{{APIVersion: praxisv1alpha1.GroupVersion.String(), Kind: "Proxy", Name: proxy.Name, UID: proxy.UID, Controller: new(true)}}},
+		Status:     appsv1.DeploymentStatus{ReadyReplicas: 1},
+	}
+	scheme := proxyTestScheme(t)
+	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(proxy, deployment).Build()
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	if err := r.refreshBlockedReadyStatus(ctx, proxy); err == nil {
+		t.Fatal("invalid startup revision should return an error")
+	}
+	var current praxisv1alpha1.Proxy
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(proxy), &current); err != nil {
+		t.Fatal(err)
+	}
+	ready := apimeta.FindStatusCondition(current.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
+	if current.Status.ServingReplicas != 1 || ready == nil || ready.Status != metav1.ConditionFalse {
+		t.Fatalf("serving = %d, Ready = %+v", current.Status.ServingReplicas, ready)
+	}
+}
+
+func TestBlockedReadinessRestoredToken(t *testing.T) {
+	ctx := t.Context()
+	proxy := guardTestProxy()
+	proxy.Spec.ServiceAccountName = "caller"
+	proxy.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "api"}}
+	account := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "caller", Namespace: proxy.Namespace}}
+	scheme := proxyTestScheme(t)
+	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(proxy, account).Build()
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	key := client.ObjectKeyFromObject(proxy)
+	req := ctrl.Request{NamespacedName: key}
+	if _, _, err := r.reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	makeWithdrawalBaselineReady(t, cl, r, req)
+	if err := cl.Get(ctx, key, proxy); err != nil {
+		t.Fatal(err)
+	}
+	proxy.Spec.ServiceAccountTokens = nil
+	proxy.Spec.FilterChains[0].Filters[0].InlineFilter.Files = []praxisv1alpha1.FileReference{{
+		Name: "missing", SecretRef: &praxisv1alpha1.FileSourceRef{Name: "missing"},
+	}}
+	if err := cl.Update(ctx, proxy); err != nil {
+		t.Fatal(err)
+	}
+	if _, outcome, err := r.reconcile(ctx, req); err != nil || outcome != outcomeUnresolvedRefs {
+		t.Fatalf("withdrawal outcome %q: %v", outcome, err)
+	}
+	if err := cl.Get(ctx, key, proxy); err != nil {
+		t.Fatal(err)
+	}
+	proxy.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "api"}}
+	if err := cl.Update(ctx, proxy); err != nil {
+		t.Fatal(err)
+	}
+	var deployment appsv1.Deployment
+	if err := cl.Get(ctx, key, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	revision, err := computeStartupRevision(&proxy.Spec)
+	if err != nil || deployment.Spec.Template.Annotations[startupRevisionAnnotation] != revision {
+		t.Fatalf("old annotation must match restored revision %q: %v", revision, err)
+	}
+	if _, outcome, err := r.reconcile(ctx, req); err != nil || outcome != outcomeUnresolvedRefs {
+		t.Fatalf("blocked outcome %q: %v", outcome, err)
+	}
+	proxy = assertTokenReadiness(t, cl, key, metav1.ConditionFalse, "RollingOut")
+	// Both the volume and mount must be restored before readiness can recover.
+	plans, err := planServiceAccountTokens(proxy.Spec.ServiceAccountTokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deployment.Spec.Template.Spec.Volumes = append(deployment.Spec.Template.Spec.Volumes, plans[0].Volume)
+	if err := cl.Update(ctx, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	if _, outcome, err := r.reconcile(ctx, req); err != nil || outcome != outcomeUnresolvedRefs {
+		t.Fatalf("missing mount outcome %q: %v", outcome, err)
+	}
+	assertTokenReadiness(t, cl, key, metav1.ConditionFalse, "RollingOut")
+	deployment.Spec.Template.Spec.Containers[0].VolumeMounts = append(deployment.Spec.Template.Spec.Containers[0].VolumeMounts, plans[0].Mount)
+	if err := cl.Update(ctx, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	if _, outcome, err := r.reconcile(ctx, req); err != nil || outcome != outcomeUnresolvedRefs {
+		t.Fatalf("restored outcome %q: %v", outcome, err)
+	}
+	assertTokenReadiness(t, cl, key, metav1.ConditionTrue, "DeploymentReady")
+}
+
+func assertTokenReadiness(t *testing.T, cl client.Client, key client.ObjectKey, status metav1.ConditionStatus, reason string) *praxisv1alpha1.Proxy {
+	t.Helper()
+	var proxy praxisv1alpha1.Proxy
+	if err := cl.Get(t.Context(), key, &proxy); err != nil {
+		t.Fatal(err)
+	}
+	ready := apimeta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
+	if ready == nil || ready.Status != status || ready.Reason != reason {
+		t.Fatalf("Ready = %+v, want %s/%s", ready, status, reason)
+	}
+	return &proxy
+}
+
+func TestBlockedReadinessIgnoresForeignDeployment(t *testing.T) {
+	ctx := t.Context()
+	proxy := guardTestProxy()
+	proxy.Status.ServingReplicas = 3
+	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: proxy.Name, Namespace: proxy.Namespace}, Status: appsv1.DeploymentStatus{ReadyReplicas: 1}}
+	scheme := proxyTestScheme(t)
+	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(proxy, deployment).Build()
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	if err := r.refreshBlockedReadyStatus(ctx, proxy); err != nil {
+		t.Fatal(err)
+	}
+	var current praxisv1alpha1.Proxy
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(proxy), &current); err != nil {
+		t.Fatal(err)
+	}
+	if current.Status.ServingReplicas != 3 {
+		t.Fatalf("foreign Deployment changed servingReplicas to %d", current.Status.ServingReplicas)
 	}
 }
 
