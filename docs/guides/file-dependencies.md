@@ -284,10 +284,9 @@ mounting setting.
 > mount and the ServiceAccount's permissions remain independent.
 
 Removing a declaration while leaving aliases is accepted and retains their
-expected paths. If the rest of the configuration can publish, the Deployment
-template drops the named projection and starts a normal rollout. If another
-configuration error blocks publication, the previous Deployment can retain the
-projection. Do not rely on declaration removal to stop access.
+expected paths. The controller removes the named projection from its owned
+Deployment template even when unrelated configuration errors block publication.
+Withdrawal read or patch failures are retried.
 
 ## Inline Secret example: upstream client certificates
 
