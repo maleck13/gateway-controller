@@ -1569,19 +1569,21 @@ func hasDesiredTokenProjections(deploy *appsv1.Deployment, spec *praxisv1alpha1.
 	for _, volume := range deploy.Spec.Template.Spec.Volumes {
 		volumes[volume.Name] = volume
 	}
-	mounts := make(map[string]corev1.VolumeMount)
+	mounts := make(map[string][]corev1.VolumeMount)
 	for _, container := range deploy.Spec.Template.Spec.Containers {
 		if container.Name == containerName {
 			for _, mount := range container.VolumeMounts {
-				mounts[mount.Name] = mount
+				mounts[mount.Name] = append(mounts[mount.Name], mount)
 			}
 			break
 		}
 	}
 	for _, token := range tokens {
 		volume, hasVolume := volumes[token.Volume.Name]
-		mount, hasMount := mounts[token.Mount.Name]
-		if !hasVolume || !hasMount || !apiequality.Semantic.DeepEqual(volume, token.Volume) || !apiequality.Semantic.DeepEqual(mount, token.Mount) {
+		hasMount := slices.ContainsFunc(mounts[token.Mount.Name], func(mount corev1.VolumeMount) bool {
+			return apiequality.Semantic.DeepEqual(mount, token.Mount)
+		})
+		if !hasVolume || !hasMount || !apiequality.Semantic.DeepEqual(volume, token.Volume) {
 			return false
 		}
 	}

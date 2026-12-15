@@ -142,7 +142,8 @@ Stop the old port-forward command with Ctrl-C and run it again. Repeat the
 ConfigMap changes may take time to reach the mounted file. The Policy Engine
 reads this file at startup. If requests still return HTTP 200 after replacing
 the Pod, wait until the replacement Pod's file shows `allow_requests: false`,
-then replace it again.
+then replace it again. Stop the old port-forward command with Ctrl-C and run
+it again before repeating the `curl` request.
 
 Set `allow_requests` back to `true`, apply the manifest and repeat the Pod
 replacement and port-forward steps to restore HTTP 200.

@@ -95,6 +95,17 @@ From praxis-proxy conventions:
 - PRs limited to 750 lines of production code (tests/docs excluded)
 - PR descriptions required (what & why)
 
+## GitHub Issue Approval
+
+- Before creating any GitHub issue, show the user the exact proposed repository,
+  title, body and any planned labels, assignees or parent/sub-issue links.
+- Stop after showing the draft and wait for explicit user approval before
+  creating it. Showing a draft is not approval.
+- A request to create, split out or track work in an issue authorizes drafting
+  only; it does not waive this review step.
+- This applies to every creation route, including tools, CLI commands and
+  delegated agents. Material changes to an approved draft require fresh approval.
+
 ## PR and Issue Descriptions
 
 Write for a human reader scanning the description. Use this order:

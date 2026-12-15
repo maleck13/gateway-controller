@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -84,6 +85,97 @@ func TestUpdateReadyStatus_StaleScale(t *testing.T) {
 	condition := meta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
 	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "RollingOut" {
 		t.Errorf("Ready = %+v, want False/RollingOut for desired scale", condition)
+	}
+}
+
+func TestUpdateReadyStatus_TokenProjectionMounts(t *testing.T) {
+	t.Parallel()
+	baseline := guardTestProxy()
+	baseline.Generation = 7
+	baseline.Spec.ServiceAccountName = "caller"
+	baseline.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "api"}, {Name: "audit"}}
+	plans, err := planServiceAccountTokens(baseline.Spec.ServiceAccountTokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startupRevision, err := computeStartupRevision(&baseline.Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := plans[1]
+	extra := target.Mount
+	extra.MountPath += "-extra"
+	writable := target.Mount
+	writable.ReadOnly = false
+	subPath := target.Mount
+	subPath.SubPath = "token"
+	wrongName := target.Mount
+	wrongName.Name += "-other"
+	for _, tc := range []struct {
+		name, volume string
+		mounts       []corev1.VolumeMount
+		ready        bool
+	}{
+		{name: "expected mount", mounts: []corev1.VolumeMount{target.Mount}, ready: true},
+		{name: "expected mount before extra mount", mounts: []corev1.VolumeMount{target.Mount, extra}, ready: true},
+		{name: "expected mount after extra mount", mounts: []corev1.VolumeMount{extra, target.Mount}, ready: true},
+		{name: "missing token volume", mounts: []corev1.VolumeMount{target.Mount}, volume: "missing"},
+		{name: "wrong token volume source", mounts: []corev1.VolumeMount{target.Mount}, volume: "wrong source"},
+		{name: "wrong token projection audience", mounts: []corev1.VolumeMount{target.Mount}, volume: "wrong audience"},
+		{name: "expected mount only in sidecar"},
+		{name: "wrong runtime mount path", mounts: []corev1.VolumeMount{extra}},
+		{name: "wrong runtime mount name", mounts: []corev1.VolumeMount{wrongName}},
+		{name: "runtime mount is writable", mounts: []corev1.VolumeMount{writable}},
+		{name: "runtime mount uses subpath", mounts: []corev1.VolumeMount{subPath}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			proxy := baseline.DeepCopy()
+			deployment := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: proxy.Name, Namespace: proxy.Namespace, Generation: 3},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: new(int32(1)),
+					Template: buildPodTemplate(proxy, startupRevision, configMapName(proxy, "test"), nil, "", "", plans),
+				},
+				Status: appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1},
+			}
+			pod := &deployment.Spec.Template.Spec
+			runtimeContainer := &pod.Containers[0]
+			runtimeContainer.VolumeMounts = slices.DeleteFunc(runtimeContainer.VolumeMounts,
+				func(mount corev1.VolumeMount) bool { return mount.Name == target.Mount.Name })
+			runtimeContainer.VolumeMounts = append(runtimeContainer.VolumeMounts, tc.mounts...)
+			// A matching sidecar mount must never satisfy the runtime's token
+			// declaration, even when that sidecar precedes the runtime container.
+			pod.Containers = append([]corev1.Container{{Name: "sidecar", VolumeMounts: []corev1.VolumeMount{target.Mount}}}, pod.Containers...)
+			switch tc.volume {
+			case "missing":
+				pod.Volumes = slices.DeleteFunc(pod.Volumes, func(volume corev1.Volume) bool { return volume.Name == target.Volume.Name })
+			case "wrong source":
+				pod.Volumes = slices.DeleteFunc(pod.Volumes, func(volume corev1.Volume) bool { return volume.Name == target.Volume.Name })
+				pod.Volumes = append(pod.Volumes, corev1.Volume{
+					Name: target.Volume.Name, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+				})
+			case "wrong audience":
+				pod.Volumes = slices.DeleteFunc(pod.Volumes, func(volume corev1.Volume) bool { return volume.Name == target.Volume.Name })
+				volume := target.Volume.DeepCopy()
+				volume.Projected.Sources[0].ServiceAccountToken.Audience = "wrong-audience"
+				pod.Volumes = append(pod.Volumes, *volume)
+			}
+			scheme := proxyTestScheme(t)
+			cl := proxyTestClientBuilder(scheme).WithObjects(deployment).Build()
+			r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+			if err := r.updateReadyStatus(t.Context(), proxy); err != nil {
+				t.Fatal(err)
+			}
+			ready := meta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
+			wantStatus, wantReason := metav1.ConditionFalse, "RollingOut"
+			if tc.ready {
+				wantStatus, wantReason = metav1.ConditionTrue, "DeploymentReady"
+			}
+			if ready == nil || ready.Status != wantStatus || ready.Reason != wantReason || ready.ObservedGeneration != proxy.Generation {
+				t.Fatalf("Ready = %+v, want %s/%s at generation %d", ready, wantStatus, wantReason, proxy.Generation)
+			}
+		})
 	}
 }
 

@@ -89,8 +89,8 @@ enqueues every referencing proxy), or, for unresolved references, the
 30-second poll. Owned Deployment updates also trigger a reconcile. Unexpected
 errors (API failures) are returned to the workqueue and retried with backoff.
 
-On blocked publication paths the controller also refreshes `servingReplicas`
-and `Ready` from the owned Deployment. An invalid spec keeps
+On blocked publication paths the controller also attempts to refresh
+`servingReplicas` and `Ready` from the owned Deployment. An invalid spec keeps
 `Ready=False/ValidationError`; an unavailable workload read leaves the last
 observation in place and is retried. These observations do not advance
 `publishedRevision` or mark the configuration programmed.
