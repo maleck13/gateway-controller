@@ -195,7 +195,7 @@ func (r *ProxyReconciler) refreshTokenProjectionStatus(ctx context.Context, reco
 	}
 	relevant := proxy.Spec.ServiceAccountName != "" || len(proxy.Spec.ServiceAccountTokens) > 0
 	existing := apimeta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeTokenProjectionsApplied)
-	if !relevant && existing == nil {
+	if !relevant && existing == nil && published {
 		return nil
 	}
 	before := proxy.DeepCopy()
@@ -206,6 +206,16 @@ func (r *ProxyReconciler) refreshTokenProjectionStatus(ctx context.Context, reco
 		status, reason, message := metav1.ConditionFalse, praxisv1alpha1.TokenProjectionsReasonNotApplied, "Deployment template does not match the requested identity and token projections"
 		var deploy appsv1.Deployment
 		err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(&proxy), &deploy)
+		if !relevant && existing == nil {
+			if err != nil {
+				return client.IgnoreNotFound(err)
+			}
+			// An interrupted publication may leave identity or tokens behind
+			// before the first condition was recorded. Only owned state counts.
+			if !ownedByProxy(&deploy, &proxy) || tokenTemplateMatches(&deploy, &proxy.Spec) {
+				return nil
+			}
+		}
 		switch {
 		case failure == praxisv1alpha1.TokenProjectionsReasonApplyFailed:
 			reason, message = praxisv1alpha1.TokenProjectionsReasonApplyFailed, "Failed to apply the Deployment template"
