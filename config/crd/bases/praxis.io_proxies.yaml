@@ -927,8 +927,8 @@ spec:
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                 type: string
               serviceAccountTokens:
-                description: serviceAccountTokens declares additional projected service
-                  account tokens.
+                description: serviceAccountTokens declares up to 64 additional projected
+                  service account tokens.
                 items:
                   description: ServiceAccountToken declares a projected token for
                     the Proxy's ServiceAccount.
@@ -955,6 +955,7 @@ spec:
                   required:
                   - name
                   type: object
+                maxItems: 64
                 type: array
                 x-kubernetes-list-map-keys:
                 - name
@@ -1058,7 +1059,7 @@ spec:
                 type: string
               serviceAccountTokens:
                 description: serviceAccountTokens reports declared file references
-                  to each token projection.
+                  to every token projection, sorted by name.
                 items:
                   description: ServiceAccountTokenStatus describes references to one
                     declared token projection.

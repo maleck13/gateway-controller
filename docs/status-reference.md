@@ -127,7 +127,10 @@ revision could be computed.
 | `desiredRevision` | proxy controller | A 12-hex-character digest of the rendered main configuration, image, `secretEnv` declarations, ServiceAccount name, and canonical token projection plan. Computed once rendering and reference resolution succeed, **before** children are written: it records intent. |
 | `publishedRevision` | proxy controller | The digest assigned only after the ConfigMap, Deployment, and Service writes all succeeded. Records completed publishes, never partial ones. `desiredRevision` differing from `publishedRevision` is the publication-drift signal: the spec rendered, but the publish has not completed. |
 | `servingReplicas` | proxy controller | Ready replicas reported by the Deployment (`0` when the Deployment is missing). Kept alongside the `Ready` condition deliberately: `Ready` is the boolean gate whose message is human-oriented, while `servingReplicas` is the numeric signal automation can read without parsing condition messages. |
-| `serviceAccountTokens` | proxy controller | One entry per current token declaration, sorted by name, describing references in inline filters and referenced Policies. |
+| `serviceAccountTokens` | proxy controller | One entry per current token declaration, sorted by name, describing references in inline filters and referenced Policies. New inventories are limited to 64 declarations. |
+
+Inventories admitted before this limit may exceed 64. They remain readable and
+receive complete status; reduce them to 64 or fewer when changing the inventory.
 
 Each token status has `name`, `referenceStatus`, `observedGeneration`, and an
 optional `referenceCount`. `Referenced` means at least one typed file alias

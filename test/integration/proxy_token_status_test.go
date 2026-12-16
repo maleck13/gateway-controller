@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -17,6 +18,38 @@ import (
 )
 
 var _ = Describe("Proxy token projection status", func() {
+	It("reports all 64 token declarations in sorted current-generation status", func(ctx context.Context) {
+		account := createServiceAccount(ctx, "token-status-limit-worker")
+		proxy := proxyWithAdmissionFile(praxisv1alpha1.FileReference{
+			Name: "credential", ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: "token-17"},
+		})
+		proxy.Name = "token-status-limit"
+		proxy.GenerateName = ""
+		proxy.Spec.ServiceAccountName = account.Name
+		for i := 63; i >= 0; i-- {
+			proxy.Spec.ServiceAccountTokens = append(proxy.Spec.ServiceAccountTokens,
+				praxisv1alpha1.ServiceAccountToken{Name: fmt.Sprintf("token-%02d", i)})
+		}
+		createProxy(ctx, proxy)
+		key := client.ObjectKeyFromObject(proxy)
+		Eventually(func(gom Gomega) {
+			current := &praxisv1alpha1.Proxy{}
+			gom.Expect(k8sClient.Get(ctx, key, current)).To(Succeed())
+			gom.Expect(current.Status.ServiceAccountTokens).To(HaveLen(64))
+			for i, token := range current.Status.ServiceAccountTokens {
+				gom.Expect(token.Name).To(Equal(fmt.Sprintf("token-%02d", i)))
+				gom.Expect(token.ObservedGeneration).To(Equal(current.Generation))
+				gom.Expect(token.ReferenceCount).NotTo(BeNil())
+				if i == 17 {
+					gom.Expect(token.ReferenceStatus).To(Equal(praxisv1alpha1.TokenReferenced))
+					gom.Expect(*token.ReferenceCount).To(Equal(int32(1)))
+				} else {
+					gom.Expect(token.ReferenceStatus).To(Equal(praxisv1alpha1.TokenUnreferenced))
+					gom.Expect(*token.ReferenceCount).To(BeZero())
+				}
+			}
+		}).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+	})
 	It("updates references on Policy edits without changing the Proxy generation", func(ctx context.Context) {
 		policy := &praxisv1alpha1.Policy{
 			ObjectMeta: metav1.ObjectMeta{Name: "status-policy", Namespace: "default"},

@@ -25,6 +25,23 @@ func newServiceAccountProxy() *praxisv1alpha1.Proxy {
 	}
 }
 
+func tokenDeclarations(count int) []praxisv1alpha1.ServiceAccountToken {
+	tokens := make([]praxisv1alpha1.ServiceAccountToken, count)
+	for i := range tokens {
+		tokens[i].Name = fmt.Sprintf("token-%02d", i)
+	}
+	return tokens
+}
+
+func expectTokenInventoryInvalid(err error) {
+	GinkgoHelper()
+	Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected invalid inventory, got: %v", err)
+	status, ok := err.(apierrors.APIStatus)
+	Expect(ok).To(BeTrue())
+	Expect(status.Status().Details).NotTo(BeNil())
+	Expect(status.Status().Details.Causes).To(ContainElement(HaveField("Field", "spec.serviceAccountTokens")))
+}
+
 // rawServiceAccountProxy preserves omitted and explicitly empty fields on the wire.
 func rawServiceAccountProxy(fields map[string]any) *unstructured.Unstructured {
 	proxy := &unstructured.Unstructured{Object: map[string]any{
@@ -41,6 +58,50 @@ func rawServiceAccountProxy(fields map[string]any) *unstructured.Unstructured {
 }
 
 var _ = Describe("Proxy service account admission", func() {
+	It("enforces the 64 token inventory boundary on create and update", func(ctx context.Context) {
+		proxy := newServiceAccountProxy()
+		proxy.Spec.ServiceAccountName = "caller"
+		proxy.Spec.ServiceAccountTokens = tokenDeclarations(65)
+		err := k8sClient.Create(ctx, proxy)
+		if err == nil {
+			DeferCleanup(func(ctx context.Context) error { return client.IgnoreNotFound(k8sClient.Delete(ctx, proxy)) })
+		}
+		expectTokenInventoryInvalid(err)
+
+		proxy = newServiceAccountProxy()
+		proxy.Spec.ServiceAccountName = "caller"
+		proxy.Spec.ServiceAccountTokens = tokenDeclarations(64)
+		Expect(k8sClient.Create(ctx, proxy)).To(Succeed())
+		DeferCleanup(func(ctx context.Context) error { return client.IgnoreNotFound(k8sClient.Delete(ctx, proxy)) })
+		key := client.ObjectKeyFromObject(proxy)
+		got := &praxisv1alpha1.Proxy{}
+		Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+		Expect(got.Spec.ServiceAccountTokens).To(HaveLen(64))
+		for i, token := range got.Spec.ServiceAccountTokens {
+			Expect(token.Name).To(Equal(fmt.Sprintf("token-%02d", i)))
+		}
+		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			current := &praxisv1alpha1.Proxy{}
+			if getErr := k8sClient.Get(ctx, key, current); getErr != nil {
+				return getErr
+			}
+			current.Spec.ServiceAccountTokens = tokenDeclarations(65)
+			return k8sClient.Update(ctx, current)
+		})
+		expectTokenInventoryInvalid(err)
+		for _, count := range []int{63, 0} {
+			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				current := &praxisv1alpha1.Proxy{}
+				if getErr := k8sClient.Get(ctx, key, current); getErr != nil {
+					return getErr
+				}
+				current.Spec.ServiceAccountTokens = tokenDeclarations(count)
+				return k8sClient.Update(ctx, current)
+			})).To(Succeed())
+			Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+			Expect(got.Spec.ServiceAccountTokens).To(HaveLen(count))
+		}
+	})
 	It("preserves the legacy representation when identity and inventory are omitted", func(ctx context.Context) {
 		proxy := newServiceAccountProxy()
 		Expect(k8sClient.Create(ctx, proxy)).To(Succeed())

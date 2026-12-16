@@ -64,7 +64,7 @@ user's authorisation. All generated output accompanies its API/RBAC change.
 
 - Users manage ServiceAccounts and receiver authorisation. The account must be
   in the Proxy namespace; all projections use that one workload identity.
-- `spec.serviceAccountTokens` is an inventory of additional Core-managed
+- `spec.serviceAccountTokens` is an inventory of up to 64 additional Core-managed
   projections, including entries with no consumers. Kubernetes' default token
   mount is outside this inventory. Policies cannot expand or override it.
 - References in Policies resolve on each consuming Proxy, regardless of the

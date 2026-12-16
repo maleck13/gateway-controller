@@ -50,8 +50,9 @@ type ProxySpec struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	ServiceAccountName string `json:"serviceAccountName,omitempty"`
 
-	// serviceAccountTokens declares additional projected service account tokens.
+	// serviceAccountTokens declares up to 64 additional projected service account tokens.
 	// +optional
+	// +kubebuilder:validation:MaxItems=64
 	// +listType=map
 	// +listMapKey=name
 	ServiceAccountTokens []ServiceAccountToken `json:"serviceAccountTokens,omitempty"`
@@ -493,7 +494,7 @@ type ProxyStatus struct {
 	// +optional
 	ServingReplicas int32 `json:"servingReplicas,omitempty"`
 
-	// serviceAccountTokens reports declared file references to each token projection.
+	// serviceAccountTokens reports declared file references to every token projection, sorted by name.
 	// +optional
 	// +listType=map
 	// +listMapKey=name

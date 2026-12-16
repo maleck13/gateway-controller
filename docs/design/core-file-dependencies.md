@@ -460,7 +460,8 @@ local aliases. Long diagnostic lists include an explicit omitted count.
 `ResolvedRefs` reports dependencies, `Programmed` reports configuration
 publication and `Ready` reports desired workload readiness.
 
-We will add a compact reference summary for each declared token:
+A Proxy may declare up to 64 tokens. Its compact reference summary contains
+one entry for every current declaration:
 
 ```yaml
 status:
