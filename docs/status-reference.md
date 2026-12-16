@@ -22,7 +22,7 @@ condition limit (`truncateToRuneBoundary`, `maxConditionMessageLen`).
 ## Proxy status
 
 A Proxy's status is written by exactly one controller (the proxy controller).
-All four condition types are set on it.
+The four general condition types are set on it. `TokenProjectionsApplied` is present when the Proxy requests an explicit ServiceAccount or token projections, and while their removal is pending publication.
 
 ### Condition types
 
@@ -32,6 +32,7 @@ All four condition types are set on it.
 | `ResolvedRefs` | Every referenced object (Policy, Secret) was found with the required keys. |
 | `Programmed` | The rendered configuration and workload were written to the cluster. |
 | `Ready` | The Deployment finished rolling out the startup revision. |
+| `TokenProjectionsApplied` | The owned Deployment template matches the requested identity and additional token projections. |
 
 The intended steady state is `Accepted=True`, `ResolvedRefs=True`,
 `Programmed=True`, `Ready=True`, with `status.observedGeneration` equal to
@@ -60,6 +61,11 @@ Every reason the proxy controller writes, and what it claims:
 | `Ready` | `False` | `NoReadyReplicas` | The Deployment is missing, or zero of the desired replicas are ready. |
 | `Ready` | `False` | `RollingOut` | The Deployment has not reached the requested startup settings and replica readiness. A rollout may be in progress, or publication may be blocked before the requested workload changes can be applied. |
 | `Ready` | `False` | `ValidationError` | The spec failed validation (set together with the other conditions). |
+| `TokenProjectionsApplied` | `True` | `Applied` | The stored owned Deployment template matches the requested identity and managed token inventory. |
+| `TokenProjectionsApplied` | `False` | `DeploymentNotFound` | No Deployment owned by this Proxy was found. |
+| `TokenProjectionsApplied` | `False` | `NotApplied` | The owned Deployment template does not match the request. |
+| `TokenProjectionsApplied` | `False` | `ApplyFailed` | A Deployment write failed. |
+| `TokenProjectionsApplied` | `Unknown` | `ReadFailed` | The Deployment template could not be read. |
 
 ### What each failure path writes
 
@@ -121,6 +127,26 @@ revision could be computed.
 | `desiredRevision` | proxy controller | A 12-hex-character digest of the rendered main configuration, image, `secretEnv` declarations, ServiceAccount name, and canonical token projection plan. Computed once rendering and reference resolution succeed, **before** children are written: it records intent. |
 | `publishedRevision` | proxy controller | The digest assigned only after the ConfigMap, Deployment, and Service writes all succeeded. Records completed publishes, never partial ones. `desiredRevision` differing from `publishedRevision` is the publication-drift signal: the spec rendered, but the publish has not completed. |
 | `servingReplicas` | proxy controller | Ready replicas reported by the Deployment (`0` when the Deployment is missing). Kept alongside the `Ready` condition deliberately: `Ready` is the boolean gate whose message is human-oriented, while `servingReplicas` is the numeric signal automation can read without parsing condition messages. |
+| `serviceAccountTokens` | proxy controller | One entry per current token declaration, sorted by name, describing references in inline filters and referenced Policies. |
+
+Each token status has `name`, `referenceStatus`, `observedGeneration`, and an
+optional `referenceCount`. `Referenced` means at least one typed file alias
+names the token. `Unreferenced` means all inline and Policy declarations were
+inspected and none name it. `Unknown` means inspection was incomplete and no
+reference was found. The count is present only when inspection is complete,
+including an explicit zero for `Unreferenced`. It counts aliases per filter
+entry, including unused aliases and repeated Policy entries; repeated URI uses
+in configuration do not increase it. A Policy edit can change this status
+without changing the Proxy generation. It does not detect hardcoded paths or
+prove runtime use.
+
+`TokenProjectionsApplied` observes the stored Pod template, independently of
+`Ready` and `Programmed`. It does not attest to automatic Kubernetes token
+mounts, issuance, consumption, rotation, revocation, or replacement of old Pods.
+The condition remains while withdrawal is pending and is removed after a
+successful publication with neither an explicit identity nor managed tokens.
+If the controller cannot establish that the Proxy snapshot is current, it
+leaves the previous status in place and retries.
 
 These are values on the reconcile path: each is set in memory when its stage
 runs, and the stored status carries it only once that path's status patch

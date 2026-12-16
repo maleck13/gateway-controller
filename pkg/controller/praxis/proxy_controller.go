@@ -119,17 +119,21 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		}
 		return ctrl.Result{}, "", err
 	}
-	if err := r.withdrawServiceAccountTokens(ctx, &proxy); err != nil {
-		return ctrl.Result{}, "", err
-	}
 	readyPublished := false
 	blockedCondition := ""
+	publicationCompleted := false
+	projectionFailure := ""
+	skipObservation := false
 	defer func() {
-		if !readyPublished {
-			resultErr = errors.Join(resultErr, r.refreshBlockedReadyStatus(ctx, &proxy, blockedCondition))
-		}
+		resultErr = errors.Join(resultErr, r.finishTokenObservations(ctx, &proxy, skipObservation,
+			readyPublished, blockedCondition, publicationCompleted, projectionFailure))
 	}()
-	patch := client.MergeFrom(proxy.DeepCopy())
+	reader, failure, skip, err := r.prepareTokenReferences(ctx, &proxy)
+	projectionFailure, skipObservation = failure, skip
+	if err != nil {
+		return ctrl.Result{}, "", err
+	}
+	patch := client.MergeFromWithOptions(proxy.DeepCopy(), client.MergeFromWithOptimisticLock{})
 
 	logger.V(1).Info("reconciling proxy", "name", req.Name, "namespace", req.Namespace)
 
@@ -160,7 +164,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		return ctrl.Result{}, "", fmt.Errorf("read cluster primary IP family: %w", err)
 	}
 
-	rendered, err := renderProxyConfig(ctx, r.Client, &proxy.Spec, proxy.Namespace, primary)
+	rendered, err := renderProxyConfig(ctx, reader, &proxy.Spec, proxy.Namespace, primary)
 	if err != nil {
 		// Render errors quote spec content (filter names, referenced
 		// documents), which validation does not length-bound, so the
@@ -307,6 +311,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		return ctrl.Result{}, "", err
 	}
 	if err := r.reconcileDeployment(ctx, &proxy, startupRevision, cmName, rendered.Projections, policyDocsCMName, primary, rendered.TokenProjections); err != nil {
+		projectionFailure = praxisv1alpha1.TokenProjectionsReasonApplyFailed
 		r.recorder().recordPublicationFailure(stageDeployment)
 		return ctrl.Result{}, "", fmt.Errorf("reconcile deployment: %w", err)
 	}
@@ -324,6 +329,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		r.recorder().recordPublicationFailure(stageService)
 		return ctrl.Result{}, "", fmt.Errorf("reconcile service: %w", err)
 	}
+	publicationCompleted = true
 
 	// PublishedRevision is assigned only after both the Deployment and
 	// Service writes have succeeded — the error returns above skip this
@@ -1454,8 +1460,7 @@ func (r *ProxyReconciler) refreshBlockedReadyStatus(ctx context.Context, reconci
 	}
 	var observed *appsv1.Deployment
 	if err == nil {
-		owner := metav1.GetControllerOf(&deploy)
-		if owner == nil || owner.APIVersion != praxisv1alpha1.GroupVersion.String() || owner.Kind != "Proxy" || owner.Name != proxy.Name || owner.UID != proxy.UID || proxy.UID == "" {
+		if !ownedByProxy(&deploy, &proxy) {
 			return nil
 		}
 		observed = &deploy

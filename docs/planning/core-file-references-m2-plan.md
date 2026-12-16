@@ -690,31 +690,40 @@ Stop here before starting 2C-2.
 Consolidates original 2C-2 and 2C-3. Status semantics and their real-apiserver
 lifecycle proof ship together; envtest does not establish kubelet behaviour.
 
+Evidence: `token_status_test.go` covers reference counts, partial
+discovery, bounded logs, template conditions, failed withdrawal and status
+conflicts. `proxy_token_status_test.go` exercises Policy edits and inline
+withdrawal/recovery and progressing/stalled workload observations with envtest.
+`proxy_policy_tokens_test.go` covers cross-namespace Policy consumption and
+token lifecycle; `proxy_token_conflict_test.go` exercises a real API-server
+Deployment conflict, restart-style recovery and retained ConfigMaps. Envtest
+does not establish kubelet or runtime behaviour.
+
 **Projection status:**
 
-- [ ] Add the per-token `status.serviceAccountTokens` reference states, optional
+- [x] Add the per-token `status.serviceAccountTokens` reference states, optional
   exact reference counts and generation semantics defined above, without exposing consumer lists.
   Collect declared references before render/validation failure exits, after
   withdrawal, and keep this observation separate from token mount application.
   Add bounded structured debug logs identifying the known filter/Policy uses.
-- [ ] Implement `TokenProjectionsApplied` and API reason constants. Compute its
+- [x] Implement `TokenProjectionsApplied` and API reason constants. Compute its
   result from the actual owned template; do not report desired changes applied
   on a failed patch. Keep publishedRevision unchanged on fallback-only removal.
-- [ ] Refresh readiness/serving observations on failure exits and report
+- [x] Refresh readiness/serving observations on failure exits and report
   rolling/stalled Deployment progress without forced Pod deletion. Assert that
   patch success, desired workload readiness and credential revocation are never
   conflated; old ready replicas cannot establish desired rollout completion.
 
 **Controller lifecycle through envtest:**
 
-- [ ] Verify published configuration and Deployment mounts through add, edit,
+- [x] Verify published configuration and Deployment mounts through add, edit,
   remove, restore and consumer removal for inline and Policy uses. Combine
   withdrawal with an unrelated rejected edit and verify subsequent reconciles
   never restore the projection. Reorder/default equivalence is a no-op.
-- [ ] Assert condition transitions, generation/revision handling, per-Proxy
+- [x] Assert condition transitions, generation/revision handling, per-Proxy
   diagnostics, ownership protection, stale-cache/API conflict recovery and
   preservation of previous ConfigMaps. Envtest does not claim kubelet rotation.
-- [ ] Verify referenced and unreferenced declarations, unused aliases,
+- [x] Verify referenced and unreferenced declarations, unused aliases,
   cross-namespace Policy aliases, incomplete Policy discovery (including a
   known inline reference alongside an unreadable Policy), and rendering errors
   with readable file declarations. A Policy reference edit must refresh status

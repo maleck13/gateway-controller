@@ -975,7 +975,7 @@ spec:
             properties:
               conditions:
                 description: |-
-                  conditions report Accepted, ResolvedRefs, Programmed, and Ready.
+                  conditions report Accepted, ResolvedRefs, Programmed, Ready, and token projection application.
                   Ready reports desired workload readiness, not acknowledgement of a config reload.
                 items:
                   description: Condition contains details for one aspect of the current
@@ -1056,6 +1056,42 @@ spec:
                   It is assigned only after the ConfigMap, Deployment, and Service writes all succeed.
                   It does not acknowledge that running processes have reloaded the config.
                 type: string
+              serviceAccountTokens:
+                description: serviceAccountTokens reports declared file references
+                  to each token projection.
+                items:
+                  description: ServiceAccountTokenStatus describes references to one
+                    declared token projection.
+                  properties:
+                    name:
+                      description: name identifies the token projection declaration.
+                      type: string
+                    observedGeneration:
+                      description: observedGeneration is the Proxy generation evaluated.
+                      format: int64
+                      type: integer
+                    referenceCount:
+                      description: referenceCount is the exact number of declared
+                        aliases when discovery is complete.
+                      format: int32
+                      type: integer
+                    referenceStatus:
+                      description: referenceStatus reports whether declared file aliases
+                        reference this token.
+                      enum:
+                      - Referenced
+                      - Unreferenced
+                      - Unknown
+                      type: string
+                  required:
+                  - name
+                  - observedGeneration
+                  - referenceStatus
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               servingReplicas:
                 description: |-
                   servingReplicas is the number of ready replicas reported by the Deployment,

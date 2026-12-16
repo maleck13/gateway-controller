@@ -434,6 +434,36 @@ type InsecureOptions struct {
 	AllowPublicAdmin *bool `json:"allowPublicAdmin,omitempty"`
 }
 
+// TokenReferenceStatus describes whether a declared token has known file references.
+// +kubebuilder:validation:Enum=Referenced;Unreferenced;Unknown
+type TokenReferenceStatus string
+
+const (
+	TokenReferenced       TokenReferenceStatus = "Referenced"
+	TokenUnreferenced     TokenReferenceStatus = "Unreferenced"
+	TokenReferenceUnknown TokenReferenceStatus = "Unknown"
+
+	ConditionTypeTokenProjectionsApplied     = "TokenProjectionsApplied"
+	TokenProjectionsReasonApplied            = "Applied"
+	TokenProjectionsReasonDeploymentNotFound = "DeploymentNotFound"
+	TokenProjectionsReasonNotApplied         = "NotApplied"
+	TokenProjectionsReasonApplyFailed        = "ApplyFailed"
+	TokenProjectionsReasonReadFailed         = "ReadFailed"
+)
+
+// ServiceAccountTokenStatus describes references to one declared token projection.
+type ServiceAccountTokenStatus struct {
+	// name identifies the token projection declaration.
+	Name string `json:"name"`
+	// referenceStatus reports whether declared file aliases reference this token.
+	ReferenceStatus TokenReferenceStatus `json:"referenceStatus"`
+	// referenceCount is the exact number of declared aliases when discovery is complete.
+	// +optional
+	ReferenceCount *int32 `json:"referenceCount,omitempty"`
+	// observedGeneration is the Proxy generation evaluated.
+	ObservedGeneration int64 `json:"observedGeneration"`
+}
+
 // ProxyStatus reports published and serving revision state. Every field
 // is written by the proxy controller alone.
 type ProxyStatus struct {
@@ -463,7 +493,13 @@ type ProxyStatus struct {
 	// +optional
 	ServingReplicas int32 `json:"servingReplicas,omitempty"`
 
-	// conditions report Accepted, ResolvedRefs, Programmed, and Ready.
+	// serviceAccountTokens reports declared file references to each token projection.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	ServiceAccountTokens []ServiceAccountTokenStatus `json:"serviceAccountTokens,omitempty"`
+
+	// conditions report Accepted, ResolvedRefs, Programmed, Ready, and token projection application.
 	// Ready reports desired workload readiness, not acknowledgement of a config reload.
 	// +listType=map
 	// +listMapKey=type
