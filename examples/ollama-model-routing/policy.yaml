@@ -1,0 +1,52 @@
+apiVersion: praxis.io/v1alpha1
+kind: Policy
+metadata:
+  name: model-api-key
+  namespace: ollama-demo
+spec:
+  files:
+    - name: api-key-records
+      secretRef:
+        name: model-api-keys
+        key: keys.yaml
+  document: |
+    engine_settings:
+      dispatch: policy
+    plugins:
+      - name: model-api-keys
+        kind: identity/api-key
+        hooks: [identity.resolve]
+        on_error: fail
+        config:
+          credential:
+            kind: header
+            name: X-API-Key
+          provider:
+            kind: file
+            path: "praxis://files/api-key-records"
+            refresh_secs: 5
+            max_staleness_secs: 30
+          record_map:
+            subject:
+              id: user
+          claims:
+            include: [group]
+    global:
+      pdp:
+        - kind: cel
+      authentication:
+        steps: [model-api-keys]
+      authorization:
+        pre_invocation:
+          - "require(authenticated)"
+      assertions:
+        request:
+          strip: [X-API-Key]
+    routes:
+      - llm: "qwen2.5:0.5b"
+        authorization:
+          pre_invocation:
+            - cel:
+                expr: "has(claim.group) && claim.group == 'finance'"
+      # Other models still pass through intelligent_route's published-model list.
+      - llm: "*"

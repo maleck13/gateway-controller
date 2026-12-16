@@ -1,0 +1,81 @@
+apiVersion: praxis.io/v1alpha1
+kind: Proxy
+metadata:
+  name: ollama-proxy
+  namespace: ollama-demo
+spec:
+  image: praxis-ai:ollama-demo
+  replicas: 1
+  service:
+    type: ClusterIP
+  listeners:
+    - name: http
+      port: 8080
+      bindAddress: "0.0.0.0"
+      filterChains: [inference]
+  filterChains:
+    - name: inference
+      filters:
+        - name: reject-other-paths
+          conditions:
+            - unless:
+                path: /v1/chat/completions
+          inlineFilter:
+            type: static_response
+            config:
+              status: 404
+        - name: require-post
+          conditions:
+            - unless:
+                methods: [POST]
+          inlineFilter:
+            type: static_response
+            config:
+              status: 405
+              headers:
+                - name: Allow
+                  value: POST
+        - name: authenticate-model-access
+          ref:
+            group: praxis.io
+            version: v1alpha1
+            kind: Policy
+            name: model-api-key
+          failureMode: closed
+        - name: parse-model
+          inlineFilter:
+            type: model_to_header
+            config:
+              header: X-Model
+        - name: model-routing
+          inlineFilter:
+            type: intelligent_route
+            config:
+              local_site: local
+              model_header: X-Model
+              candidates:
+                - kind: inference_model
+                  name: "llama3.2:1b"
+                  site: local
+                  cluster: ollama-llama
+                - kind: inference_model
+                  name: "qwen2.5:0.5b"
+                  site: local
+                  cluster: ollama-qwen
+        - name: ollama-upstreams
+          inlineFilter:
+            type: load_balancer
+            config:
+              clusters:
+                - name: ollama-llama
+                  endpoints:
+                    - "ollama.ollama-demo.svc.cluster.local.:11434"
+                  trusted_private_endpoints:
+                    - ollama.ollama-demo.svc.cluster.local
+                  read_timeout_ms: 300000
+                - name: ollama-qwen
+                  endpoints:
+                    - "ollama-qwen.ollama-demo.svc.cluster.local.:11434"
+                  trusted_private_endpoints:
+                    - ollama-qwen.ollama-demo.svc.cluster.local
+                  read_timeout_ms: 300000
