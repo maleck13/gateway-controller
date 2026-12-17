@@ -89,7 +89,7 @@ func (r *ProxyReconciler) withdrawServiceAccountTokens(ctx context.Context, prox
 	if current.UID != proxy.UID || current.Generation != proxy.Generation {
 		return &withdrawalError{err: fmt.Errorf("proxy %s/%s changed during token withdrawal", proxy.Namespace, proxy.Name), unsafeStatus: true}
 	}
-	if err := r.Patch(ctx, deployment, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+	if err := r.Patch(ctx, deployment, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil && !apierrors.IsNotFound(err) {
 		return &withdrawalError{err: fmt.Errorf("withdraw token projections: %w", err)}
 	}
 	return nil

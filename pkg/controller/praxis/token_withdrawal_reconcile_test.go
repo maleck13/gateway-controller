@@ -22,6 +22,7 @@ import (
 
 type withdrawalGateCase struct {
 	name, condition, reason, message, fault string
+	blockedBy                               string
 	automount                               *bool
 	edit                                    func(*praxisv1alpha1.Proxy, *praxisv1alpha1.Policy)
 }
@@ -31,24 +32,24 @@ func TestWithdrawalBeforeReconcileGates(t *testing.T) {
 		{name: "invalid config", condition: "Accepted", reason: "ValidationError", edit: func(p *praxisv1alpha1.Proxy, _ *praxisv1alpha1.Policy) {
 			p.Spec.FilterChains[0].Filters = append(p.Spec.FilterChains[0].Filters, p.Spec.FilterChains[0].Filters[0])
 		}},
-		{name: "malformed policy", condition: "Accepted", reason: "ConfigRenderError", automount: new(false), edit: func(_ *praxisv1alpha1.Proxy, p *praxisv1alpha1.Policy) { p.Spec.Document = "broken: [" }},
-		{name: "missing policy", condition: "Accepted", reason: "ConfigRenderError", fault: "missing policy", automount: new(true)},
-		{name: "missing service account", condition: "ResolvedRefs", reason: "UnresolvedRefs", message: "serviceaccount", fault: "missing account"},
-		{name: "missing secret", condition: "ResolvedRefs", reason: "UnresolvedRefs", message: "secret", edit: func(p *praxisv1alpha1.Proxy, _ *praxisv1alpha1.Policy) {
+		{name: "malformed policy", condition: "Accepted", reason: "ConfigRenderError", blockedBy: "Accepted=False (ConfigRenderError)", automount: new(false), edit: func(_ *praxisv1alpha1.Proxy, p *praxisv1alpha1.Policy) { p.Spec.Document = "broken: [" }},
+		{name: "missing policy", condition: "Accepted", reason: "ConfigRenderError", blockedBy: "Accepted=False (ConfigRenderError)", fault: "missing policy", automount: new(true)},
+		{name: "missing service account", condition: "ResolvedRefs", reason: "UnresolvedRefs", blockedBy: "ResolvedRefs=False (UnresolvedRefs)", message: "serviceaccount", fault: "missing account"},
+		{name: "missing secret", condition: "ResolvedRefs", reason: "UnresolvedRefs", blockedBy: "ResolvedRefs=False (UnresolvedRefs)", message: "secret", edit: func(p *praxisv1alpha1.Proxy, _ *praxisv1alpha1.Policy) {
 			p.Spec.Listeners[0].TLS = &praxisv1alpha1.ListenerTLS{CertificateRef: praxisv1alpha1.LocalReference{Name: "missing"}}
 		}},
-		{name: "missing configmap", condition: "ResolvedRefs", reason: "UnresolvedRefs", message: "configmap", edit: func(p *praxisv1alpha1.Proxy, _ *praxisv1alpha1.Policy) {
+		{name: "missing configmap", condition: "ResolvedRefs", reason: "UnresolvedRefs", blockedBy: "ResolvedRefs=False (UnresolvedRefs)", message: "configmap", edit: func(p *praxisv1alpha1.Proxy, _ *praxisv1alpha1.Policy) {
 			f := p.Spec.FilterChains[0].Filters[0].InlineFilter
 			f.Files = append(f.Files, praxisv1alpha1.FileReference{Name: "ca", ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: "missing"}})
 		}},
-		{name: "native output too large", condition: "Programmed", reason: "ConfigMapSizeLimitExceeded", message: "native configuration", edit: func(p *praxisv1alpha1.Proxy, _ *praxisv1alpha1.Policy) {
+		{name: "native output too large", condition: "Programmed", reason: "ConfigMapSizeLimitExceeded", blockedBy: "Programmed=False (ConfigMapSizeLimitExceeded)", message: "native configuration", edit: func(p *praxisv1alpha1.Proxy, _ *praxisv1alpha1.Policy) {
 			p.Spec.FilterChains[0].Filters[0].InlineFilter.Config = &runtime.RawExtension{Raw: []byte(`{"payload":"` + strings.Repeat("x", corev1.MaxSecretSize) + `"}`)}
 		}},
-		{name: "policy output too large", condition: "Programmed", reason: "ConfigMapSizeLimitExceeded", message: "policy documents", edit: func(_ *praxisv1alpha1.Proxy, p *praxisv1alpha1.Policy) {
+		{name: "policy output too large", condition: "Programmed", reason: "ConfigMapSizeLimitExceeded", blockedBy: "Programmed=False (ConfigMapSizeLimitExceeded)", message: "policy documents", edit: func(_ *praxisv1alpha1.Proxy, p *praxisv1alpha1.Policy) {
 			p.Spec.Document = sizedPolicyDocument(corev1.MaxSecretSize + 1)
 		}},
 		{name: "cluster family read", fault: "cluster family"},
-		{name: "retained service family", condition: "Programmed", reason: "ServiceFamilyConflict", fault: "family conflict"},
+		{name: "retained service family", condition: "Programmed", reason: "ServiceFamilyConflict", blockedBy: "Programmed=False (ServiceFamilyConflict)", fault: "family conflict"},
 		{name: "config publication", fault: "config publication"},
 		{name: "last declaration and identity", condition: "Accepted", reason: "ValidationError", edit: func(p *praxisv1alpha1.Proxy, _ *praxisv1alpha1.Policy) {
 			p.Spec.ServiceAccountName = ""
@@ -288,6 +289,14 @@ func assertBlockedReadiness(t *testing.T, tc withdrawalGateCase, current *praxis
 	ready := apimeta.FindStatusCondition(current.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
 	if ready == nil || ready.Status != metav1.ConditionFalse {
 		t.Fatalf("attempt %d: Ready = %+v, want False", attempt, ready)
+	}
+	const blockedPrefix = "Configuration publication is blocked by "
+	if tc.blockedBy != "" {
+		if !strings.Contains(ready.Message, blockedPrefix+tc.blockedBy) {
+			t.Fatalf("attempt %d: Ready message = %q, want context %q", attempt, ready.Message, tc.blockedBy)
+		}
+	} else if strings.Contains(ready.Message, blockedPrefix) {
+		t.Fatalf("attempt %d: unexpected blocked-publication context: %q", attempt, ready.Message)
 	}
 	if tc.reason == "ValidationError" && ready.Reason != "ValidationError" {
 		t.Fatalf("attempt %d: validation Ready = %+v", attempt, ready)

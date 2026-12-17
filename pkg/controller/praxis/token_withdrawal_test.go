@@ -9,7 +9,9 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -289,5 +291,61 @@ func TestWithdrawTokensConflictRetryPreservesConcurrentTemplate(t *testing.T) {
 	want.Template.Spec.Containers[0].VolumeMounts = append(want.Template.Spec.Containers[0].VolumeMounts[:1], want.Template.Spec.Containers[0].VolumeMounts[2:]...)
 	if !reflect.DeepEqual(&got.Spec, want) || attempts != 2 {
 		t.Fatal("retry failed to preserve concurrent changes")
+	}
+}
+
+func TestWithdrawalIgnoresDeploymentDeletionBeforePatch(t *testing.T) {
+	proxy, deployment := withdrawalFixture(t)
+	proxy.Generation = 8
+	proxy.Spec.ServiceAccountName = "identity"
+	proxy.Spec.FilterChains[0].Filters[0].InlineFilter.Config = &runtime.RawExtension{Raw: []byte(`{"name":"invalid"}`)}
+	proxy.Status.DesiredRevision = "previous-desired"
+	proxy.Status.PublishedRevision = "previous-published"
+	patches, missingPatches := 0, 0
+	scheme := proxyTestScheme(t)
+	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(proxy, deployment).
+		WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok {
+				patches++
+				if err := c.Delete(ctx, obj); err != nil {
+					return err
+				}
+				err := c.Patch(ctx, obj, patch, opts...)
+				if apierrors.IsNotFound(err) {
+					missingPatches++
+				}
+				return err
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		}}).Build()
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(proxy)}
+	for attempt := range 2 {
+		if _, err := r.Reconcile(t.Context(), req); err != nil {
+			t.Fatalf("attempt %d: reconcile failed after Deployment deletion: %v", attempt, err)
+		}
+		if patches != 1 || missingPatches != 1 {
+			t.Fatalf("attempt %d: withdrawal patches = %d, missing-object results = %d; want one each", attempt, patches, missingPatches)
+		}
+		var stored appsv1.Deployment
+		if err := cl.Get(t.Context(), req.NamespacedName, &stored); !apierrors.IsNotFound(err) {
+			t.Fatalf("attempt %d: deleted Deployment was recreated: %v", attempt, err)
+		}
+		var current praxisv1alpha1.Proxy
+		if err := cl.Get(t.Context(), req.NamespacedName, &current); err != nil {
+			t.Fatal(err)
+		}
+		if current.Status.DesiredRevision != proxy.Status.DesiredRevision || current.Status.PublishedRevision != proxy.Status.PublishedRevision {
+			t.Fatalf("attempt %d: rejected render changed revisions: %+v", attempt, current.Status)
+		}
+		for _, expected := range []struct{ kind, reason string }{
+			{praxisv1alpha1.ConditionTypeAccepted, "ConfigRenderError"},
+			{praxisv1alpha1.ConditionTypeTokenProjectionsApplied, praxisv1alpha1.TokenProjectionsReasonDeploymentNotFound},
+		} {
+			condition := apimeta.FindStatusCondition(current.Status.Conditions, expected.kind)
+			if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != expected.reason || condition.ObservedGeneration != proxy.Generation {
+				t.Fatalf("attempt %d: %s = %+v", attempt, expected.kind, condition)
+			}
+		}
 	}
 }

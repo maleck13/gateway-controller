@@ -21,19 +21,6 @@ const maxTokenReferenceLogs = 20
 
 const defaultServiceAccountName = "default"
 
-func (r *ProxyReconciler) finishTokenObservations(ctx context.Context, proxy *praxisv1alpha1.Proxy,
-	skip, readyPublished bool, blocked string, published bool, failure string,
-) error {
-	if skip {
-		return nil
-	}
-	var err error
-	if !readyPublished {
-		err = r.refreshBlockedReadyStatus(ctx, proxy, blocked)
-	}
-	return errors.Join(err, r.refreshTokenProjectionStatus(ctx, proxy, published, failure))
-}
-
 // prepareTokenReferences withdraws obsolete tokens before recording discovery.
 // It skips status writes if withdrawal could not establish Proxy identity.
 func (r *ProxyReconciler) prepareTokenReferences(ctx context.Context, proxy *praxisv1alpha1.Proxy) (*policySnapshotReader, string, bool, error) {

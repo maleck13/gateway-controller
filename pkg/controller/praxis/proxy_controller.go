@@ -119,17 +119,25 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		}
 		return ctrl.Result{}, "", err
 	}
-	readyPublished := false
+	readyStatusPersisted := false
 	blockedCondition := ""
 	publicationCompleted := false
 	projectionFailure := ""
-	skipObservation := false
+	skipStatusObservations := false
 	defer func() {
-		resultErr = errors.Join(resultErr, r.finishTokenObservations(ctx, &proxy, skipObservation,
-			readyPublished, blockedCondition, publicationCompleted, projectionFailure))
+		if skipStatusObservations {
+			return
+		}
+
+		var readyErr error
+		if !readyStatusPersisted {
+			readyErr = r.refreshBlockedReadyStatus(ctx, &proxy, blockedCondition)
+		}
+		tokenErr := r.refreshTokenProjectionStatus(ctx, &proxy, publicationCompleted, projectionFailure)
+		resultErr = errors.Join(resultErr, readyErr, tokenErr)
 	}()
 	reader, failure, skip, err := r.prepareTokenReferences(ctx, &proxy)
-	projectionFailure, skipObservation = failure, skip
+	projectionFailure, skipStatusObservations = failure, skip
 	if err != nil {
 		return ctrl.Result{}, "", err
 	}
@@ -351,7 +359,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 	if err := r.Status().Patch(ctx, &proxy, patch); err != nil {
 		return ctrl.Result{}, "", err
 	}
-	readyPublished = true
+	readyStatusPersisted = true
 
 	// ProgrammedBy bookkeeping follows the proxy's own status: the
 	// publication it records is already persisted, so a failure here

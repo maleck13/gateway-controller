@@ -451,8 +451,13 @@ func TestCaptureFileSourceLogsShutdown(t *testing.T) {
 				<-start
 				for range 64 {
 					data := []byte("shutdown log\n")
-					if n, err := logs.Write(data); err != nil || n != len(data) {
-						done <- fmt.Errorf("write shutdown log: n=%d, err=%w", n, err)
+					written, err := logs.Write(data)
+					if err != nil {
+						done <- fmt.Errorf("write shutdown log: n=%d: %w", written, err)
+						return
+					}
+					if written != len(data) {
+						done <- fmt.Errorf("write shutdown log: wrote %d of %d bytes", written, len(data))
 						return
 					}
 				}
