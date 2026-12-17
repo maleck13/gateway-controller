@@ -56,7 +56,7 @@ discover it natively — keep them symlinks, and edit the file under
 
 ## Requirements
 
-- Go 1.20+
+- Go 1.26+
 - kubectl for cluster interaction
 - kind for local testing
 - golangci-lint for linting
@@ -94,6 +94,8 @@ From praxis-proxy conventions:
 - No AI-authored or AI-signed-off commits accepted
 - PRs limited to 750 lines of production code (tests/docs excluded)
 - PR descriptions required (what & why)
+- When adding a third copy of a pattern in a package (e.g., a third source lookup, watch mapper, or test index chain), extract a shared helper in the same PR
+- Do not leave issue numbers (`#19`) or milestone labels (`M1`, `M2`) in production comments; describe the current invariant instead
 
 ## GitHub Issue Approval
 
@@ -187,9 +189,9 @@ When modifying controllers or adding new ones:
 - Include resource identifiers (name, namespace) in log messages
 
 **Status conditions:**
-- Use `meta.SetStatusCondition` with a `metav1.Condition` literal; leave `LastTransitionTime` unset
-- Use the condition type and reason constants the resource's API package declares
-- Always include a human-readable message
+- Use `apimeta.SetStatusCondition` with a `metav1.Condition` literal; leave `LastTransitionTime` unset
+- Use the condition type and reason constants the resource's API package declares (or package-level reason constants where the API package does not declare them); keep all reasons aligned with `docs/status-reference.md`
+- Always include a human-readable message, length-bounded with `truncateToRuneBoundary` whenever it includes error or spec text
 - Set `observedGeneration` to `resource.Generation`
 
 ## Project Conventions

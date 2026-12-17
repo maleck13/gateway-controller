@@ -36,8 +36,9 @@ ownership, security boundaries — including to your own work before proposing
 it; skip it for trivial or stylistic changes, where manufacturing objections
 is noise, not rigour.
 
-The mechanical conventions (status `Patch` over `Update`, `setCondition`,
-log levels, the apiserver/controller validation split) live in `AGENTS.md`.
+The mechanical conventions (status `Patch` over `Update`, `apimeta.SetStatusCondition`
+with unset `LastTransitionTime`, log levels, the apiserver/controller validation
+split) live in `AGENTS.md`.
 The suite-selection rules live in `test/README.md`. This skill covers the
 *semantics* those mechanics must achieve; it does not restate them.
 
@@ -70,7 +71,13 @@ The suite-selection rules live in `test/README.md`. This skill covers the
 **Trigger question:** *What does this change read or watch, through which client, and what does that cost?*
 
 - Inventory every `Get`/`List`/`Watch` the change adds. For each: cached client
-  or direct client, and why is that correct here?
+  or direct client, and why is that correct here? Count live (uncached or
+  `APIReader`) `Get` calls per reconcile for the same object across stages and
+  repeated references: reuse objects already fetched or written by
+  `CreateOrUpdate`, deduplicate per-reconcile source reads without retaining
+  data across reconciles, and read non-managed cluster objects (such as
+  `default/kubernetes`) through `APIReader` rather than `Client` so scoped
+  caches in downstream importers never hide them.
 - Deployment and Service caches are label-scoped on managed-by (see
   `CacheOptions()`). A scoped cache hides unlabelled and foreign children, so
   `ClientOptions()` disables cache-backed reads for these types. Otherwise a
@@ -200,7 +207,11 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   the fan-out and what bounds it.
 - An event that changes nothing the controller consumes should enqueue
   nothing. Whether filtering happens in predicates or inside the map funcs,
-  verify unrelated status writes do not fan out reconciles.
+  verify unrelated status writes do not fan out reconciles. For every
+  `Watches` or `WatchesMetadata`, name its predicate explicitly and verify it
+  drops events that cannot change what the reconciler reads (such as updates
+  on an existence-only dependency, or resyncs with an unchanged
+  `resourceVersion`).
 
 ## Axis 4 — Scale and resource size
 
@@ -255,10 +266,19 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   claim runtime behaviour the controller has not observed. The full reason
   vocabulary and what each failure path writes is documented in
   `docs/status-reference.md` — keep that file and the code in agreement.
-- observedGeneration: every `setCondition` carries it. The policy `Programmed`
+- observedGeneration: every condition write carries it. The policy `Programmed`
   condition reports the generation the *render consumed* — never the policy's
   current generation — because the render and the status write read the cache
-  at different times, and status must not claim an unrendered generation.
+  at different times, and status must not claim an unrendered generation. On a
+  shared resource written by N consumers (`Policy.Status.Programmed`), verify
+  that a lagging consumer cannot regress `observedGeneration` backwards after
+  an up-to-date consumer has already recorded a newer generation.
+- Cross-controller validation parity and message bounds: when two controllers
+  inspect the same spec field (such as `Policy.Spec.Document` validated by
+  `PolicyReconciler` and rendered by `ProxyReconciler`), share one validator
+  so one resource never reports `Accepted=True` for input the other rejects.
+  Every error-derived condition message — on both `Proxy` and `Policy` — must
+  be length-bounded (`truncateToRuneBoundary`, `maxConditionMessageLen`).
 - Stale success vs. stage-scoped retention: an invalid spec resets all four
   conditions to False (`ValidationError`), while later failure paths write
   the conditions of the stages that ran and refresh workload readiness. On a
@@ -282,6 +302,10 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   existing child not controlled by this proxy — a conflict error, never a
   write. Any new owned kind needs the same guard inside its `CreateOrUpdate`
   mutate, including against a pre-existing foreign object occupying the name.
+  Any pre-flight check that reads an existing child-named object before
+  `CreateOrUpdate` (such as `retainedFamilyConflict`) must check
+  `metav1.IsControlledBy` first, so a foreign object fails as an ownership
+  conflict rather than a misleading spec-conflict status.
 - UID identity: ownerReferences bind to UIDs (`SetControllerReference`), and
   the ProgrammedBy bookkeeping compares UIDs because a generation comparison
   cannot see delete + recreate at the same generation.
@@ -336,9 +360,12 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   naming the way out. A controller restriction is not a Kubernetes
   restriction; state which rule applies.
 - Least privilege: Secret RBAC is get/list/watch only, with no mutation;
-  metadata watches do not reduce that grant's authority. The manager Deployment runs non-root, read-only root filesystem,
-  all capabilities dropped (`config/manager/manager.yaml`) — changes must not
-  quietly need more.
+  metadata watches do not reduce that grant's authority. After `make manifests`,
+  audit every verb in `config/rbac/role.yaml` against actual client calls in
+  that layer — remove scaffold `create`/`update`/`delete` or `finalizers`
+  verbs that have no callers. The manager Deployment runs non-root, read-only
+  root filesystem, all capabilities dropped (`config/manager/manager.yaml`) —
+  changes must not quietly need more.
 - Sensitive data: Secret values never appear in status, logs, conditions, or
   rendered config — only key presence is checked. Anything quoting spec
   content into a condition message must be length-bounded
