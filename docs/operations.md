@@ -5,6 +5,9 @@ gateway and how, what happens when things fail, and the resource-access and
 security posture it runs with. The [status reference](status-reference.md)
 covers what status reports; this covers what the controller actually does.
 
+For administrator intervention during a stalled token withdrawal, use the
+[ServiceAccount token withdrawal runbook](runbooks/withdraw-service-account-token.md).
+
 ## Configuration changes: the reload matrix
 
 Kubernetes [triggers a Deployment rollout](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#updating-a-deployment)
