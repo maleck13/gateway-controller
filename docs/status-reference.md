@@ -53,7 +53,7 @@ Every reason the proxy controller writes, and what it claims:
 | `ResolvedRefs` | `False` | `UnresolvedRefs` | A referenced Secret or file source (Secret or ConfigMap behind `praxis://files`) is missing, lacks a required key, or cannot be read (for example, `Forbidden`). The controller requeues every 30 seconds to poll for it. |
 | `ResolvedRefs` | `False` | `ValidationError` | The spec failed validation (set together with the other conditions). |
 | `Programmed` | `True` | `ConfigPublished` | The ConfigMap, Deployment, and Service writes all succeeded. `publishedRevision` was assigned. |
-| `Programmed` | `False` | `ServiceFamilyConflict` | A `bindAddress` change conflicts with the IP families the existing Service retains; the change is rejected before anything is published. |
+| `Programmed` | `False` | `ServiceFamilyConflict` | A `bindAddress` change conflicts with the IP families the Service controlled by this Proxy retains; the change is rejected before anything is published. Services not controlled by this Proxy produce an ownership conflict error instead. |
 | `Programmed` | `False` | `ConfigMapSizeLimitExceeded` | The rendered native configuration or the collected policy documents exceed the ConfigMap admission limit; the publication is rejected before any child is written, so the previously published configuration and its `publishedRevision` are retained. |
 | `Programmed` | `False` | `ValidationError` | The spec failed validation (set together with the other conditions). |
 | `Ready` | `True` | `DeploymentReady` | The Deployment rolled out the startup revision, including the declared token volumes and mounts: replicas, updated replicas, and ready replicas all equal the desired count. |

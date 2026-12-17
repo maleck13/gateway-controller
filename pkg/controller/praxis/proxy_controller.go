@@ -1291,8 +1291,12 @@ func serviceIPFamilies(proxy *praxisv1alpha1.Proxy) ([]corev1.IPFamily, corev1.I
 // published while that Service exists; the caller rejects the change
 // before publishing configuration or workloads. A spec that leaves the
 // families for the cluster to choose accepts any allocation, and a
-// Service with no allocated families constrains nothing.
+// Service with no allocated families constrains nothing. Existing Services
+// not controlled by the Proxy are left to reconcileService's ownership guard.
 func retainedFamilyConflict(proxy *praxisv1alpha1.Proxy, svc *corev1.Service) error {
+	if !svc.CreationTimestamp.IsZero() && !metav1.IsControlledBy(svc, proxy) {
+		return nil
+	}
 	if len(svc.Spec.IPFamilies) == 0 {
 		return nil
 	}

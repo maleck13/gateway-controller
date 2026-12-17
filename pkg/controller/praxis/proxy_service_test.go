@@ -296,6 +296,59 @@ func TestRetainedFamilyConflict(t *testing.T) {
 	}
 }
 
+func TestReconcileProxy_ForeignServiceFamilyConflict(t *testing.T) {
+	t.Parallel()
+
+	for _, foreignOwned := range []bool{false, true} {
+		name := "unowned"
+		if foreignOwned {
+			name = "foreign controller"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			scheme := proxyTestScheme(t)
+			proxy := guardTestProxy()
+			svc := unownedService()
+			svc.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv6Protocol}
+			if foreignOwned {
+				withForeignOwner(svc)
+			}
+			cl := proxyTestClientBuilder(scheme).
+				WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+				WithObjects(proxy, svc).Build()
+			r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+			key := client.ObjectKeyFromObject(proxy)
+			var before corev1.Service
+			if err := cl.Get(ctx, key, &before); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			if !apierrors.IsConflict(err) {
+				t.Errorf("reconcile error = %v, want ownership conflict", err)
+			} else if !strings.Contains(err.Error(), "refusing to adopt or overwrite") {
+				t.Errorf("conflict does not report ownership refusal: %v", err)
+			}
+			var got praxisv1alpha1.Proxy
+			if err := cl.Get(ctx, key, &got); err != nil {
+				t.Fatal(err)
+			}
+			if cond := apimeta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed); cond != nil && cond.Reason == "ServiceFamilyConflict" {
+				t.Errorf("foreign Service reported as a family conflict: %+v", cond)
+			}
+			var after corev1.Service
+			if err := cl.Get(ctx, key, &after); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(before, after) {
+				t.Errorf("foreign Service changed: before %+v, after %+v", before, after)
+			}
+		})
+	}
+}
+
 func TestReconcileProxy_ServiceFamilyConflict(t *testing.T) {
 	t.Parallel()
 
