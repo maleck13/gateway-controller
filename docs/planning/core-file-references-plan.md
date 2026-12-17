@@ -14,7 +14,7 @@ unverified.
 | Milestone | What a Core API user can do when complete | Current boundary |
 | --- | --- | --- |
 | M1 — Same-namespace files | Reference same-namespace Secrets/ConfigMaps from inline filters and Policies, receive read-only mounts and dependency status, and have source events re-resolve affected consumers. | Complete. Operator guidance, file-backed Policy decisions, source recovery, mount-layout rollouts and revision cleanup are verified. Reload behaviour remains consumer-specific. |
-| M2 — ServiceAccount tokens | Select workload identity, project tokens at resolved inline/Policy alias paths, withdraw projections under failure conditions and follow verified withdrawal guidance. | Checkpoints A–C and 2D-1 generated resource/configuration checks passed. Real workload withdrawal/recovery and operator guidance remain in 2D-3/4. Cross-namespace Secret/ConfigMap sources remain blocked. |
+| M2 — ServiceAccount tokens | Select workload identity, project tokens at resolved inline/Policy alias paths, withdraw projections under failure conditions and follow verified withdrawal guidance. | Checkpoints A–C, 2D-1 configuration checks and 2D-3 workload withdrawal/recovery passed. Operator examples and the runbook remain in 2D-4. Cross-namespace Secret/ConfigMap sources remain blocked. |
 | M3 — Cross-namespace sources | Consume a Policy's Secret/ConfigMap dependencies across namespaces through synchronised, controller-owned copies. | Proposed; not required for M2 token aliases. |
 | M4 — Revision lifecycle | Benefit from broader revision reuse/cleanup and reload refinements, including interaction with cross-namespace copies. | Proposed; M1 already provides mount-layout isolation and M2 must implement token withdrawal. |
 
@@ -77,7 +77,7 @@ required. Cross-namespace Policy reference handling must distinguish a token
 declaration on the consuming Proxy from a source in the Policy's namespace.
 
 The [detailed M2 plan](core-file-references-m2-plan.md) contains the finalised
-contract and 12 active tasks (ten complete, two pending). The agreed
+contract and 12 active tasks (eleven complete, one pending). The agreed
 controller boundary retires 2D-2's runtime rotation proof and replaces 2D-1's
 Guardrails authentication fixture with controller resource/configuration checks.
 It defines defaults/bounds, Proxy-scoped token paths, revision rules, status and
@@ -101,8 +101,9 @@ source/removal lifecycle coverage. M2's runtime requirements remain separate.
 Checkpoint B, after account resolution and both token-reference handoffs, is
 the first usable alias-based flow for controlled integration. Broader use also
 requires checkpoint C's withdrawal guarantees and 2D-1's generated resource
-and configuration checks. Workload lifecycle evidence and operator guidance
-remain completion requirements. Consolidated Task 2D-4 retains the prominent warning and verified
+and configuration checks. Task 2D-3 verifies real workload withdrawal,
+stalled-rollout diagnostics and recovery. Operator guidance remains a completion
+requirement. Consolidated Task 2D-4 retains the prominent warning and verified
 revocation runbook, including administrator action when a stalled rollout
 leaves old Pods using and renewing withdrawn tokens.
 

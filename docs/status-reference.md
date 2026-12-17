@@ -111,6 +111,13 @@ can be applied; `RollingOut` alone does not establish that a rollout has
 started. Failure conditions from older generations and non-blocking token
 reference diagnostics do not add this context to the current observation.
 
+For an incomplete rollout, `Ready` reports "Deployment progress deadline
+exceeded" when the Deployment has observed its current generation and reports
+`Progressing=False/ProgressDeadlineExceeded`. The reason remains `RollingOut`
+or `NoReadyReplicas`, according to the number of ready replicas. An older
+Deployment observation does not add this diagnostic, and a completed rollout
+reports `Ready=True/DeploymentReady`.
+
 For example, adding a missing Policy reference without changing startup
 settings sets `Accepted=False` and `ResolvedRefs=False` with reason
 `ConfigRenderError` at the current generation. `Programmed=True/ConfigPublished`

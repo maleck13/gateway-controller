@@ -1,9 +1,9 @@
 # M2 — Proxy-owned service account token projections
 
 Status (2026-12-17): Tasks 2A-1 through 2A-4, 2B-1, 2B-3, 2C-1a,
-2C-1b, 2C-2 and revised 2D-1 are complete. Ten of 12 active tasks are complete;
-2D-3 and 2D-4 remain pending. Task 2D-2 is retired by the scope decision below,
-not completed. Checkpoints A, B and C are complete. Next: 2D-3.
+2C-1b, 2C-2, revised 2D-1 and 2D-3 are complete. Eleven of 12 active tasks
+are complete; 2D-4 remains pending. Task 2D-2 is retired by the scope decision
+below, not completed. Checkpoints A, B and C are complete. Next: 2D-4.
 Task checkboxes are the canonical M2 task list, following the M1 convention.
 No additional GitHub issues have been created for these tasks.
 
@@ -32,10 +32,10 @@ guide; task checkboxes below remain the completion record.
 | 2A-3 — Identity and token mounts | Select a ServiceAccount, declare additional token projections and configure a compatible consumer with the mounted absolute token path. | Implemented; inline aliases are added by 2B-1. Runtime token consumption and rotation are not proven. |
 | 2A-4 / checkpoint A — Account resolution | Get dependency status when the selected account is missing/unreadable and automatic reconciliation when that account is created, changed, deleted or recreated. | Implemented; checkpoint A passed. Account metadata edits do not cause a rollout. |
 | 2B-1 — Inline token aliases | Declare `files[].serviceAccountTokenRef` on an inline filter and use `praxis://files/<alias>` instead of hardcoding its token path. | Implemented. |
-| 2B-3 / checkpoint B — Complete alias flow | Use the Core API to declare the Proxy's token inventory, reference it from inline filters or Policies through local file aliases, and see affected-use diagnostics and recovery. | Implemented. Policies cannot create projections or override their parameters. Cross-namespace Secret/ConfigMap files remain blocked. The withdrawal mechanism and controller failure matrix are implemented in 2C-1a/2C-1b; runtime verification remains outstanding. |
+| 2B-3 / checkpoint B — Complete alias flow | Use the Core API to declare the Proxy's token inventory, reference it from inline filters or Policies through local file aliases, and see affected-use diagnostics and recovery. | Implemented. Policies cannot create projections or override their parameters. Cross-namespace Secret/ConfigMap files remain blocked. The withdrawal mechanism and controller failure matrix are implemented in 2C-1a/2C-1b; real workload withdrawal and recovery are verified in 2D-3. |
 | 2C / checkpoint C — Withdrawal guarantees and visibility | See whether each declared token is referenced, remove a declaration even alongside an unrelated invalid edit, and distinguish projection application from publication and rollout readiness. | Complete: withdrawal, reference states/counts, projection/rollout reporting and envtest lifecycle checks are verified. Old Pods can retain access during a stalled rollout; mount removal does not revoke credentials. |
 | 2D-1 — Generated token configuration | Have the selected ServiceAccount, requested token projection fields and read-only mount settings reflected in generated resources, with matching inline/Policy alias paths. | Complete. Resource/configuration assertions are covered primarily by unit/envtest tests, with a small kind check of workload specifications and ConfigMaps. |
-| 2D-3 — Runtime withdrawal and recovery | Observe mount withdrawal, stalled rollout reporting, recovery and automatic-mount behaviour on a real cluster. | Pending. The controller does not force old Pods to terminate or promise immediate credential invalidation. |
+| 2D-3 — Workload withdrawal and recovery | Observe mount withdrawal, stalled rollout reporting, recovery and automatic-mount behaviour on a real cluster. | Complete. Generated specifications and live rollout/status transitions are verified. The controller does not force old Pods to terminate or promise immediate credential invalidation. |
 | 2D-4 / checkpoint D — M2 complete | Follow verified examples and the operator runbook, including intervention when old Pods retain token access. | Pending. Requires all active M2 checks, including generated configuration and real rollout evidence. |
 
 **Scope decision (2026-12-17):** Controller acceptance ends at identity selection,
@@ -866,12 +866,12 @@ runtime's use of changed credentials are outside this plan's test boundary.
 
 #### Task 2D-3 — Prove withdrawal and failure reporting on a real cluster
 
-- [ ] Remove a declaration while leaving a consumer. Observe updated Deployment
+- [x] Remove a declaration while leaving a consumer. Observe updated Deployment
   template and replacement Pod specifications without that mount; verify
   projection/rollout conditions and affected-entry diagnostics. Cover a
   replacement that cannot become ready and the controller reporting the stall
   without deleting old Pods.
-- [ ] Restore the declaration or remove the consumer and verify recovery.
+- [x] Restore the declaration or remove the consumer and verify recovery.
   Assert no token contents are placed in generated configuration. Exercise
   default audience omission separately from custom audience. Verify the default
   mount remains in Pod specifications with explicit identity and an empty
@@ -883,9 +883,60 @@ runtime's use of changed credentials are outside this plan's test boundary.
 
 **Dependencies:** 2D-1, 2C-2. **Scope:** small.
 **Files:** `test/e2e/proxy_serviceaccounts_test.go`,
-existing E2E workload helpers only where needed.
+`pkg/controller/praxis/proxy_controller.go`,
+`pkg/controller/praxis/proxy_ready_test.go`, `docs/status-reference.md`.
 **Verify:** `make test-e2e`. Admin Pod deletion, if needed for fixture cleanup,
 is explicitly a test action and must not be attributed to the controller.
+
+**Verification and parent review (2026-12-17):** The new lifecycle scenario
+leaves inline/Policy consumers in place while removing their declaration,
+checks generated ConfigMaps and affected-alias diagnostics, and observes a
+replacement Pod without the named projection. It restores the declaration
+with an omitted audience and separately checks automatic-mount compatibility,
+including a ServiceAccount that disables automount. No credential contents,
+container filesystem probes or token-validation APIs are used.
+
+The stall fixture patches only the test Deployment's progress deadline to
+15 seconds and requests an intentionally unavailable image through Proxy.
+The real Deployment reports `Progressing=False/ProgressDeadlineExceeded`.
+The old ready Pod remains throughout a ten-second observation while the new
+Pod lacks the withdrawn projection; `servingReplicas=1`,
+`TokenProjectionsApplied=True/Applied` and `Ready=False/RollingOut` describe
+different facts at the current Proxy generation. Restoring the declaration
+and pinned image recovers readiness without manually deleting Pods.
+This is bounded workload evidence, not a credential-revocation claim.
+
+The first runs exposed a controller gap: Ready did not mention an observed
+Deployment deadline failure. The fix adds a fixed diagnostic to incomplete
+rollouts only after the Deployment has observed its current generation,
+preserving existing reasons and replica counts. Unit regressions failed on
+both serving and zero-ready stalls before the fix, then passed with stale
+status, ordinary progression, unrelated failure and completed-rollout cases.
+Arbitrary upstream condition messages are not copied. The E2E waits for the
+Deployment watch to propagate the updated Proxy diagnostic.
+
+Final checks all pass: `make test-unit` (race enabled),
+`make test-integration GINKGO=/tmp/gateway-checkpoint-c-ginkgo` (225 specs
+plus standalone manager tests), `make build`, `make lint` (zero issues),
+gopls checks, `make tidy` and `go mod tidy -diff` in both modules. Root and
+consumer module files and controller manifests/RBAC match the pre-task
+snapshots. The focused kind
+run passed all three selected specs; the full command
+`KUBECONFIG=/tmp/gateway-2d3/kubeconfig make test-e2e
+GINKGO=/tmp/gateway-checkpoint-c-ginkgo` passed 18 specs with one existing
+IPv6-only skip on `kind-gateway-controller-dev`. The existing cluster was
+reused and the rebuilt manager image loaded and rolled out before these runs.
+
+Logs are under `/tmp/gateway-2d3/`: `deadline-unit-red.log`,
+`deadline-unit-green.log`, `focused-parent-final.log`, `e2e-parent-final.log`
+and the `*-parent-final.log` unit/integration/build/lint/diagnostic/tidy logs.
+The full run observed baseline Pod `3b9573b2-47ed-4392-a9be-15f875cca068`,
+withdrawn replacement `a88f38af-a511-4b0e-8cc3-6e1e289f8895`, retained/recovered
+Pod `85d771f9-6340-4cab-9755-04fc9d64916c` and stalled replacement
+`dbdd80c2-8b78-4394-9aa4-178a98625526`. The stalled Deployment was generation
+7; Proxy conditions observed generation 4. No token-fixture namespaces remain
+after cleanup (`cleanup-parent-final.log`). Parent review found no remaining
+2D-3 acceptance gaps. Task 2D-4 and checkpoint D remain open.
 
 #### Task 2D-4 — Operator examples and credential-revocation runbook
 

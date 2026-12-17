@@ -1554,6 +1554,12 @@ func setDeploymentReadyStatus(proxy *praxisv1alpha1.Proxy, deploy *appsv1.Deploy
 		deploy.Status.ReadyReplicas == desired &&
 		deploy.Status.UnavailableReplicas == 0 &&
 		hasDesiredTokenProjections(deploy, &proxy.Spec)
+	rolloutFailure := ""
+	if deploy.Status.ObservedGeneration >= deploy.Generation && slices.ContainsFunc(deploy.Status.Conditions, func(condition appsv1.DeploymentCondition) bool {
+		return condition.Type == appsv1.DeploymentProgressing && condition.Status == corev1.ConditionFalse && condition.Reason == "ProgressDeadlineExceeded"
+	}) {
+		rolloutFailure = ". Deployment progress deadline exceeded"
+	}
 
 	switch {
 	case rolloutComplete:
@@ -1569,7 +1575,7 @@ func setDeploymentReadyStatus(proxy *praxisv1alpha1.Proxy, deploy *appsv1.Deploy
 			Type:               praxisv1alpha1.ConditionTypeReady,
 			Status:             metav1.ConditionFalse,
 			Reason:             "NoReadyReplicas",
-			Message:            fmt.Sprintf("0/%d replicas ready", desired),
+			Message:            fmt.Sprintf("0/%d replicas ready", desired) + rolloutFailure,
 			ObservedGeneration: proxy.Generation,
 		})
 	default:
@@ -1577,7 +1583,7 @@ func setDeploymentReadyStatus(proxy *praxisv1alpha1.Proxy, deploy *appsv1.Deploy
 			Type:               praxisv1alpha1.ConditionTypeReady,
 			Status:             metav1.ConditionFalse,
 			Reason:             "RollingOut",
-			Message:            fmt.Sprintf("%d/%d updated, %d/%d ready", deploy.Status.UpdatedReplicas, desired, deploy.Status.ReadyReplicas, desired),
+			Message:            fmt.Sprintf("%d/%d updated, %d/%d ready", deploy.Status.UpdatedReplicas, desired, deploy.Status.ReadyReplicas, desired) + rolloutFailure,
 			ObservedGeneration: proxy.Generation,
 		})
 	}
