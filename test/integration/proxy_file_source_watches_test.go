@@ -20,6 +20,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -29,10 +30,16 @@ import (
 	"github.com/praxis-proxy/gateway-controller/test/utils"
 )
 
-type fileSourceLogWriter chan<- string
+type fileSourceLogWriter struct {
+	logs chan<- string
+	stop <-chan struct{}
+}
 
 func (w fileSourceLogWriter) Write(data []byte) (int, error) {
-	w <- string(data)
+	select {
+	case w.logs <- string(data):
+	case <-w.stop:
+	}
 	return len(data), nil
 }
 
@@ -426,21 +433,69 @@ func assertNoSourceOrDeploymentWrites(t *testing.T, writes <-chan string, path, 
 	}, 500*time.Millisecond, 10*time.Millisecond).Should(BeTrue())
 }
 
+func TestCaptureFileSourceLogsShutdown(t *testing.T) {
+	const writers = 8
+	start := make(chan struct{})
+	done := make(chan error, writers)
+	var logs fileSourceLogWriter
+	t.Run("capture", func(t *testing.T) {
+		logs = captureFileSourceLogs(t, fake.NewClientBuilder().WithScheme(utils.NewScheme(t)).Build())
+		for range 64 {
+			data := []byte("reconciling proxy inline-secret-completed\n")
+			if n, err := logs.Write(data); err != nil || n != len(data) {
+				t.Fatalf("write active log: n=%d, err=%v", n, err)
+			}
+		}
+		for range writers {
+			go func() {
+				<-start
+				for range 64 {
+					data := []byte("shutdown log\n")
+					if n, err := logs.Write(data); err != nil || n != len(data) {
+						done <- fmt.Errorf("write shutdown log: n=%d, err=%v", n, err)
+						return
+					}
+				}
+				done <- nil
+			}()
+		}
+		// Release writers immediately before the collector's cleanup runs.
+		t.Cleanup(func() { close(start) })
+	})
+	for range writers {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	data := []byte("late shutdown log\n")
+	if n, err := logs.Write(data); err != nil || n != len(data) {
+		t.Errorf("write after collection stopped: n=%d, err=%v", n, err)
+	}
+}
+
 func captureFileSourceLogs(t *testing.T, c client.Client) fileSourceLogWriter {
 	t.Helper()
-	logs := make(chan string, 256)
+	// An unbuffered send ensures completed writes have reached the collector.
+	// Keep logs open: the manager can still log after Start returns.
+	logs := make(chan string)
+	stop := make(chan struct{})
 	logResult := make(chan fileSourceLogResult, 1)
 	go func() {
 		var result fileSourceLogResult
-		for line := range logs {
-			result.reconciled = result.reconciled ||
-				(strings.Contains(line, "reconciling proxy") && strings.Contains(line, "inline-secret-"))
-			result.leaked = result.leaked || strings.Contains(line, "private-value")
+		for {
+			select {
+			case line := <-logs:
+				result.reconciled = result.reconciled ||
+					(strings.Contains(line, "reconciling proxy") && strings.Contains(line, "inline-secret-"))
+				result.leaked = result.leaked || strings.Contains(line, "private-value")
+			case <-stop:
+				logResult <- result
+				return
+			}
 		}
-		logResult <- result
 	}()
 	t.Cleanup(func() {
-		close(logs)
+		close(stop)
 		result := <-logResult
 		if !result.reconciled {
 			t.Error("manager logs did not capture a Secret consumer reconcile")
@@ -455,5 +510,5 @@ func captureFileSourceLogs(t *testing.T, c client.Client) fileSourceLogWriter {
 			t.Error("events contained the Secret value")
 		}
 	})
-	return fileSourceLogWriter(logs)
+	return fileSourceLogWriter{logs: logs, stop: stop}
 }
