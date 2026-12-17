@@ -123,12 +123,17 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 	defer func() {
 		resultErr = errors.Join(resultErr, r.refreshReconcileStatus(ctx, &proxy, observation))
 	}()
+	// Include discovered inventory in the eventual status patch without making
+	// diagnostic persistence a prerequisite for publication.
+	patch := client.MergeFromWithOptions(proxy.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	reader, failure, skip, err := r.prepareTokenReferences(ctx, &proxy)
 	observation.projectionFailure, observation.skip = failure, skip
 	if err != nil {
+		if !skip {
+			err = errors.Join(err, r.Status().Patch(ctx, &proxy, patch))
+		}
 		return ctrl.Result{}, "", err
 	}
-	patch := client.MergeFromWithOptions(proxy.DeepCopy(), client.MergeFromWithOptimisticLock{})
 
 	logger.V(1).Info("reconciling proxy", "name", req.Name, "namespace", req.Namespace)
 

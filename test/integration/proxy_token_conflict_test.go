@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // The API server does not implement the controller-runtime Policy field index.
@@ -54,7 +56,7 @@ func (c *conflictClient) Patch(
 
 func TestTokenWithdrawalRealAPIConflictRecovery(t *testing.T) {
 	ctx := t.Context()
-	base, _ := utils.StartEnvtest(t)
+	base, cfg := utils.StartEnvtest(t)
 	account := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "default"}}
 	if err := base.Create(ctx, account); err != nil {
 		t.Fatal(err)
@@ -77,6 +79,20 @@ func TestTokenWithdrawalRealAPIConflictRecovery(t *testing.T) {
 	if published == "" {
 		t.Fatal("initial publication missing")
 	}
+	var originalDeployment appsv1.Deployment
+	if err := base.Get(ctx, request.NamespacedName, &originalDeployment); err != nil {
+		t.Fatal(err)
+	}
+	var tokenVolumeName string
+	for _, volume := range originalDeployment.Spec.Template.Spec.Volumes {
+		if volume.Projected != nil && len(volume.Projected.Sources) == 1 &&
+			volume.Projected.Sources[0].ServiceAccountToken != nil {
+			tokenVolumeName = volume.Name
+		}
+	}
+	if tokenVolumeName == "" {
+		t.Fatal("initial token volume missing")
+	}
 	var configMaps corev1.ConfigMapList
 	if err := base.List(ctx, &configMaps, client.InNamespace(proxy.Namespace)); err != nil {
 		t.Fatal(err)
@@ -93,11 +109,18 @@ func TestTokenWithdrawalRealAPIConflictRecovery(t *testing.T) {
 	if err := base.Get(ctx, request.NamespacedName, proxy); err != nil {
 		t.Fatal(err)
 	}
-	condition := meta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeTokenProjectionsApplied)
-	if condition == nil || condition.Reason != "ApplyFailed" || condition.ObservedGeneration != proxy.Generation {
-		t.Fatalf("condition after conflict: %+v", condition)
-	}
+	assertTokenConflictCondition(t, proxy, metav1.ConditionFalse, "ApplyFailed")
+	assertTokenConflictDeployment(t, base, request.NamespacedName, tokenVolumeName, true)
 	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.Get(ctx, request.NamespacedName, proxy); err != nil {
+		t.Fatal(err)
+	}
+	assertTokenConflictCondition(t, proxy, metav1.ConditionTrue, "Applied")
+	recoveredDeployment := assertTokenConflictDeployment(t, base, request.NamespacedName, tokenVolumeName, false)
+	var recoveredConfigMaps corev1.ConfigMapList
+	if err := base.List(ctx, &recoveredConfigMaps, client.InNamespace(proxy.Namespace)); err != nil {
 		t.Fatal(err)
 	}
 	// A new reconciler models a restart while the rejected spec remains current.
@@ -108,13 +131,18 @@ func TestTokenWithdrawalRealAPIConflictRecovery(t *testing.T) {
 	if err := base.Get(ctx, request.NamespacedName, proxy); err != nil {
 		t.Fatal(err)
 	}
-	condition = meta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeTokenProjectionsApplied)
-	if condition == nil || condition.Reason != "Applied" || condition.Status != metav1.ConditionTrue ||
-		condition.ObservedGeneration != proxy.Generation {
-		t.Fatalf("condition after retry: %+v", condition)
-	}
+	assertTokenConflictCondition(t, proxy, metav1.ConditionTrue, "Applied")
 	if proxy.Status.PublishedRevision != published {
 		t.Fatal("rejected update changed published revision")
+	}
+	var afterRestart corev1.ConfigMapList
+	if err := base.List(ctx, &afterRestart, client.InNamespace(proxy.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	afterRestartNames := tokenConflictConfigMapNames(afterRestart)
+	if !reflect.DeepEqual(afterRestartNames, tokenConflictConfigMapNames(recoveredConfigMaps)) ||
+		!reflect.DeepEqual(afterRestartNames, tokenConflictConfigMapNames(configMaps)) {
+		t.Fatal("rejected update or restart changed the ConfigMap set")
 	}
 	for _, previous := range configMaps.Items {
 		var current corev1.ConfigMap
@@ -125,20 +153,61 @@ func TestTokenWithdrawalRealAPIConflictRecovery(t *testing.T) {
 			t.Fatalf("previous ConfigMap %q changed", previous.Name)
 		}
 	}
+	deployment := assertTokenConflictDeployment(t, base, request.NamespacedName, tokenVolumeName, false)
+	if deployment.ResourceVersion != recoveredDeployment.ResourceVersion {
+		t.Fatal("restart rewrote the recovered Deployment")
+	}
+
+	assertForeignTokenDeployment(t, base, restarted, account)
+	watchClient, err := client.NewWithWatch(cfg, client.Options{Scheme: utils.NewScheme(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertTokenInventoryStatusConflict(t, watchClient, account)
+}
+
+func assertTokenConflictCondition(
+	t *testing.T, proxy *praxisv1alpha1.Proxy, status metav1.ConditionStatus, reason string,
+) {
+	t.Helper()
+	condition := meta.FindStatusCondition(proxy.Status.Conditions, praxisv1alpha1.ConditionTypeTokenProjectionsApplied)
+	if condition == nil || condition.Status != status || condition.Reason != reason ||
+		condition.ObservedGeneration != proxy.Generation {
+		t.Fatalf("token projection condition: %+v; want %s/%s for generation %d",
+			condition, status, reason, proxy.Generation)
+	}
+}
+
+func assertTokenConflictDeployment(
+	t *testing.T, base client.Client, key client.ObjectKey, tokenVolumeName string, tokensPresent bool,
+) *appsv1.Deployment {
+	t.Helper()
 	var deployment appsv1.Deployment
-	if err := base.Get(ctx, request.NamespacedName, &deployment); err != nil {
+	if err := base.Get(t.Context(), key, &deployment); err != nil {
 		t.Fatal(err)
 	}
 	if deployment.Spec.Template.Annotations["test.example/concurrent"] != "preserved" {
 		t.Fatal("concurrent change lost")
 	}
-	for _, mount := range deployment.Spec.Template.Spec.Containers[0].VolumeMounts {
-		if mount.MountPath == "/var/run/praxis/service-account-tokens/api" {
-			t.Fatal("token projection restored")
-		}
+	var volumePresent, mountPresent bool
+	for _, volume := range deployment.Spec.Template.Spec.Volumes {
+		volumePresent = volumePresent || volume.Name == tokenVolumeName
 	}
+	for _, mount := range deployment.Spec.Template.Spec.Containers[0].VolumeMounts {
+		mountPresent = mountPresent || mount.Name == tokenVolumeName
+	}
+	if volumePresent != tokensPresent || mountPresent != tokensPresent {
+		t.Fatalf("token volume present = %v, mount present = %v, want %v", volumePresent, mountPresent, tokensPresent)
+	}
+	return &deployment
+}
 
-	assertForeignTokenDeployment(t, base, restarted, account)
+func tokenConflictConfigMapNames(list corev1.ConfigMapList) map[string]struct{} {
+	names := make(map[string]struct{}, len(list.Items))
+	for _, cm := range list.Items {
+		names[cm.Name] = struct{}{}
+	}
+	return names
 }
 
 func assertForeignTokenDeployment(
@@ -172,15 +241,107 @@ func assertForeignTokenDeployment(
 	if err := base.Get(ctx, foreignKey, foreign); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(foreign.Spec, beforeForeign.Spec) || len(foreign.OwnerReferences) != 0 {
+	if !reflect.DeepEqual(foreign.Spec, beforeForeign.Spec) || len(foreign.OwnerReferences) != 0 ||
+		foreign.ResourceVersion != beforeForeign.ResourceVersion {
 		t.Fatal("foreign Deployment was modified or adopted")
 	}
 	if err := base.Get(ctx, foreignKey, foreignProxy); err != nil {
 		t.Fatal(err)
 	}
-	condition := meta.FindStatusCondition(
-		foreignProxy.Status.Conditions, praxisv1alpha1.ConditionTypeTokenProjectionsApplied)
-	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "ApplyFailed" {
-		t.Fatalf("foreign Deployment condition: %+v", condition)
+	assertTokenConflictCondition(t, foreignProxy, metav1.ConditionFalse, "ApplyFailed")
+}
+
+func assertTokenInventoryStatusConflict(t *testing.T, base client.WithWatch, account *corev1.ServiceAccount) {
+	t.Helper()
+	ctx := t.Context()
+	proxy := proxyWithSA("token-inventory-conflict", account.Name)
+	proxy.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "api"}}
+	if err := base.Create(ctx, proxy); err != nil {
+		t.Fatal(err)
+	}
+	key := client.ObjectKeyFromObject(proxy)
+	rejectInventory := true
+	wrapped := interceptor.NewClient(base, interceptor.Funcs{
+		SubResourcePatch: func(
+			ctx context.Context, c client.Client, subresource string, obj client.Object,
+			patch client.Patch, opts ...client.SubResourcePatchOption,
+		) error {
+			data, err := patch.Data(obj)
+			if err != nil {
+				return err
+			}
+			var body struct {
+				Status map[string]json.RawMessage `json:"status"`
+			}
+			if err := json.Unmarshal(data, &body); err != nil {
+				return err
+			}
+			if _, inventory := body.Status["serviceAccountTokens"]; subresource == "status" && inventory && rejectInventory {
+				var current praxisv1alpha1.Proxy
+				if err := base.Get(ctx, key, &current); err != nil {
+					return err
+				}
+				meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
+					Type: "External", Status: metav1.ConditionTrue, Reason: "Observed", Message: current.ResourceVersion,
+					ObservedGeneration: current.Generation,
+				})
+				if err := base.Status().Update(ctx, &current); err != nil {
+					return err
+				}
+			}
+			return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	reconciler := &praxis.ProxyReconciler{
+		Client: &conflictClient{Client: wrapped}, APIReader: base, Scheme: utils.NewScheme(t),
+	}
+	request := ctrl.Request{NamespacedName: key}
+	for attempt := range 2 {
+		if _, err := reconciler.Reconcile(ctx, request); !apierrors.IsConflict(err) {
+			t.Fatalf("attempt %d: expected inventory status conflict, got %v", attempt, err)
+		}
+		var deployment appsv1.Deployment
+		if err := base.Get(ctx, key, &deployment); err != nil {
+			t.Fatalf("attempt %d: status conflict blocked Deployment publication: %v", attempt, err)
+		}
+		var service corev1.Service
+		if err := base.Get(ctx, key, &service); err != nil {
+			t.Fatalf("attempt %d: status conflict blocked Service publication: %v", attempt, err)
+		}
+		configPublished := false
+		for _, volume := range deployment.Spec.Template.Spec.Volumes {
+			if volume.ConfigMap == nil {
+				continue
+			}
+			var config corev1.ConfigMap
+			key := client.ObjectKey{Namespace: proxy.Namespace, Name: volume.ConfigMap.Name}
+			if err := base.Get(ctx, key, &config); err != nil {
+				t.Fatal(err)
+			}
+			configPublished = configPublished || config.Data["config.yaml"] != ""
+		}
+		if !configPublished {
+			t.Fatal("status conflict blocked ConfigMap publication")
+		}
+		if err := base.Get(ctx, key, proxy); err != nil {
+			t.Fatal(err)
+		}
+		if len(proxy.Status.ServiceAccountTokens) != 0 ||
+			meta.FindStatusCondition(proxy.Status.Conditions, "External") == nil {
+			t.Fatalf("conflicting status patch overwrote current observations: %+v", proxy.Status)
+		}
+	}
+	rejectInventory = false
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.Get(ctx, key, proxy); err != nil {
+		t.Fatal(err)
+	}
+	if len(proxy.Status.ServiceAccountTokens) != 1 ||
+		proxy.Status.ServiceAccountTokens[0].ReferenceStatus != praxisv1alpha1.TokenUnreferenced ||
+		proxy.Status.ServiceAccountTokens[0].ObservedGeneration != proxy.Generation ||
+		meta.FindStatusCondition(proxy.Status.Conditions, "External") == nil {
+		t.Fatalf("retry did not persist inventory and preserve concurrent status: %+v", proxy.Status)
 	}
 }

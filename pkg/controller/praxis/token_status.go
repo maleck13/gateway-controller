@@ -21,15 +21,14 @@ const maxTokenReferenceLogs = 20
 
 const defaultServiceAccountName = "default"
 
-// prepareTokenReferences withdraws obsolete tokens before recording discovery.
-// It skips status writes if withdrawal could not establish Proxy identity.
+// prepareTokenReferences withdraws obsolete tokens before discovering references.
+// The caller persists the inventory with its status, after publication when valid.
 func (r *ProxyReconciler) prepareTokenReferences(ctx context.Context, proxy *praxisv1alpha1.Proxy) (*policySnapshotReader, string, bool, error) {
 	withdrawErr := r.withdrawServiceAccountTokens(ctx, proxy)
 	var withdrawal *withdrawalError
 	if errors.As(withdrawErr, &withdrawal) && withdrawal.unsafeStatus {
 		return nil, "", true, withdrawErr
 	}
-	before := proxy.DeepCopy()
 	reader := newPolicySnapshotReader(r.Client)
 	failure := ""
 	if withdrawErr == nil {
@@ -40,11 +39,6 @@ func (r *ProxyReconciler) prepareTokenReferences(ctx context.Context, proxy *pra
 			failure = praxisv1alpha1.TokenProjectionsReasonReadFailed
 		} else {
 			failure = praxisv1alpha1.TokenProjectionsReasonApplyFailed
-		}
-	}
-	if !apiequality.Semantic.DeepEqual(before.Status, proxy.Status) {
-		if err := r.Status().Patch(ctx, proxy, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-			return reader, failure, false, errors.Join(withdrawErr, err)
 		}
 	}
 	return reader, failure, false, withdrawErr

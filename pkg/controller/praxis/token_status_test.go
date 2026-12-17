@@ -2,6 +2,7 @@ package praxis
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -59,6 +60,92 @@ func TestTokenReferenceStatus(t *testing.T) {
 	proxy.Spec.ServiceAccountTokens = nil
 	if got = discoverTokenReferences(t.Context(), newPolicySnapshotReader(reader), proxy); len(got) != 0 {
 		t.Fatalf("unexpected empty inventory: %+v", got)
+	}
+}
+
+func TestTokenTemplateMatchesIgnoresNoncanonicalVolumes(t *testing.T) {
+	for _, name := range []string{
+		"sat-observer", "sat-", "sat-0123456789abcdef0123456789abcde",
+		"sat-0123456789abcdef0123456789abcdef0", "sat-0123456789ABCDEF0123456789abcdef",
+		"sat-0123456789abcdef0123456789abcdeg", "other-0123456789abcdef0123456789abcdef",
+		"sat-0123456789abcdef0123456789abcdef",
+	} {
+		t.Run(name, func(t *testing.T) {
+			volume := corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+				Sources: []corev1.VolumeProjection{{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: serviceAccountTokenFile}}},
+			}}}
+			deployment := &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Volumes: []corev1.Volume{volume}}}}}
+			want := name != "sat-0123456789abcdef0123456789abcdef"
+			if got := tokenTemplateMatches(deployment, &praxisv1alpha1.ProxySpec{}); got != want {
+				t.Fatalf("template matches = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestTokenInventoryStatusFailureDoesNotBlockPublication(t *testing.T) {
+	proxy := guardTestProxy()
+	proxy.Generation = 3
+	proxy.Spec.ServiceAccountName = "worker"
+	proxy.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "api"}}
+	account := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: proxy.Namespace}}
+	statusErr := errors.New("status rejected")
+	reject := true
+	scheme := proxyTestScheme(t)
+	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(proxy, account).
+		WithInterceptorFuncs(interceptor.Funcs{SubResourcePatch: func(ctx context.Context, c client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if subresource == "status" {
+				if reject {
+					return statusErr
+				}
+				data, err := patch.Data(obj)
+				if err != nil {
+					return err
+				}
+				var body struct {
+					Metadata struct{ ResourceVersion string } `json:"metadata"`
+				}
+				if err := json.Unmarshal(data, &body); err != nil {
+					return err
+				}
+				if body.Metadata.ResourceVersion == "" {
+					t.Fatal("status patch has no optimistic lock")
+				}
+			}
+			return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+		}}).Build()
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	key := client.ObjectKeyFromObject(proxy)
+	request := ctrl.Request{NamespacedName: key}
+	if _, err := r.Reconcile(t.Context(), request); !errors.Is(err, statusErr) {
+		t.Fatalf("expected rejected status, got %v", err)
+	}
+	var deployment appsv1.Deployment
+	if err := cl.Get(t.Context(), key, &deployment); err != nil {
+		t.Fatalf("Deployment publication blocked by status: %v", err)
+	}
+	assertTokenInventory(t, &deployment, proxy.Spec.ServiceAccountTokens)
+	var service corev1.Service
+	if err := cl.Get(t.Context(), key, &service); err != nil {
+		t.Fatalf("Service publication blocked by status: %v", err)
+	}
+	var configMaps corev1.ConfigMapList
+	if err := cl.List(t.Context(), &configMaps, client.InNamespace(proxy.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(configMaps.Items) != 1 || configMaps.Items[0].Data["config.yaml"] == "" {
+		t.Fatalf("ConfigMap publication blocked by status: %+v", configMaps.Items)
+	}
+	reject = false
+	if _, err := r.Reconcile(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	var current praxisv1alpha1.Proxy
+	if err := cl.Get(t.Context(), key, &current); err != nil {
+		t.Fatal(err)
+	}
+	if len(current.Status.ServiceAccountTokens) != 1 || current.Status.ServiceAccountTokens[0].ReferenceStatus != praxisv1alpha1.TokenUnreferenced || current.Status.ServiceAccountTokens[0].ObservedGeneration != proxy.Generation {
+		t.Fatalf("inventory missing from status diff: %+v", current.Status.ServiceAccountTokens)
 	}
 }
 

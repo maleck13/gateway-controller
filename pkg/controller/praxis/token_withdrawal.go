@@ -96,8 +96,13 @@ func (r *ProxyReconciler) withdrawServiceAccountTokens(ctx context.Context, prox
 }
 
 func dedicatedTokenVolume(volume corev1.Volume) bool {
-	if !strings.HasPrefix(volume.Name, "sat-") || volume.Projected == nil || len(volume.Projected.Sources) != 1 {
+	if !strings.HasPrefix(volume.Name, "sat-") || len(volume.Name) != len("sat-")+32 || volume.Projected == nil || len(volume.Projected.Sources) != 1 {
 		return false
+	}
+	for _, c := range volume.Name[len("sat-"):] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
 	}
 	source := volume.VolumeSource.DeepCopy()
 	source.Projected = nil

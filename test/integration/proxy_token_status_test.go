@@ -107,13 +107,21 @@ var _ = Describe("Proxy token projection status", func() {
 			current.Spec.ServiceAccountTokens[0], current.Spec.ServiceAccountTokens[1] =
 				current.Spec.ServiceAccountTokens[1], current.Spec.ServiceAccountTokens[0]
 			current.Spec.ServiceAccountTokens[0].ExpirationSeconds = new(int64(3600))
-			return k8sClient.Update(ctx, current)
+			if err := k8sClient.Update(ctx, current); err != nil {
+				return err
+			}
+			generation = current.Generation
+			return nil
 		})).To(Succeed())
-		generation = 0
 		check(praxisv1alpha1.TokenUnreferenced, 0)
 		Eventually(func(gom Gomega) {
 			current := &praxisv1alpha1.Proxy{}
 			gom.Expect(k8sClient.Get(ctx, key, current)).To(Succeed())
+			programmed := meta.FindStatusCondition(current.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed)
+			gom.Expect(programmed).NotTo(BeNil())
+			gom.Expect(programmed.Status).To(Equal(metav1.ConditionTrue))
+			gom.Expect(programmed.Reason).To(Equal("ConfigPublished"))
+			gom.Expect(programmed.ObservedGeneration).To(Equal(generation))
 			gom.Expect(current.Status.PublishedRevision).To(Equal(before.Status.PublishedRevision))
 			deployment := &appsv1.Deployment{}
 			gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
