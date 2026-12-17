@@ -119,25 +119,12 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		}
 		return ctrl.Result{}, "", err
 	}
-	readyStatusPersisted := false
-	blockedCondition := ""
-	publicationCompleted := false
-	projectionFailure := ""
-	skipStatusObservations := false
+	observation := reconcileStatusObservation{}
 	defer func() {
-		if skipStatusObservations {
-			return
-		}
-
-		var readyErr error
-		if !readyStatusPersisted {
-			readyErr = r.refreshBlockedReadyStatus(ctx, &proxy, blockedCondition)
-		}
-		tokenErr := r.refreshTokenProjectionStatus(ctx, &proxy, publicationCompleted, projectionFailure)
-		resultErr = errors.Join(resultErr, readyErr, tokenErr)
+		resultErr = errors.Join(resultErr, r.refreshReconcileStatus(ctx, &proxy, observation))
 	}()
 	reader, failure, skip, err := r.prepareTokenReferences(ctx, &proxy)
-	projectionFailure, skipStatusObservations = failure, skip
+	observation.projectionFailure, observation.skip = failure, skip
 	if err != nil {
 		return ctrl.Result{}, "", err
 	}
@@ -196,7 +183,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
 			return ctrl.Result{}, "", patchErr
 		}
-		blockedCondition = praxisv1alpha1.ConditionTypeAccepted
+		observation.blockedCondition = praxisv1alpha1.ConditionTypeAccepted
 		return ctrl.Result{}, outcomeRenderError, nil
 	}
 
@@ -224,7 +211,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
 			return ctrl.Result{}, "", patchErr
 		}
-		blockedCondition = praxisv1alpha1.ConditionTypeResolvedRefs
+		observation.blockedCondition = praxisv1alpha1.ConditionTypeResolvedRefs
 		return ctrl.Result{RequeueAfter: unresolvedRefRequeueInterval}, outcomeUnresolvedRefs, nil
 	}
 
@@ -245,7 +232,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 	if err := validateConfigMapSizes(configData, rendered.PolicyDocuments); err != nil {
 		outcome, patchErr := r.reportConfigMapSizeFailure(ctx, &proxy, patch, err.Error())
 		if patchErr == nil {
-			blockedCondition = praxisv1alpha1.ConditionTypeProgrammed
+			observation.blockedCondition = praxisv1alpha1.ConditionTypeProgrammed
 		}
 		return ctrl.Result{}, outcome, patchErr
 	}
@@ -271,7 +258,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
 			return ctrl.Result{}, "", patchErr
 		}
-		blockedCondition = praxisv1alpha1.ConditionTypeProgrammed
+		observation.blockedCondition = praxisv1alpha1.ConditionTypeProgrammed
 		return ctrl.Result{}, outcomeServiceFamilyConflict, nil
 	}
 
@@ -319,7 +306,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		return ctrl.Result{}, "", err
 	}
 	if err := r.reconcileDeployment(ctx, &proxy, startupRevision, cmName, rendered.Projections, policyDocsCMName, primary, rendered.TokenProjections); err != nil {
-		projectionFailure = praxisv1alpha1.TokenProjectionsReasonApplyFailed
+		observation.projectionFailure = praxisv1alpha1.TokenProjectionsReasonApplyFailed
 		r.recorder().recordPublicationFailure(stageDeployment)
 		return ctrl.Result{}, "", fmt.Errorf("reconcile deployment: %w", err)
 	}
@@ -337,7 +324,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		r.recorder().recordPublicationFailure(stageService)
 		return ctrl.Result{}, "", fmt.Errorf("reconcile service: %w", err)
 	}
-	publicationCompleted = true
+	observation.published = true
 
 	// PublishedRevision is assigned only after both the Deployment and
 	// Service writes have succeeded — the error returns above skip this
@@ -359,7 +346,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 	if err := r.Status().Patch(ctx, &proxy, patch); err != nil {
 		return ctrl.Result{}, "", err
 	}
-	readyStatusPersisted = true
+	observation.readyPersisted = true
 
 	// ProgrammedBy bookkeeping follows the proxy's own status: the
 	// publication it records is already persisted, so a failure here
@@ -1449,6 +1436,26 @@ func (r *ProxyReconciler) updateReadyStatus(ctx context.Context, proxy *praxisv1
 		return setDeploymentReadyStatus(proxy, nil)
 	}
 	return setDeploymentReadyStatus(proxy, &deploy)
+}
+
+type reconcileStatusObservation struct {
+	readyPersisted    bool
+	blockedCondition  string
+	published         bool
+	projectionFailure string
+	skip              bool
+}
+
+func (r *ProxyReconciler) refreshReconcileStatus(ctx context.Context, proxy *praxisv1alpha1.Proxy, observation reconcileStatusObservation) error {
+	if observation.skip {
+		return nil
+	}
+	var readyErr error
+	if !observation.readyPersisted {
+		readyErr = r.refreshBlockedReadyStatus(ctx, proxy, observation.blockedCondition)
+	}
+	tokenErr := r.refreshTokenProjectionStatus(ctx, proxy, observation.published, observation.projectionFailure)
+	return errors.Join(readyErr, tokenErr)
 }
 
 // refreshBlockedReadyStatus observes the workload even when publication stops

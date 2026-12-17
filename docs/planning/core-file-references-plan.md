@@ -14,7 +14,7 @@ unverified.
 | Milestone | What a Core API user can do when complete | Current boundary |
 | --- | --- | --- |
 | M1 — Same-namespace files | Reference same-namespace Secrets/ConfigMaps from inline filters and Policies, receive read-only mounts and dependency status, and have source events re-resolve affected consumers. | Complete. Operator guidance, file-backed Policy decisions, source recovery, mount-layout rollouts and revision cleanup are verified. Reload behaviour remains consumer-specific. |
-| M2 — ServiceAccount tokens | Select workload identity, project tokens, consume them through inline/Policy aliases, withdraw projections under failure conditions and follow verified rotation/withdrawal guidance. | Identity, account checks, mounts and inline/Policy aliases are implemented; checkpoint B passed. Cross-namespace Secret/ConfigMap sources remain blocked. Checkpoint C and 2D-1 are also required before broader use. |
+| M2 — ServiceAccount tokens | Select workload identity, project tokens, consume them through inline/Policy aliases, withdraw projections under failure conditions and follow verified rotation/withdrawal guidance. | Checkpoints A–C passed, including withdrawal, projection/reference status and controller lifecycle checks. Runtime evidence starts at 2D-1 and remains required before broader use. Cross-namespace Secret/ConfigMap sources remain blocked. |
 | M3 — Cross-namespace sources | Consume a Policy's Secret/ConfigMap dependencies across namespaces through synchronised, controller-owned copies. | Proposed; not required for M2 token aliases. |
 | M4 — Revision lifecycle | Benefit from broader revision reuse/cleanup and reload refinements, including interaction with cross-namespace copies. | Proposed; M1 already provides mount-layout isolation and M2 must implement token withdrawal. |
 
@@ -75,7 +75,7 @@ required. Cross-namespace Policy reference handling must distinguish a token
 declaration on the consuming Proxy from a source in the Policy's namespace.
 
 The [detailed M2 plan](core-file-references-m2-plan.md) contains the finalised
-contract and 13 consolidated tasks (eight complete, five pending), retaining
+contract and 13 consolidated tasks (nine complete, four pending), retaining
 all original acceptance checks and verification requirements.
 It defines defaults/bounds, Proxy-scoped token paths, revision rules, status and
 ServiceAccount metadata watches/direct reads. Pod automatic mounting is left to
@@ -86,8 +86,9 @@ default token mount. Tasks 2A-1 through 2A-3 are implemented and reviewed;
 the Secret metadata-watch foundation merged in #146 (`e3ef03f`). Checkpoint A
 and inline and Policy token aliases are implemented; checkpoint B passed.
 Task 2C-1a implements the narrow withdrawal mechanism and core concurrency
-tests; 2C-1b verifies the controller failure matrix. Projection/reference status
-and real-apiserver lifecycle checks remain in 2C-2. Checkpoint C is not yet complete.
+tests; 2C-1b verifies the controller failure matrix. Task 2C-2 completes
+projection/reference status and real-apiserver lifecycle checks. Checkpoint C
+passed on 2026-12-17; verification and review evidence is recorded in the M2 plan.
 M1 ConfigMap conversion and general source routing are implemented and verified
 in the combined 1F change. Its cache/importer and source-routing stages retain
 separate acceptance checks in the M1 plan. M1 operator guidance and runtime

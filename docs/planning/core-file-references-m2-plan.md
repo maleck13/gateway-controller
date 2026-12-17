@@ -1,8 +1,8 @@
 # M2 — Proxy-owned service account token projections
 
-Status (2026-12-14): Tasks 2A-1 through 2A-4, 2B-1, 2B-3, 2C-1a and
-2C-1b are implemented. Eight of 13 tasks are complete and five remain pending.
-Checkpoints A and B are complete; checkpoint C still requires 2C-2.
+Status (2026-12-17): Tasks 2A-1 through 2A-4, 2B-1, 2B-3, 2C-1a,
+2C-1b and 2C-2 are complete. Nine of 13 tasks are complete; 2D-1 through
+2D-4 remain pending. Checkpoints A, B and C are complete. Next: 2D-1.
 Task checkboxes are the canonical M2 task list, following the M1 convention.
 No additional GitHub issues have been created for these tasks.
 
@@ -13,7 +13,7 @@ Policy test does not prove token authentication, rotation or withdrawal.
 
 Reference visibility decision (2026-12-14): Task 2C-2 also adds a compact
 per-token reference state and debug logs identifying declared consumers. This
-is pending work; it does not expand the withdrawal mechanism in 2C-1a.
+is implemented and verified; it does not expand the withdrawal mechanism in 2C-1a.
 
 Tracking: [#93](https://github.com/praxis-proxy/gateway-controller/issues/93).
 Source: [design](../design/core-file-dependencies.md#proxy-owned-service-account-token-projections).
@@ -32,7 +32,7 @@ guide; task checkboxes below remain the completion record.
 | 2A-4 / checkpoint A — Account resolution | Get dependency status when the selected account is missing/unreadable and automatic reconciliation when that account is created, changed, deleted or recreated. | Implemented; checkpoint A passed. Account metadata edits do not cause a rollout. |
 | 2B-1 — Inline token aliases | Declare `files[].serviceAccountTokenRef` on an inline filter and use `praxis://files/<alias>` instead of hardcoding its token path. | Implemented. |
 | 2B-3 / checkpoint B — Complete alias flow | Use the Core API to declare the Proxy's token inventory, reference it from inline filters or Policies through local file aliases, and see affected-use diagnostics and recovery. | Implemented. Policies cannot create projections or override their parameters. Cross-namespace Secret/ConfigMap files remain blocked. The withdrawal mechanism and controller failure matrix are implemented in 2C-1a/2C-1b; runtime verification remains outstanding. |
-| 2C / checkpoint C — Withdrawal guarantees and visibility | See whether each declared token is referenced, remove a declaration even alongside an unrelated invalid edit, and distinguish projection application from publication and rollout readiness. | 2C-1a/2C-1b implemented. Reference states/counts, projection/rollout reporting and envtest lifecycle checks remain in 2C-2. Old Pods can retain access during a stalled rollout; mount removal does not revoke credentials. |
+| 2C / checkpoint C — Withdrawal guarantees and visibility | See whether each declared token is referenced, remove a declaration even alongside an unrelated invalid edit, and distinguish projection application from publication and rollout readiness. | Complete: withdrawal, reference states/counts, projection/rollout reporting and envtest lifecycle checks are verified. Old Pods can retain access during a stalled rollout; mount removal does not revoke credentials. |
 | 2D-1 — First authenticated request | Exercise a verified token-file consumer through a real Proxy and authenticate to the test receiver as the selected ServiceAccount with the configured audience. | Pending. Supplies runtime evidence for that consumer/image; does not establish rotation or support in every filter. |
 | 2D-2 — Rotation proof | Rely on demonstrated rereading and use of the rotated token by the verified consumer in the same Pod. | Pending. Must compare the presented token's digest with the rotated file; successful authentication alone is insufficient. |
 | 2D-3 — Runtime withdrawal and recovery | Observe mount withdrawal, stalled rollout reporting, recovery and automatic-mount behaviour on a real cluster. | Pending. The controller does not force old Pods to terminate or promise immediate credential invalidation. |
@@ -746,9 +746,46 @@ plus the common handoff checks above.
 
 ### Checkpoint C — Withdrawal overrides preservation
 
-- [ ] Unit and integration suites pass; `make build` and `make lint` pass.
-- [ ] Review removal under every early exit, not only the happy rendering path.
+- [x] Unit and integration suites pass; `make build` and `make lint` pass.
+- [x] Review removal under every early exit, not only the happy rendering path.
   Prove no SA/RBAC mutation, automatic rollback or forced Pod deletion occurs.
+
+**Verification (2026-12-17):** `make test-unit GO_TEST_FLAGS=-count=1`
+passed with race detection and fresh execution. `make test-integration
+GINKGO=/tmp/gateway-checkpoint-c-ginkgo` passed all 225 Ginkgo specs (none
+pending or skipped), plus the standalone envtest tests. The temporary CLI was
+built from the module's Ginkgo dependency (`go build -o
+/tmp/gateway-checkpoint-c-ginkgo github.com/onsi/ginkgo/v2/ginkgo`) to match
+v2.36.0; the existing local CLI was v2.34.0. `make build`, `make lint`,
+`make tidy` and `go mod tidy -diff` in both modules passed. Focused controller
+and log-shutdown race tests and gopls diagnostics also passed. Two lint blockers
+were fixed: deferred status observation was extracted into a private helper,
+and the log-shutdown test now wraps write errors and reports short writes
+separately. Full unit/integration checks passed after those fixes.
+
+**Review evidence:** `prepareTokenReferences` calls
+`withdrawServiceAccountTokens` before validation, rendering, dependency checks
+and publication in `proxy_controller.go`. The withdrawal patch in
+`token_withdrawal.go` reads the Deployment directly, checks controller-owner
+identity and live Proxy UID/generation, and uses optimistic concurrency. It
+only removes identified obsolete token volumes and mounts. The twelve rows in
+`TestWithdrawalBeforeReconcileGates` assert that other Deployment fields,
+default token mounts, old ConfigMaps and published revision survive failure,
+retry and restart. Inverting the withdrawal no-op guard through a temporary
+compiler overlay made all twelve rows fail; repository source was unchanged
+by that experiment. Freshness, owner/conflict and envtest tests cover stale
+Proxies, foreign Deployments, rejected edits and recovery. Source review found
+no ServiceAccount/RBAC mutation, automatic rollback or Pod deletion; generated
+RBAC grants ServiceAccount reads only and no Pod access. Projection failures
+surface through `TokenProjectionsApplied` reasons; workload observations remain
+separate in `Ready` and `servingReplicas`.
+
+**Limits:** Integration evidence covers the 64-declaration admission limit and
+an existing 65-entry inventory after schema tightening, not cluster-scale
+throughput. Envtest models Deployment status and cannot prove kubelet token
+rotation, real Pod mount removal or credential revocation; those remain in
+2D. Verification applies to the current working files. No git commands,
+commits, public updates or clean-checkout `make verify` were performed.
 
 ### 2D — Runtime evidence and documentation
 
