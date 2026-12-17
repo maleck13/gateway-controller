@@ -12,25 +12,19 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/yaml"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 )
 
 const filesTokenStabilityWindow = 30 * time.Second
 
-type filesTokenFilter struct {
-	chain, name, configSource, configKey, secretSource, secretKey, token string
-}
-
 var _ = Describe("Proxy files and service account tokens", func() {
-	It("publishes file and token projections and preserves the workload after source content edits",
-		SpecTimeout(10*time.Minute), func(ctx context.Context) {
+	It("publishes file and token projections, rejects incomplete updates, and recovers after repair",
+		SpecTimeout(25*time.Minute), func(ctx context.Context) {
 			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "proxy-files-tokens-"}}
 			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
 			DeferCleanup(func(ctx context.Context) error {
@@ -100,6 +94,9 @@ var _ = Describe("Proxy files and service account tokens", func() {
 					}
 				}
 			}
+			initial := filesTokenExpectations{
+				credentialSource: "credentials", templateSource: "templates", backendAudience: "backend.example.test",
+			}
 			By("publishing the Proxy and waiting for a completed rollout")
 			Expect(k8sClient.Create(ctx, proxy)).To(Succeed())
 			key := client.ObjectKeyFromObject(proxy)
@@ -117,7 +114,7 @@ var _ = Describe("Proxy files and service account tokens", func() {
 
 				deployment := &appsv1.Deployment{}
 				gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
-				filesTokenLayout(gom, deployment.Spec.Template.Spec, ns.Name, false)
+				filesTokenLayout(gom, deployment.Spec.Template.Spec, ns.Name, false, initial)
 				pods := &corev1.PodList{}
 				gom.Expect(k8sClient.List(ctx, pods, client.InNamespace(ns.Name),
 					client.MatchingLabels(deployment.Spec.Selector.MatchLabels))).To(Succeed())
@@ -135,7 +132,7 @@ var _ = Describe("Proxy files and service account tokens", func() {
 					}
 				}
 				gom.Expect(ready).To(BeTrue(), "running Pod is not Ready")
-				filesTokenLayout(gom, active[0].Spec, ns.Name, true)
+				filesTokenLayout(gom, active[0].Spec, ns.Name, true, initial)
 				filesTokenPodMountNames(gom, deployment.Spec.Template.Spec, active[0].Spec)
 
 				configName := configVolumeConfigMapName(deployment)
@@ -151,7 +148,7 @@ var _ = Describe("Proxy files and service account tokens", func() {
 						"unresolved URI in generated binary data")
 					filesTokenNoSecrets(gom, string(value), secrets, "generated binary data")
 				}
-				filesTokenConfig(gom, config.Data["config.yaml"], ns.Name)
+				filesTokenConfig(gom, config.Data["config.yaml"], ns.Name, initial)
 			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
 
 			By("checking that the source objects retain their data and ownership")
@@ -267,337 +264,223 @@ var _ = Describe("Proxy files and service account tokens", func() {
 				filesTokenPodsReady(gom, ctx, ns.Name, selector, baselinePods)
 				filesTokenSources(gom, ctx, ns.Name, newConfigMaps, newSecrets, configMapUIDs, secretUIDs)
 			}).WithContext(ctx).WithTimeout(filesTokenStabilityWindow).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("creating replacement sources and checking their identities")
+			nextTemplates := map[string]string{
+				"one": "template-next-one", "two": "template-next-two", "sentinel": "template-next-unused",
+			}
+			nextCredentials := map[string][]byte{
+				"primary": []byte("credential-next-primary"), "sentinel": []byte("credential-next-unused"),
+			}
+			Expect(k8sClient.Create(ctx, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "templates-next", Namespace: ns.Name}, Data: maps.Clone(nextTemplates),
+			})).To(Succeed())
+			Expect(k8sClient.Create(ctx, (&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "credentials-next", Namespace: ns.Name}, Data: nextCredentials,
+			}).DeepCopy())).To(Succeed())
+			templatesNext := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: "templates-next"}, templatesNext)).To(Succeed())
+			Expect(templatesNext.UID).NotTo(BeEmpty())
+			credentialsNext := &corev1.Secret{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: "credentials-next"},
+				credentialsNext)).To(Succeed())
+			Expect(credentialsNext.UID).NotTo(BeEmpty())
+			configMapUIDs["templates-next"] = templatesNext.UID
+			secretUIDs["credentials-next"] = credentialsNext.UID
+			newConfigMaps["templates-next"] = nextTemplates
+			newSecrets["credentials-next"] = nextCredentials
+			filesTokenSources(Default, ctx, ns.Name, newConfigMaps, newSecrets, configMapUIDs, secretUIDs)
+
+			By("updating both references and the backend token audience together")
+			updated := filesTokenExpectations{
+				credentialSource: "credentials-next", templateSource: "templates-next",
+				backendAudience: "backend-v2.example.test",
+			}
+			expectedSpec := baselineProxy.Spec.DeepCopy()
+			expectedSpec.FilterChains[0].Filters[0].InlineFilter.Files[1].SecretRef.Name = "credentials-next"
+			expectedSpec.FilterChains[1].Filters[0].InlineFilter.Files[0].ConfigMapRef.Name = "templates-next"
+			expectedSpec.ServiceAccountTokens[0].Audience = new("backend-v2.example.test")
+			updateProxy(ctx, key, func(spec *praxisv1alpha1.ProxySpec) {
+				spec.FilterChains[0].Filters[0].InlineFilter.Files[1].SecretRef.Name = "credentials-next"
+				spec.FilterChains[1].Filters[0].InlineFilter.Files[0].ConfigMapRef.Name = "templates-next"
+				spec.ServiceAccountTokens[0].Audience = new("backend-v2.example.test")
+			})
+
+			By("waiting for the updated publication and replacement Pod")
+			var updatedConfigName string
+			Eventually(func(gom Gomega, ctx context.Context) {
+				updatedConfigName = filesTokenRollout(gom, ctx, key, filesTokenRolloutExpectation{
+					proxy: baselineProxy, deployment: baselineDeployment, pods: baselinePods,
+					configName: configName, spec: expectedSpec, layout: updated,
+					secrets: []map[string]map[string][]byte{secrets, newSecrets},
+				})
+			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("waiting for the old generated ConfigMap to be pruned and preserving all sources")
+			Eventually(func(gom Gomega, ctx context.Context) {
+				err := k8sClient.Get(ctx, configKey, &corev1.ConfigMap{})
+				gom.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "old generated ConfigMap: %v", err)
+				gom.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: updatedConfigName},
+					&corev1.ConfigMap{})).To(Succeed())
+				filesTokenSources(gom, ctx, ns.Name, newConfigMaps, newSecrets, configMapUIDs, secretUIDs)
+			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("creating the final sources with a missing Secret key")
+			finalTemplates := map[string]string{
+				"one": "final-template-one", "two": "final-template-two", "sentinel": "final-template-unused",
+			}
+			missingCredentials := map[string][]byte{"sentinel": []byte("final-credential-unused")}
+			repairedCredentials := map[string][]byte{
+				"sentinel": []byte("final-credential-unused"), "primary": []byte("final-credential-primary"),
+			}
+			Expect(k8sClient.Create(ctx, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "templates-final", Namespace: ns.Name}, Data: maps.Clone(finalTemplates),
+			})).To(Succeed())
+			Expect(k8sClient.Create(ctx, (&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "credentials-final", Namespace: ns.Name}, Data: missingCredentials,
+			}).DeepCopy())).To(Succeed())
+			finalTemplatesObj := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: "templates-final"},
+				finalTemplatesObj)).To(Succeed())
+			Expect(finalTemplatesObj.UID).NotTo(BeEmpty())
+			finalCredentialsObj := &corev1.Secret{}
+			finalSecretKey := client.ObjectKey{Namespace: ns.Name, Name: "credentials-final"}
+			Expect(k8sClient.Get(ctx, finalSecretKey, finalCredentialsObj)).To(Succeed())
+			Expect(finalCredentialsObj.UID).NotTo(BeEmpty())
+			configMapUIDs["templates-final"] = finalTemplatesObj.UID
+			secretUIDs["credentials-final"] = finalCredentialsObj.UID
+			newConfigMaps["templates-final"] = finalTemplates
+			newSecrets["credentials-final"] = missingCredentials
+			filesTokenSources(Default, ctx, ns.Name, newConfigMaps, newSecrets, configMapUIDs, secretUIDs)
+			allSecrets := []map[string]map[string][]byte{
+				secrets, newSecrets, {"credentials-final": repairedCredentials},
+			}
+
+			By("capturing the current publication and workload before the rejected update")
+			phase3Proxy := &praxisv1alpha1.Proxy{}
+			Expect(k8sClient.Get(ctx, key, phase3Proxy)).To(Succeed())
+			filesTokenSuccessConditions(Default, phase3Proxy)
+			Expect(phase3Proxy.Status.PublishedRevision).NotTo(BeEmpty())
+			Expect(phase3Proxy.Status.DesiredRevision).To(Equal(phase3Proxy.Status.PublishedRevision))
+			phase3Proxy = phase3Proxy.DeepCopy()
+			phase3Deployment := &appsv1.Deployment{}
+			Expect(k8sClient.Get(ctx, key, phase3Deployment)).To(Succeed())
+			phase3Deployment = phase3Deployment.DeepCopy()
+			phase3ConfigName := configVolumeConfigMapName(phase3Deployment)
+			Expect(phase3ConfigName).To(Equal(updatedConfigName))
+			phase3ConfigKey := client.ObjectKey{Namespace: ns.Name, Name: phase3ConfigName}
+			phase3Config := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, phase3ConfigKey, phase3Config)).To(Succeed())
+			phase3Config = phase3Config.DeepCopy()
+			phase3Selector := client.MatchingLabels(phase3Deployment.Spec.Selector.MatchLabels)
+			phase3Pods, err := proxyPodRestarts(ctx, ns.Name, phase3Selector)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(phase3Pods).To(HaveLen(1))
+			filesTokenPodsReady(Default, ctx, ns.Name, phase3Selector, phase3Pods)
+			expectRuntimeReady(Default, ctx, key)
+			ownedConfigMaps := filesTokenOwnedConfigMaps(Default, ctx, ns.Name, phase3Proxy)
+			Expect(ownedConfigMaps).To(Equal(map[string]types.UID{phase3ConfigName: phase3Config.UID}))
+
+			By("submitting a valid ConfigMap reference with an unresolved Secret key")
+			pendingSpec := phase3Proxy.Spec.DeepCopy()
+			pendingSpec.FilterChains[0].Filters[0].InlineFilter.Files[1].SecretRef.Name = "credentials-final"
+			pendingSpec.FilterChains[1].Filters[0].InlineFilter.Files[0].ConfigMapRef.Name = "templates-final"
+			updateProxy(ctx, key, func(spec *praxisv1alpha1.ProxySpec) {
+				spec.FilterChains[0].Filters[0].InlineFilter.Files[1].SecretRef.Name = "credentials-final"
+				spec.FilterChains[1].Filters[0].InlineFilter.Files[0].ConfigMapRef.Name = "templates-final"
+			})
+
+			By("observing reference rejection for the new generation")
+			Eventually(func(gom Gomega, ctx context.Context) {
+				current := &praxisv1alpha1.Proxy{}
+				gom.Expect(k8sClient.Get(ctx, key, current)).To(Succeed())
+				filesTokenBlockedStatus(gom, current, phase3Proxy, pendingSpec)
+			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("holding the last publication and workload while the reference remains unresolved")
+			Consistently(func(gom Gomega, ctx context.Context) {
+				current := &praxisv1alpha1.Proxy{}
+				gom.Expect(k8sClient.Get(ctx, key, current)).To(Succeed())
+				filesTokenBlockedStatus(gom, current, phase3Proxy, pendingSpec)
+				status, err := json.Marshal(current.Status)
+				gom.Expect(err).NotTo(HaveOccurred())
+				for _, data := range allSecrets {
+					filesTokenNoSecrets(gom, string(status), data, "Proxy status")
+				}
+				expectRuntimeReady(gom, ctx, key)
+				deployment := &appsv1.Deployment{}
+				gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
+				gom.Expect(deployment.UID).To(Equal(phase3Deployment.UID))
+				gom.Expect(deployment.Generation).To(Equal(phase3Deployment.Generation))
+				gom.Expect(reflect.DeepEqual(deployment.Spec.Template, phase3Deployment.Spec.Template)).To(BeTrue(),
+					"Deployment pod template changed while blocked")
+				gom.Expect(configVolumeConfigMapName(deployment)).To(Equal(phase3ConfigName))
+				filesTokenLayout(gom, deployment.Spec.Template.Spec, ns.Name, false, updated)
+				config := &corev1.ConfigMap{}
+				gom.Expect(k8sClient.Get(ctx, phase3ConfigKey, config)).To(Succeed())
+				gom.Expect(config.UID).To(Equal(phase3Config.UID))
+				gom.Expect(reflect.DeepEqual(config.Data, phase3Config.Data)).To(BeTrue(), "generated config changed while blocked")
+				gom.Expect(reflect.DeepEqual(config.BinaryData, phase3Config.BinaryData)).To(BeTrue(),
+					"generated binary data changed while blocked")
+				for _, value := range config.Data {
+					for _, data := range allSecrets {
+						filesTokenNoSecrets(gom, value, data, "generated config")
+					}
+				}
+				for _, value := range config.BinaryData {
+					for _, data := range allSecrets {
+						filesTokenNoSecrets(gom, string(value), data, "generated binary data")
+					}
+				}
+				filesTokenConfig(gom, config.Data["config.yaml"], ns.Name, updated)
+				gom.Expect(filesTokenOwnedConfigMaps(gom, ctx, ns.Name, phase3Proxy)).To(Equal(ownedConfigMaps))
+				pods, err := proxyPodRestarts(ctx, ns.Name, phase3Selector)
+				gom.Expect(err).NotTo(HaveOccurred())
+				gom.Expect(pods).To(Equal(phase3Pods))
+				filesTokenPodsReady(gom, ctx, ns.Name, phase3Selector, phase3Pods)
+				podList := &corev1.PodList{}
+				gom.Expect(k8sClient.List(ctx, podList, client.InNamespace(ns.Name), phase3Selector)).To(Succeed())
+				for _, pod := range podList.Items {
+					if pod.DeletionTimestamp == nil {
+						gom.Expect(phase3Pods).To(HaveKey(pod.UID))
+						filesTokenLayout(gom, pod.Spec, ns.Name, true, updated)
+						filesTokenPodMountNames(gom, deployment.Spec.Template.Spec, pod.Spec)
+					}
+				}
+				filesTokenSources(gom, ctx, ns.Name, newConfigMaps, newSecrets, configMapUIDs, secretUIDs)
+			}).WithContext(ctx).WithTimeout(rejectedUpdateHoldDuration).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("repairing only the missing Secret key")
+			repair := &corev1.Secret{}
+			Expect(k8sClient.Get(ctx, finalSecretKey, repair)).To(Succeed())
+			Expect(repair.UID).To(Equal(secretUIDs["credentials-final"]))
+			Expect(reflect.DeepEqual(repair.Data, missingCredentials)).To(BeTrue(), "final Secret changed before repair")
+			repair.Data["primary"] = []byte("final-credential-primary")
+			Expect(k8sClient.Update(ctx, repair)).To(Succeed())
+			newSecrets["credentials-final"] = repairedCredentials
+
+			By("waiting for recovery and a replacement Pod without another Proxy update")
+			finalLayout := filesTokenExpectations{
+				credentialSource: "credentials-final", templateSource: "templates-final",
+				backendAudience: "backend-v2.example.test",
+			}
+			var finalConfigName string
+			Eventually(func(gom Gomega, ctx context.Context) {
+				finalConfigName = filesTokenRollout(gom, ctx, key, filesTokenRolloutExpectation{
+					proxy: phase3Proxy, deployment: phase3Deployment, pods: phase3Pods,
+					configName: phase3ConfigName, spec: pendingSpec, layout: finalLayout, secrets: allSecrets,
+				})
+				filesTokenSources(gom, ctx, ns.Name, newConfigMaps, newSecrets, configMapUIDs, secretUIDs)
+			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("waiting for the previous generated ConfigMap to be pruned")
+			Eventually(func(gom Gomega, ctx context.Context) {
+				err := k8sClient.Get(ctx, phase3ConfigKey, &corev1.ConfigMap{})
+				gom.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "previous generated ConfigMap: %v", err)
+				gom.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: finalConfigName},
+					&corev1.ConfigMap{})).To(Succeed())
+				filesTokenSources(gom, ctx, ns.Name, newConfigMaps, newSecrets, configMapUIDs, secretUIDs)
+			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
+
 		})
 })
-
-func filesTokenSuccessConditions(gom Gomega, proxy *praxisv1alpha1.Proxy) {
-	GinkgoHelper()
-	gom.Expect(proxy.Status.ObservedGeneration).To(Equal(proxy.Generation))
-	for kind, reason := range map[string]string{
-		praxisv1alpha1.ConditionTypeAccepted: "Valid", praxisv1alpha1.ConditionTypeResolvedRefs: "ResolvedRefs",
-		praxisv1alpha1.ConditionTypeProgrammed: "ConfigPublished", praxisv1alpha1.ConditionTypeReady: "DeploymentReady",
-	} {
-		condition := meta.FindStatusCondition(proxy.Status.Conditions, kind)
-		gom.Expect(condition).NotTo(BeNil(), kind)
-		gom.Expect(condition.Status).To(Equal(metav1.ConditionTrue), kind)
-		gom.Expect(condition.Reason).To(Equal(reason), kind)
-		gom.Expect(condition.ObservedGeneration).To(Equal(proxy.Generation), kind)
-	}
-}
-
-func filesTokenSources(
-	gom Gomega, ctx context.Context, namespace string,
-	configMaps map[string]map[string]string, secrets map[string]map[string][]byte,
-	configMapUIDs, secretUIDs map[string]types.UID,
-) {
-	GinkgoHelper()
-	for name, data := range configMaps {
-		got := &corev1.ConfigMap{}
-		gom.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, got)).To(Succeed())
-		gom.Expect(got.UID).To(Equal(configMapUIDs[name]), name)
-		gom.Expect(got.Data).To(Equal(data), name)
-		gom.Expect(got.BinaryData).To(BeEmpty(), name)
-		gom.Expect(got.OwnerReferences).To(BeEmpty(), name)
-	}
-	for name, data := range secrets {
-		got := &corev1.Secret{}
-		gom.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, got)).To(Succeed())
-		gom.Expect(got.UID).To(Equal(secretUIDs[name]), name)
-		gom.Expect(reflect.DeepEqual(got.Data, data)).To(BeTrue(), "Secret %s data changed", name)
-		gom.Expect(got.OwnerReferences).To(BeEmpty(), name)
-	}
-}
-
-func filesTokenPodsReady(
-	gom Gomega, ctx context.Context, namespace string, selector client.MatchingLabels,
-	baseline map[types.UID]map[string]int32,
-) {
-	GinkgoHelper()
-	pods := &corev1.PodList{}
-	gom.Expect(k8sClient.List(ctx, pods, client.InNamespace(namespace), selector)).To(Succeed())
-	seen := map[types.UID]bool{}
-	for _, pod := range pods.Items {
-		if pod.DeletionTimestamp != nil {
-			continue
-		}
-		gom.Expect(baseline).To(HaveKey(pod.UID), "unexpected Pod %s", pod.Name)
-		seen[pod.UID] = true
-		ready := false
-		for _, condition := range pod.Status.Conditions {
-			if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
-				ready = true
-			}
-		}
-		gom.Expect(ready).To(BeTrue(), "Pod %s is not Ready", pod.Name)
-	}
-	gom.Expect(seen).To(HaveLen(len(baseline)))
-}
-
-func filesTokenEntry(filter filesTokenFilter) praxisv1alpha1.FilterEntry {
-	GinkgoHelper()
-	config, err := json.Marshal(map[string]any{
-		"status": 200, "body": "praxis://files/config",
-		"headers": []map[string]string{
-			{"name": "x-credential-file", "value": "praxis://files/credential"},
-			{"name": "x-token-file", "value": "praxis://files/identity"},
-		},
-	})
-	Expect(err).NotTo(HaveOccurred())
-	var configKey *string
-	if filter.configKey != "" {
-		configKey = &filter.configKey
-	}
-	entry := praxisv1alpha1.FilterEntry{Name: filter.name, InlineFilter: &praxisv1alpha1.InlineFilter{
-		Type: "static_response", Config: &runtime.RawExtension{Raw: config},
-		Files: []praxisv1alpha1.FileReference{
-			{Name: "config", ConfigMapRef: &praxisv1alpha1.FileSourceRef{Name: filter.configSource, Key: configKey}},
-			{Name: "credential", SecretRef: &praxisv1alpha1.FileSourceRef{Name: filter.secretSource, Key: &filter.secretKey}},
-			{Name: "identity", ServiceAccountTokenRef: &praxisv1alpha1.ServiceAccountTokenReference{Name: filter.token}},
-		},
-	}}
-	if filter.name == "first" {
-		entry.Conditions = []praxisv1alpha1.RequestCondition{{
-			When: &praxisv1alpha1.RequestMatch{Path: new("/first")},
-		}}
-	}
-	return entry
-}
-
-func filesTokenNoSecrets(gom Gomega, text string, secrets map[string]map[string][]byte, where string) {
-	GinkgoHelper()
-	for name, data := range secrets {
-		for key, value := range data {
-			gom.Expect(strings.Contains(text, string(value))).To(BeFalse(), "%s contains Secret %s key %s", where, name, key)
-		}
-	}
-}
-
-func filesTokenConfig(gom Gomega, document, namespace string) {
-	GinkgoHelper()
-	var config struct {
-		FilterChains []struct {
-			Name    string `json:"name"`
-			Filters []struct {
-				Name       string                         `json:"name"`
-				Filter     string                         `json:"filter"`
-				Status     int                            `json:"status"`
-				Body       string                         `json:"body"`
-				Conditions []map[string]map[string]string `json:"conditions"`
-				Headers    []struct {
-					Name  string `json:"name"`
-					Value string `json:"value"`
-				} `json:"headers"`
-			} `json:"filters"`
-		} `json:"filter_chains"`
-	}
-	gom.Expect(yaml.Unmarshal([]byte(document), &config)).To(Succeed())
-	gom.Expect(config.FilterChains).To(HaveLen(2))
-	dirA := "/var/run/praxis/filter-chains/a/files/" + namespace + "/"
-	dirB := "/var/run/praxis/filter-chains/b/files/" + namespace + "/"
-	backend := "/var/run/praxis/service-account-tokens/backend/token"
-	audit := "/var/run/praxis/service-account-tokens/audit/token"
-	want := map[string][3]string{
-		"a/first":  {dirA + "settings/routes", dirA + "credentials/primary", backend},
-		"a/second": {dirA + "settings/limits", dirA + "signing/key", audit},
-		"b/first":  {dirB + "templates", dirB + "credentials/secondary", backend},
-		"b/second": {dirB + "settings/routes", dirB + "signing/key", audit},
-	}
-	chains := map[string]int{}
-	for _, chain := range config.FilterChains {
-		chains[chain.Name]++
-		gom.Expect(chain.Filters).To(HaveLen(2), chain.Name)
-		gom.Expect(chain.Filters[0].Name).To(Equal("first"), chain.Name)
-		gom.Expect(chain.Filters[1].Name).To(Equal("second"), chain.Name)
-		seen := map[string]int{}
-		for _, got := range chain.Filters {
-			seen[got.Name]++
-			expected, found := want[chain.Name+"/"+got.Name]
-			gom.Expect(found).To(BeTrue(), "%s/%s", chain.Name, got.Name)
-			gom.Expect(got.Filter).To(Equal("static_response"), "%s/%s", chain.Name, got.Name)
-			gom.Expect(got.Status).To(Equal(200), "%s/%s", chain.Name, got.Name)
-			if got.Name == "first" {
-				gom.Expect(got.Conditions).To(Equal([]map[string]map[string]string{
-					{"when": {"path": "/first"}},
-				}), "%s/%s conditions", chain.Name, got.Name)
-			} else {
-				gom.Expect(got.Conditions).To(BeEmpty(), "%s/%s conditions", chain.Name, got.Name)
-			}
-			gom.Expect(got.Body).To(Equal(expected[0]), "%s/%s body", chain.Name, got.Name)
-			gom.Expect(got.Headers).To(HaveLen(2), "%s/%s", chain.Name, got.Name)
-			headers := map[string]string{}
-			for _, header := range got.Headers {
-				headers[header.Name] = header.Value
-			}
-			gom.Expect(headers).To(Equal(map[string]string{
-				"x-credential-file": expected[1],
-				"x-token-file":      expected[2],
-			}), "%s/%s headers", chain.Name, got.Name)
-		}
-		gom.Expect(seen).To(Equal(map[string]int{"first": 1, "second": 1}), chain.Name)
-	}
-	gom.Expect(chains).To(Equal(map[string]int{"a": 1, "b": 1}))
-}
-
-type filesTokenSource struct {
-	kind string
-	name string
-	keys []string
-}
-
-func filesTokenLayout(gom Gomega, pod corev1.PodSpec, namespace string, admitted bool) {
-	GinkgoHelper()
-	gom.Expect(pod.ServiceAccountName).To(Equal("runtime"))
-	var runtimeContainer *corev1.Container
-	for i := range pod.Containers {
-		if pod.Containers[i].Name == "praxis" {
-			runtimeContainer = &pod.Containers[i]
-		}
-	}
-	gom.Expect(runtimeContainer).NotTo(BeNil())
-	root := "/var/run/praxis/filter-chains/"
-	projectionRoot := "/var/run/praxis/service-account-tokens/"
-	path := func(chain, name string) string { return root + chain + "/files/" + namespace + "/" + name }
-	expected := map[string]filesTokenSource{
-		path("a", "settings"):    {kind: "configmap", name: "settings", keys: []string{"routes", "limits"}},
-		path("a", "credentials"): {kind: "secret", name: "credentials", keys: []string{"primary"}},
-		path("a", "signing"):     {kind: "secret", name: "signing", keys: []string{"key"}},
-		path("b", "templates"):   {kind: "configmap", name: "templates"},
-		path("b", "credentials"): {kind: "secret", name: "credentials", keys: []string{"secondary"}},
-		path("b", "settings"):    {kind: "configmap", name: "settings", keys: []string{"routes"}},
-		path("b", "signing"):     {kind: "secret", name: "signing", keys: []string{"key"}},
-	}
-	tokens := map[string]struct {
-		audience string
-		seconds  int64
-	}{
-		projectionRoot + "backend": {audience: "backend.example.test", seconds: 3600},
-		projectionRoot + "audit":   {audience: "audit.example.test", seconds: 1200},
-	}
-	volumes := map[string]corev1.Volume{}
-	for _, volume := range pod.Volumes {
-		gom.Expect(volumes).NotTo(HaveKey(volume.Name), "duplicate volume %s", volume.Name)
-		volumes[volume.Name] = volume
-	}
-	seen := map[string]int{}
-	usedVolumes := map[string]bool{}
-	for _, mount := range runtimeContainer.VolumeMounts {
-		isFile := strings.HasPrefix(mount.MountPath, root)
-		isToken := strings.HasPrefix(mount.MountPath, projectionRoot)
-		if !isFile && !isToken {
-			continue
-		}
-		seen[mount.MountPath]++
-		gom.Expect(usedVolumes).NotTo(HaveKey(mount.Name), "volume reused at %s", mount.MountPath)
-		usedVolumes[mount.Name] = true
-		gom.Expect(mount.ReadOnly).To(BeTrue(), mount.MountPath)
-		gom.Expect(mount.SubPath).To(BeEmpty(), mount.MountPath)
-		gom.Expect(mount.SubPathExpr).To(BeEmpty(), mount.MountPath)
-		volume, found := volumes[mount.Name]
-		gom.Expect(found).To(BeTrue(), mount.MountPath)
-		if isFile {
-			want, ok := expected[mount.MountPath]
-			gom.Expect(ok).To(BeTrue(), "unexpected file mount %s", mount.MountPath)
-			var items []corev1.KeyToPath
-			if want.kind == "secret" {
-				gom.Expect(volume.Secret).NotTo(BeNil(), mount.MountPath)
-				gom.Expect(volume.Secret.SecretName).To(Equal(want.name), mount.MountPath)
-				gom.Expect(volume.Secret.Optional == nil || !*volume.Secret.Optional).To(BeTrue(), mount.MountPath)
-				items = volume.Secret.Items
-			} else {
-				gom.Expect(volume.ConfigMap).NotTo(BeNil(), mount.MountPath)
-				gom.Expect(volume.ConfigMap.Name).To(Equal(want.name), mount.MountPath)
-				gom.Expect(volume.ConfigMap.Optional == nil || !*volume.ConfigMap.Optional).To(BeTrue(), mount.MountPath)
-				items = volume.ConfigMap.Items
-			}
-			if want.keys == nil {
-				gom.Expect(items).To(BeEmpty(), mount.MountPath)
-			} else {
-				keys := make([]corev1.KeyToPath, 0, len(want.keys))
-				for _, key := range want.keys {
-					keys = append(keys, corev1.KeyToPath{Key: key, Path: key})
-				}
-				gom.Expect(items).To(ConsistOf(keys), mount.MountPath)
-			}
-		} else {
-			want, ok := tokens[mount.MountPath]
-			gom.Expect(ok).To(BeTrue(), "unexpected token mount %s", mount.MountPath)
-			gom.Expect(volume.Projected).NotTo(BeNil(), mount.MountPath)
-			gom.Expect(volume.Projected.DefaultMode).NotTo(BeNil(), mount.MountPath)
-			gom.Expect(*volume.Projected.DefaultMode).To(Equal(int32(0644)), mount.MountPath)
-			gom.Expect(volume.Projected.Sources).To(HaveLen(1), mount.MountPath)
-			projection := volume.Projected.Sources[0].ServiceAccountToken
-			gom.Expect(projection).NotTo(BeNil(), mount.MountPath)
-			gom.Expect(projection.Audience).To(Equal(want.audience), mount.MountPath)
-			gom.Expect(projection.ExpirationSeconds).NotTo(BeNil(), mount.MountPath)
-			gom.Expect(*projection.ExpirationSeconds).To(Equal(want.seconds), mount.MountPath)
-			gom.Expect(projection.Path).To(Equal("token"), mount.MountPath)
-		}
-	}
-	gom.Expect(seen).To(HaveLen(9))
-	for name := range expected {
-		gom.Expect(seen[name]).To(Equal(1), name)
-	}
-	for name := range tokens {
-		gom.Expect(seen[name]).To(Equal(1), name)
-	}
-	if !admitted {
-		// The fixture has only the main config volume beyond these nine.
-		gom.Expect(pod.Volumes).To(HaveLen(10))
-		gom.Expect(runtimeContainer.VolumeMounts).To(HaveLen(10))
-	}
-}
-
-// Admission may add mounts; each controller-defined mount must still name the
-// same volume in the admitted Pod as it does in the Deployment template.
-func filesTokenPodMountNames(gom Gomega, template, pod corev1.PodSpec) {
-	GinkgoHelper()
-	mounts := func(spec corev1.PodSpec) map[string]string {
-		result := map[string]string{}
-		for _, container := range spec.Containers {
-			if container.Name != "praxis" {
-				continue
-			}
-			for _, mount := range container.VolumeMounts {
-				result[mount.MountPath] = mount.Name
-			}
-		}
-		return result
-	}
-	actual := mounts(pod)
-	for path, name := range mounts(template) {
-		gom.Expect(actual).To(HaveKeyWithValue(path, name), "Pod mount %s", path)
-	}
-}
-
-// Diagnostics deliberately omit object data and logs, which could contain Secret values.
-func filesTokensDiagnostics(ctx context.Context, namespace string) {
-	diagnosticCtx, cancel := context.WithTimeout(ctx, proxyRequestTimeout)
-	defer cancel()
-	proxies := &praxisv1alpha1.ProxyList{}
-	if err := k8sClient.List(diagnosticCtx, proxies, client.InNamespace(namespace)); err != nil {
-		GinkgoWriter.Printf("list proxies: %v\n", err)
-	} else {
-		for _, proxy := range proxies.Items {
-			GinkgoWriter.Printf("Proxy %s generation %d observed %d desired %s published %s\n", proxy.Name,
-				proxy.Generation, proxy.Status.ObservedGeneration, proxy.Status.DesiredRevision, proxy.Status.PublishedRevision)
-			for _, condition := range proxy.Status.Conditions {
-				GinkgoWriter.Printf("  condition %s=%s reason=%s generation=%d\n",
-					condition.Type, condition.Status, condition.Reason, condition.ObservedGeneration)
-			}
-		}
-	}
-	deployments := &appsv1.DeploymentList{}
-	if err := k8sClient.List(diagnosticCtx, deployments, client.InNamespace(namespace)); err == nil {
-		for _, deployment := range deployments.Items {
-			GinkgoWriter.Printf("Deployment %s generation %d observed %d updated %d ready %d\n", deployment.Name,
-				deployment.Generation, deployment.Status.ObservedGeneration,
-				deployment.Status.UpdatedReplicas, deployment.Status.ReadyReplicas)
-		}
-	}
-	pods := &corev1.PodList{}
-	if err := k8sClient.List(diagnosticCtx, pods, client.InNamespace(namespace)); err == nil {
-		for _, pod := range pods.Items {
-			GinkgoWriter.Printf("Pod %s phase %s\n", pod.Name, pod.Status.Phase)
-		}
-	}
-}
