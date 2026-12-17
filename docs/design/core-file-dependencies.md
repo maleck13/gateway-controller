@@ -374,8 +374,7 @@ spec:
 
 Kubernetes issues and rotates the token. Core supplies a read-only file and
 replaces the URI with its path; it never copies token contents into generated
-configuration, status, events or logs. The consuming filter must reread the
-file when Kubernetes rotates it.
+configuration, status, events or logs.
 
 A custom server CA can use an ordinary ConfigMap file reference alongside the
 token. Core needs no NeMo-specific mounting logic. Existing tokens stored in

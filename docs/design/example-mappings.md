@@ -307,10 +307,10 @@ ConfigMap. This example uses a token already supplied in a Secret.
 Projected service-account tokens are also in scope through the M2
 [Proxy-owned token extension](core-file-dependencies.md#proxy-owned-service-account-token-projections).
 Proxy identity selection, token declarations and workload mount publication
-are implemented. Account resolution, named token references for filters and
-Policies, withdrawal handling and runtime verification remain pending in the
-[M2 plan](../planning/core-file-references-m2-plan.md). The planned withdrawal
-behaviour uses normal rolling updates even when consumers still reference a
+are implemented, together with account resolution, inline/Policy token aliases,
+withdrawal handling and status. Real-Pod projection and lifecycle checks remain
+pending in the [M2 plan](../planning/core-file-references-m2-plan.md). Withdrawal
+uses normal rolling updates even when consumers still reference a
 removed declaration; removing a mount does not revoke credentials.
 
 ```yaml

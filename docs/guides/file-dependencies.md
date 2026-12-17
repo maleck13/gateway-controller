@@ -156,13 +156,11 @@ apply the edited manifest. Use
 
 ## ServiceAccount tokens
 
-Choose a filter or Policy Engine component that supports reading a token from a
-file and rereading it after rotation. You will need its documented token-file
-setting and a receiver that accepts Kubernetes-issued ServiceAccount tokens.
+Choose a filter or Policy Engine component that supports a token file. You will
+need its documented token-file setting and a receiver that accepts
+Kubernetes-issued ServiceAccount tokens.
 These steps configure the mounted file and its references; supply the
-consumer's authentication settings from its own documentation. Verify
-authentication and use of rotated tokens with your runtime and receiver before
-relying on this configuration.
+consumer's authentication settings from its own documentation.
 
 ### Select the account and declare the token
 
@@ -226,8 +224,7 @@ projection declaration. Core rewrites the URI to:
 ```
 
 The same declaration provides the same path across filter chains. The token is
-mounted read-only. Kubernetes rotates the file; the consumer must reread it to
-send the updated token.
+mounted read-only.
 
 ### Reference it from a Policy
 
@@ -406,8 +403,6 @@ Check that `spec.template.spec.serviceAccountName` is `praxis-caller`, that the
 projected token has the requested audience and lifetime, and that the container
 has a read-only mount at `/var/run/praxis/service-account-tokens/backend-auth`.
 Successful conditions and rollout confirm configuration and workload updates.
-Test authentication with your receiver separately, including use of the
-updated token after rotation.
 
 ## Reference rules
 
