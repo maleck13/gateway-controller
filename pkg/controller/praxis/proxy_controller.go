@@ -211,7 +211,11 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 	// Render-time unresolved references (a cross-namespace Policy declaring
 	// files, which needs an M2 copy) join the missing-object references the
 	// resolver finds, so both surface in one ResolvedRefs=false message.
-	blocking := append(r.resolveReferences(ctx, &proxy, rendered.Projections), rendered.UnresolvedRefs...)
+	unresolved, err := r.resolveReferences(ctx, &proxy, rendered.Projections)
+	if err != nil {
+		return ctrl.Result{}, "", err
+	}
+	blocking := append(unresolved, rendered.UnresolvedRefs...)
 	setProxyReferenceCondition(&proxy, blocking, rendered.MissingTokenProjections)
 	if len(blocking) > 0 {
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
@@ -249,11 +253,11 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 	// Service exists. Reject the change before the ConfigMap and
 	// Deployment are updated, and report it in status rather than
 	// failing after they are already published.
-	var existingSvc corev1.Service
-	if err := r.Get(ctx, client.ObjectKeyFromObject(&proxy), &existingSvc); err != nil && !apierrors.IsNotFound(err) {
-		return ctrl.Result{}, "", fmt.Errorf("get service: %w", err)
+	conflict, err := r.checkExistingService(ctx, &proxy)
+	if err != nil {
+		return ctrl.Result{}, "", err
 	}
-	if conflict := retainedFamilyConflict(&proxy, &existingSvc); conflict != nil {
+	if conflict != nil {
 		apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
 			Type:               praxisv1alpha1.ConditionTypeProgrammed,
 			Status:             metav1.ConditionFalse,
@@ -427,6 +431,21 @@ func publicationResult(missingTokens, pendingPrune bool) (ctrl.Result, reconcile
 	return ctrl.Result{}, outcomeSucceeded
 }
 
+func (r *ProxyReconciler) checkExistingService(ctx context.Context, proxy *praxisv1alpha1.Proxy) (error, error) {
+	var existingSvc corev1.Service
+	if err := r.Get(ctx, client.ObjectKeyFromObject(proxy), &existingSvc); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get service: %w", err)
+	}
+	if !metav1.IsControlledBy(&existingSvc, proxy) {
+		r.recorder().recordPublicationFailure(stageService)
+		return nil, fmt.Errorf("reconcile service: %w", ownershipConflict(&existingSvc, proxy, schema.GroupResource{Group: "", Resource: "services"}))
+	}
+	return retainedFamilyConflict(proxy, &existingSvc), nil
+}
+
 // ensureControlledBy guards a reconciliation callback against adopting or
 // overwriting objects this Proxy does not control. Objects that have not
 // been persisted yet (the create path of controllerutil.CreateOrUpdate,
@@ -441,6 +460,10 @@ func ensureControlledBy(obj client.Object, proxy *praxisv1alpha1.Proxy, resource
 	if metav1.IsControlledBy(obj, proxy) {
 		return nil
 	}
+	return ownershipConflict(obj, proxy, resource)
+}
+
+func ownershipConflict(obj client.Object, proxy *praxisv1alpha1.Proxy, resource schema.GroupResource) error {
 	ownerDesc := "none"
 	if ref := metav1.GetControllerOf(obj); ref != nil {
 		ownerDesc = fmt.Sprintf("%s %q (uid %s)", ref.Kind, ref.Name, ref.UID)

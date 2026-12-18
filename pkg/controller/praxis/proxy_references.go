@@ -48,13 +48,17 @@ func setProxyReferenceCondition(proxy *praxisv1alpha1.Proxy, blocking []string, 
 }
 
 // resolveReferences reports the spec references that do not resolve
-// against the cluster: the TLS certificate Secret each listener mounts
-// and the Secret keys projected as environment variables. Policy
-// references are resolved while rendering the configuration, because
-// their documents are part of the rendered config. An empty return
-// means every reference resolves — trivially so for inline-only
-// proxies, which reference nothing.
-func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1alpha1.Proxy, projections []sourceProjection) []string {
+// against the cluster: missing objects (NotFound) and missing required
+// keys are returned in the unresolved slice so the caller can report
+// ResolvedRefs=False and poll for them. Unexpected read errors (such as
+// Forbidden or API server failures) fail fast and are returned as an
+// error so the caller retries with backoff rather than issuing more
+// calls against a failing or throttled API server. Policy references are
+// resolved while rendering the configuration, because their documents are
+// part of the rendered config. An empty slice and nil error mean every
+// reference resolves — trivially so for inline-only proxies, which
+// reference nothing.
+func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1alpha1.Proxy, projections []sourceProjection) ([]string, error) {
 	var unresolved []string
 	for i := range proxy.Spec.Listeners {
 		listener := &proxy.Spec.Listeners[i]
@@ -68,7 +72,7 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 		case apierrors.IsNotFound(err):
 			unresolved = append(unresolved, fmt.Sprintf("listener %q: TLS certificate secret %q not found", listener.Name, name))
 		case err != nil:
-			unresolved = append(unresolved, fmt.Sprintf("listener %q: get TLS certificate secret %q: %v", listener.Name, name, err))
+			return nil, fmt.Errorf("listener %q: get TLS certificate secret %q: %w", listener.Name, name, err)
 		default:
 			for _, key := range []string{tlsCertificateKey, tlsPrivateKeyKey} {
 				if _, ok := secret.Data[key]; !ok {
@@ -84,7 +88,7 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 		case apierrors.IsNotFound(err):
 			unresolved = append(unresolved, fmt.Sprintf("secretEnv %q: secret %q not found", env.Name, env.SecretRef.Name))
 		case err != nil:
-			unresolved = append(unresolved, fmt.Sprintf("secretEnv %q: get secret %q: %v", env.Name, env.SecretRef.Name, err))
+			return nil, fmt.Errorf("secretEnv %q: get secret %q: %w", env.Name, env.SecretRef.Name, err)
 		default:
 			if _, ok := secret.Data[env.SecretRef.Key]; !ok {
 				unresolved = append(unresolved, fmt.Sprintf("secretEnv %q: secret %q lacks key %q", env.Name, env.SecretRef.Name, env.SecretRef.Key))
@@ -110,7 +114,7 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 			case apierrors.IsNotFound(err):
 				unresolved = append(unresolved, fmt.Sprintf("filter chain %q: file secret %q not found", proj.Chain, proj.Source))
 			case err != nil:
-				unresolved = append(unresolved, fmt.Sprintf("filter chain %q: get file secret %q: %v", proj.Chain, proj.Source, err))
+				return nil, fmt.Errorf("filter chain %q: get file secret %q: %w", proj.Chain, proj.Source, err)
 			default:
 				for _, key := range proj.RequiredKeys {
 					if _, ok := secret.Data[key]; !ok {
@@ -125,7 +129,7 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 			case apierrors.IsNotFound(err):
 				unresolved = append(unresolved, fmt.Sprintf("filter chain %q: file configmap %q not found", proj.Chain, proj.Source))
 			case err != nil:
-				unresolved = append(unresolved, fmt.Sprintf("filter chain %q: get file configmap %q: %v", proj.Chain, proj.Source, err))
+				return nil, fmt.Errorf("filter chain %q: get file configmap %q: %w", proj.Chain, proj.Source, err)
 			default:
 				for _, key := range proj.RequiredKeys {
 					_, inData := cm.Data[key]
@@ -153,9 +157,9 @@ func (r *ProxyReconciler) resolveReferences(ctx context.Context, proxy *praxisv1
 		case apierrors.IsNotFound(err):
 			unresolved = append(unresolved, fmt.Sprintf("serviceAccount %q not found", proxy.Spec.ServiceAccountName))
 		case err != nil:
-			unresolved = append(unresolved, fmt.Sprintf("get serviceAccount %q: %v", proxy.Spec.ServiceAccountName, err))
+			return nil, fmt.Errorf("get serviceAccount %q: %w", proxy.Spec.ServiceAccountName, err)
 		}
 	}
 
-	return unresolved
+	return unresolved, nil
 }

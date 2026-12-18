@@ -619,3 +619,84 @@ func storedNodePort(t *testing.T, cl client.Client, proxy *praxisv1alpha1.Proxy)
 	t.Fatalf("service ports %+v have no port %q", svc.Spec.Ports, "http")
 	return 0
 }
+
+func TestReconcileProxy_ForeignServiceWithConflictingFamilies(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		owners []metav1.OwnerReference
+	}{
+		{name: "unowned service"},
+		{name: "foreign-controller-owned service", owners: []metav1.OwnerReference{foreignControllerRef()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			scheme := proxyTestScheme(t)
+			rec := newTestMetrics()
+
+			proxy := guardTestProxy()
+			svc := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "gw",
+					Namespace:       "default",
+					OwnerReferences: tc.owners,
+				},
+				Spec: corev1.ServiceSpec{IPFamilies: []corev1.IPFamily{corev1.IPv6Protocol}},
+			}
+
+			cl := proxyTestClientBuilder(scheme).
+				WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+				WithObjects(proxy, svc).Build()
+			r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme, metrics: rec}
+			key := client.ObjectKeyFromObject(proxy)
+
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			if err == nil || !apierrors.IsConflict(err) || !strings.Contains(err.Error(), "refusing to adopt or overwrite") {
+				t.Fatalf("reconcile error = %v, want Conflict containing %q", err, "refusing to adopt or overwrite")
+			}
+
+			got := &praxisv1alpha1.Proxy{}
+			if err := cl.Get(ctx, key, got); err != nil {
+				t.Fatalf("get proxy: %v", err)
+			}
+			if cond := apimeta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed); cond != nil && cond.Reason == reasonServiceFamilyConflict {
+				t.Errorf("Programmed condition = %+v, must not report %s on foreign service", cond, reasonServiceFamilyConflict)
+			}
+
+			gotSvc := &corev1.Service{}
+			if err := cl.Get(ctx, key, gotSvc); err != nil {
+				t.Fatalf("get service: %v", err)
+			}
+			if !reflect.DeepEqual(gotSvc.Spec.IPFamilies, []corev1.IPFamily{corev1.IPv6Protocol}) {
+				t.Errorf("foreign service IPFamilies = %v, want untouched [IPv6]", gotSvc.Spec.IPFamilies)
+			}
+			if !reflect.DeepEqual(gotSvc.OwnerReferences, tc.owners) {
+				t.Errorf("foreign service OwnerReferences = %+v, want untouched %+v", gotSvc.OwnerReferences, tc.owners)
+			}
+
+			if deployErr := cl.Get(ctx, key, &appsv1.Deployment{}); !apierrors.IsNotFound(deployErr) {
+				t.Errorf("deployment must not be created on foreign service conflict, got %v", deployErr)
+			}
+			var configMaps corev1.ConfigMapList
+			if err := cl.List(ctx, &configMaps, client.InNamespace("default")); err != nil {
+				t.Fatal(err)
+			}
+			if len(configMaps.Items) != 0 {
+				t.Errorf("configmaps must not be created on foreign service conflict, got %+v", configMaps.Items)
+			}
+
+			if gotCount := metricsOutcomeCount(t, rec, controllerProxy, outcomeError); gotCount != 1 {
+				t.Errorf("%s outcomes = %v, want 1", outcomeError, gotCount)
+			}
+			if gotCount := metricsOutcomeCount(t, rec, controllerProxy, outcomeServiceFamilyConflict); gotCount != 0 {
+				t.Errorf("%s outcomes = %v, want 0", outcomeServiceFamilyConflict, gotCount)
+			}
+			if gotCount := metricsPublicationFailures(t, rec, stageService); gotCount != 1 {
+				t.Errorf("%s publication failures = %v, want 1", stageService, gotCount)
+			}
+		})
+	}
+}

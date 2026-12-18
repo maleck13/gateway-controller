@@ -2,6 +2,7 @@ package praxis
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"regexp"
 	"strings"
@@ -723,6 +724,7 @@ func TestReconcileProxy_PublishedRevisionRecordsCompletedWrites(t *testing.T) {
 	for _, tc := range []struct {
 		name                     string
 		unowned                  client.Object
+		interceptCreate          func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error
 		wantErrSub               string
 		deploymentWriteCompletes bool
 	}{
@@ -732,8 +734,13 @@ func TestReconcileProxy_PublishedRevisionRecordsCompletedWrites(t *testing.T) {
 			wantErrSub: "reconcile deployment:",
 		},
 		{
-			name:                     "service write fails",
-			unowned:                  unownedService(),
+			name: "service write fails",
+			interceptCreate: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*corev1.Service); ok {
+					return errors.New("injected service write failure")
+				}
+				return c.Create(ctx, obj, opts...)
+			},
 			wantErrSub:               "reconcile service:",
 			deploymentWriteCompletes: true,
 		},
@@ -749,9 +756,16 @@ func TestReconcileProxy_PublishedRevisionRecordsCompletedWrites(t *testing.T) {
 			proxy := guardTestProxy()
 			proxy.Status.PublishedRevision = "published-earlier"
 
-			cl := proxyTestClientBuilder(scheme).
+			builder := proxyTestClientBuilder(scheme).
 				WithStatusSubresource(&praxisv1alpha1.Proxy{}).
-				WithObjects(proxy, tc.unowned).Build()
+				WithObjects(proxy)
+			if tc.unowned != nil {
+				builder = builder.WithObjects(tc.unowned)
+			}
+			if tc.interceptCreate != nil {
+				builder = builder.WithInterceptorFuncs(interceptor.Funcs{Create: tc.interceptCreate})
+			}
+			cl := builder.Build()
 			r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 			key := client.ObjectKeyFromObject(proxy)
 
@@ -856,6 +870,76 @@ func TestReconcileProxy_UnresolvedReferences(t *testing.T) {
 	programmed := apimeta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed)
 	if programmed == nil || programmed.Status != metav1.ConditionTrue {
 		t.Errorf("Programmed condition = %+v, want True after the secret appears", programmed)
+	}
+}
+
+// TestReconcileProxy_ReferenceReadErrorRetries verifies non-NotFound
+// errors reading referenced objects return an error for workqueue backoff
+// rather than being reported as ResolvedRefs=False/UnresolvedRefs.
+func TestReconcileProxy_ReferenceReadErrorRetries(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	rec := newTestMetrics()
+
+	proxy := guardTestProxy()
+	proxy.Spec.Listeners[0].TLS = &praxisv1alpha1.ListenerTLS{
+		CertificateRef: praxisv1alpha1.LocalReference{Name: "gw-cert"},
+	}
+
+	base := proxyTestClientBuilder(scheme).
+		WithStatusSubresource(&praxisv1alpha1.Proxy{}).
+		WithObjects(proxy).Build()
+	reader := interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Secret); ok {
+				return apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, key.Name, errors.New("denied"))
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	r := &ProxyReconciler{Client: base, APIReader: reader, Scheme: scheme, metrics: rec}
+	key := client.ObjectKeyFromObject(proxy)
+
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	if err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("reconcile error = %v, want Forbidden", err)
+	}
+	if res.RequeueAfter != 0 {
+		t.Errorf("RequeueAfter = %v, want 0", res.RequeueAfter)
+	}
+
+	got := &praxisv1alpha1.Proxy{}
+	if err := base.Get(ctx, key, got); err != nil {
+		t.Fatalf("get proxy: %v", err)
+	}
+	if resolved := apimeta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeResolvedRefs); resolved != nil {
+		t.Errorf("ResolvedRefs condition = %+v, want nil (must not be set to False/UnresolvedRefs)", resolved)
+	}
+	for _, obj := range []client.Object{
+		&appsv1.Deployment{},
+		&corev1.Service{},
+	} {
+		if err := base.Get(ctx, key, obj); !apierrors.IsNotFound(err) {
+			t.Errorf("%T must not be published on reference read error, got %v", obj, err)
+		}
+	}
+	var configMaps corev1.ConfigMapList
+	if err := base.List(ctx, &configMaps, client.InNamespace(proxy.Namespace)); err != nil {
+		t.Fatalf("list configmaps: %v", err)
+	}
+	if len(configMaps.Items) != 0 {
+		t.Errorf("ConfigMap must not be published on reference read error, got %+v", configMaps.Items)
+	}
+	if gotCount := metricsOutcomeCount(t, rec, controllerProxy, outcomeError); gotCount != 1 {
+		t.Errorf("%s outcomes = %v, want 1", outcomeError, gotCount)
+	}
+	if gotCount := metricsOutcomeCount(t, rec, controllerProxy, outcomeUnresolvedRefs); gotCount != 0 {
+		t.Errorf("%s outcomes = %v, want 0", outcomeUnresolvedRefs, gotCount)
+	}
+	if gotGauge := metricsUnresolvedGauge(t, rec); gotGauge != 0 {
+		t.Errorf("unresolved gauge = %v, want 0", gotGauge)
 	}
 }
 
@@ -1106,7 +1190,10 @@ func TestResolveReferences(t *testing.T) {
 				WithObjects(tc.objects...).Build()
 			r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 
-			got := r.resolveReferences(ctx, tc.proxy, tc.projections)
+			got, err := r.resolveReferences(ctx, tc.proxy, tc.projections)
+			if err != nil {
+				t.Fatalf("resolveReferences() unexpected error: %v", err)
+			}
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("resolveReferences() = %q, want %q", got, tc.want)
 			}

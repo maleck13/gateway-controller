@@ -33,16 +33,55 @@ func saProxy(namespace, name, serviceAccountName string) *praxisv1alpha1.Proxy {
 	return proxy
 }
 
+type saFailureCase struct {
+	name          string
+	err           error
+	want          string
+	wantErr       bool
+	wantForbidden bool
+}
+
+func assertSAFailureOutcome(t *testing.T, tc saFailureCase, result ctrl.Result, err error, originalProxy, blocked *praxisv1alpha1.Proxy, nextGen int64) {
+	t.Helper()
+	condition := apimeta.FindStatusCondition(blocked.Status.Conditions, praxisv1alpha1.ConditionTypeResolvedRefs)
+	if tc.wantErr {
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("reconcile error = %v, want error containing %q", err, tc.want)
+		}
+		if tc.wantForbidden && !apierrors.IsForbidden(err) {
+			t.Fatalf("reconcile error = %v, want Forbidden", err)
+		}
+		if result.RequeueAfter != 0 {
+			t.Fatalf("RequeueAfter = %v, want 0 on error", result.RequeueAfter)
+		}
+		if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != reasonResolvedRefs || condition.ObservedGeneration != originalProxy.Generation {
+			t.Fatalf("ResolvedRefs overwritten on read error: %+v", condition)
+		}
+		if blocked.Status.PublishedRevision != originalProxy.Status.PublishedRevision {
+			t.Fatalf("PublishedRevision changed on read error: %+v", blocked.Status)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RequeueAfter != unresolvedRefRequeueInterval {
+		t.Fatalf("retry = %v", result.RequeueAfter)
+	}
+	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "UnresolvedRefs" || condition.ObservedGeneration != nextGen || !strings.Contains(condition.Message, tc.want) {
+		t.Fatalf("unexpected condition: %+v", condition)
+	}
+	if blocked.Status.ObservedGeneration != nextGen || blocked.Status.PublishedRevision != originalProxy.Status.PublishedRevision {
+		t.Fatalf("status changed incorrectly: %+v", blocked.Status)
+	}
+}
+
 func TestReconcileProxy_ServiceAccountFailurePreservesPublication(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name string
-		err  error
-		want string
-	}{
-		{"not found", apierrors.NewNotFound(schema.GroupResource{Resource: "serviceaccounts"}, "caller"), "not found"},
-		{"forbidden", apierrors.NewForbidden(schema.GroupResource{Resource: "serviceaccounts"}, "caller", errors.New("denied")), "forbidden"},
-		{"transient", errors.New("temporary read failure " + strings.Repeat("x", maxConditionMessageLen)), "temporary read failure"},
+	for _, tc := range []saFailureCase{
+		{"not found", apierrors.NewNotFound(schema.GroupResource{Resource: "serviceaccounts"}, "caller"), "not found", false, false},
+		{"forbidden", apierrors.NewForbidden(schema.GroupResource{Resource: "serviceaccounts"}, "caller", errors.New("denied")), "forbidden", true, true},
+		{"transient", errors.New("temporary read failure"), "temporary read failure", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -100,22 +139,14 @@ func TestReconcileProxy_ServiceAccountFailurePreservesPublication(t *testing.T) 
 				t.Fatal(err)
 			}
 			fault = tc.err
-			if got := reconcile().RequeueAfter; got != unresolvedRefRequeueInterval {
-				t.Fatalf("retry = %v", got)
-			}
+			result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 			var blocked praxisv1alpha1.Proxy
 			var deployment appsv1.Deployment
 			var maps corev1.ConfigMapList
 			if err := base.Get(ctx, key, &blocked); err != nil {
 				t.Fatal(err)
 			}
-			condition := apimeta.FindStatusCondition(blocked.Status.Conditions, praxisv1alpha1.ConditionTypeResolvedRefs)
-			if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "UnresolvedRefs" || condition.ObservedGeneration != proxy.Generation || !strings.Contains(condition.Message, tc.want) || len(condition.Message) > maxConditionMessageLen {
-				t.Fatalf("unexpected condition: %+v", condition)
-			}
-			if blocked.Status.ObservedGeneration != proxy.Generation || blocked.Status.PublishedRevision != originalProxy.Status.PublishedRevision {
-				t.Fatalf("status changed incorrectly: %+v", blocked.Status)
-			}
+			assertSAFailureOutcome(t, tc, result, err, &originalProxy, &blocked, proxy.Generation)
 			if err := base.Get(ctx, key, &deployment); err != nil {
 				t.Fatal(err)
 			}
@@ -130,7 +161,7 @@ func TestReconcileProxy_ServiceAccountFailurePreservesPublication(t *testing.T) 
 			if err := base.Get(ctx, key, &blocked); err != nil {
 				t.Fatal(err)
 			}
-			condition = apimeta.FindStatusCondition(blocked.Status.Conditions, praxisv1alpha1.ConditionTypeResolvedRefs)
+			condition := apimeta.FindStatusCondition(blocked.Status.Conditions, praxisv1alpha1.ConditionTypeResolvedRefs)
 			if condition == nil || condition.Status != metav1.ConditionTrue || blocked.Status.PublishedRevision == originalProxy.Status.PublishedRevision {
 				t.Fatalf("did not recover: %+v", blocked.Status)
 			}
@@ -270,12 +301,14 @@ func TestResolveReferences_ServiceAccount(t *testing.T) {
 	scheme := proxyTestScheme(t)
 
 	tests := []struct {
-		name         string
-		saName       string // empty = no SA in spec
-		objects      []client.Object
-		readerFuncs  interceptor.Funcs
-		wantLen      int
-		wantContains string // substring expected in first message, if any
+		name          string
+		saName        string // empty = no SA in spec
+		objects       []client.Object
+		readerFuncs   interceptor.Funcs
+		wantLen       int
+		wantContains  string // substring expected in first message or error, if any
+		wantErr       bool
+		wantForbidden bool
 	}{
 		{
 			name:         "missing SA reports not found",
@@ -284,7 +317,7 @@ func TestResolveReferences_ServiceAccount(t *testing.T) {
 			wantContains: "not found",
 		},
 		{
-			name:   "SA get error is included in the unresolved message",
+			name:   "SA get error returns error",
 			saName: "forbidden-sa",
 			readerFuncs: interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -294,8 +327,9 @@ func TestResolveReferences_ServiceAccount(t *testing.T) {
 					return c.Get(ctx, key, obj, opts...)
 				},
 			},
-			wantLen:      1,
-			wantContains: "forbidden-sa",
+			wantContains:  "forbidden-sa",
+			wantErr:       true,
+			wantForbidden: true,
 		},
 		{
 			name:    "existing SA resolves",
@@ -329,7 +363,25 @@ func TestResolveReferences_ServiceAccount(t *testing.T) {
 			reader := interceptor.NewClient(base, tt.readerFuncs)
 			r := &ProxyReconciler{Client: base, APIReader: reader, Scheme: scheme}
 
-			got := r.resolveReferences(context.Background(), proxy, nil)
+			got, err := r.resolveReferences(context.Background(), proxy, nil)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("resolveReferences() error = nil, want error")
+				}
+				if tt.wantForbidden && !apierrors.IsForbidden(err) {
+					t.Errorf("resolveReferences() error = %v, want Forbidden", err)
+				}
+				if tt.wantContains != "" && !strings.Contains(err.Error(), tt.wantContains) {
+					t.Errorf("resolveReferences() error = %q, want to contain %q", err.Error(), tt.wantContains)
+				}
+				if got != nil {
+					t.Errorf("resolveReferences() unresolved = %v, want nil on error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveReferences() unexpected error: %v", err)
+			}
 			if len(got) != tt.wantLen {
 				t.Fatalf("resolveReferences() len = %d, want %d: %v", len(got), tt.wantLen, got)
 			}
