@@ -141,7 +141,7 @@ func (r *ProxyReconciler) reconcileDeployment(ctx context.Context, proxy *praxis
 			Namespace: proxy.Namespace,
 		},
 	}
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, desired, func() error {
+	_, err := controllerutil.CreateOrUpdate(ctx, uncachedGetClient{Client: r.Client, reader: r.APIReader}, desired, func() error {
 		if err := ensureControlledBy(desired, proxy, schema.GroupResource{Group: "apps", Resource: "deployments"}); err != nil {
 			return err
 		}
@@ -247,7 +247,7 @@ func (r *ProxyReconciler) pruneOrphanConfigMaps(ctx context.Context, proxy *prax
 	}
 
 	var deploy appsv1.Deployment
-	if err := r.Get(ctx, client.ObjectKeyFromObject(proxy), &deploy); err != nil {
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(proxy), &deploy); err != nil {
 		if apierrors.IsNotFound(err) {
 			// Nothing has been rolled out yet; nothing can be pruned yet
 			// either.
@@ -538,7 +538,7 @@ func buildEnvVars(proxy *praxisv1alpha1.Proxy) []corev1.EnvVar {
 
 func (r *ProxyReconciler) updateReadyStatus(ctx context.Context, proxy *praxisv1alpha1.Proxy) error {
 	var deploy appsv1.Deployment
-	if err := r.Get(ctx, client.ObjectKeyFromObject(proxy), &deploy); err != nil {
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(proxy), &deploy); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return fmt.Errorf("get deployment: %w", err)
 		}

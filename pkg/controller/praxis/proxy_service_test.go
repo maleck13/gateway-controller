@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -183,10 +184,11 @@ func TestRetainedFamilyConflict(t *testing.T) {
 
 	bind := func(addr string) *string { return &addr }
 	tests := []struct {
-		name        string
-		families    []corev1.IPFamily
-		binds       []*string
-		wantMessage []string
+		name           string
+		families       []corev1.IPFamily
+		binds          []*string
+		wantMessage    []string
+		notWantMessage []string
 	}{
 		{
 			name:     "no retained families constrains nothing",
@@ -260,6 +262,13 @@ func TestRetainedFamilyConflict(t *testing.T) {
 			binds:       []*string{bind("0.0.0.0"), bind("fd00::1")},
 			wantMessage: []string{`listener "l1"`, "fd00::1", "requires IPv6"},
 		},
+		{
+			name:           "a reversed dual-stack Service explains the primary family mismatch",
+			families:       []corev1.IPFamily{corev1.IPv6Protocol, corev1.IPv4Protocol},
+			binds:          []*string{bind("0.0.0.0"), bind("fd00::1")},
+			wantMessage:    []string{"primary IP family is IPv6", "IPv4 first"},
+			notWantMessage: []string{"while no listener binds them"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -290,6 +299,11 @@ func TestRetainedFamilyConflict(t *testing.T) {
 			for _, want := range tt.wantMessage {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("conflict %q does not contain %q", err.Error(), want)
+				}
+			}
+			for _, unwanted := range tt.notWantMessage {
+				if strings.Contains(err.Error(), unwanted) {
+					t.Errorf("conflict %q must not contain %q", err.Error(), unwanted)
 				}
 			}
 		})
@@ -662,8 +676,13 @@ func TestReconcileProxy_ForeignServiceWithConflictingFamilies(t *testing.T) {
 			if err := cl.Get(ctx, key, got); err != nil {
 				t.Fatalf("get proxy: %v", err)
 			}
-			if cond := apimeta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed); cond != nil && cond.Reason == reasonServiceFamilyConflict {
-				t.Errorf("Programmed condition = %+v, must not report %s on foreign service", cond, reasonServiceFamilyConflict)
+			cond := apimeta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeProgrammed)
+			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "ServicePublicationFailed" || cond.ObservedGeneration != proxy.Generation {
+				t.Errorf("Programmed condition = %+v, want False/ServicePublicationFailed at generation %d", cond, proxy.Generation)
+			}
+			readyCond := apimeta.FindStatusCondition(got.Status.Conditions, praxisv1alpha1.ConditionTypeReady)
+			if readyCond == nil || !strings.Contains(readyCond.Message, "ServicePublicationFailed") {
+				t.Errorf("Ready condition = %+v, want message mentioning ServicePublicationFailed", readyCond)
 			}
 
 			gotSvc := &corev1.Service{}
@@ -696,6 +715,20 @@ func TestReconcileProxy_ForeignServiceWithConflictingFamilies(t *testing.T) {
 			}
 			if gotCount := metricsPublicationFailures(t, rec, stageService); gotCount != 1 {
 				t.Errorf("%s publication failures = %v, want 1", stageService, gotCount)
+			}
+			if gotCount := testutil.ToFloat64(rec.publicationFailedProxies); gotCount != 1 {
+				t.Errorf("publicationFailedProxies = %v, want 1", gotCount)
+			}
+
+			// Deleting the foreign Service lets publication recover and clears the failed-proxy gauge.
+			if err := cl.Delete(ctx, gotSvc); err != nil {
+				t.Fatalf("delete foreign service: %v", err)
+			}
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+				t.Fatalf("reconcile after foreign service removal: %v", err)
+			}
+			if gotCount := testutil.ToFloat64(rec.publicationFailedProxies); gotCount != 0 {
+				t.Errorf("publicationFailedProxies after recovery = %v, want 0", gotCount)
 			}
 		})
 	}

@@ -6,7 +6,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// uncachedGetClient keeps CreateOrUpdate's GET off metadata-only informers,
+// uncachedGetClient keeps CreateOrUpdate's GET off metadata-only or
+// label-scoped informers (such as ConfigMap, Deployment, and Service),
 // including in managers that omit ClientOptions. Writes use the supplied client.
 type uncachedGetClient struct {
 	client.Client

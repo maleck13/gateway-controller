@@ -23,7 +23,7 @@ func (r *ProxyReconciler) reconcileService(ctx context.Context, proxy *praxisv1a
 			Namespace: proxy.Namespace,
 		},
 	}
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, desired, func() error {
+	_, err := controllerutil.CreateOrUpdate(ctx, uncachedGetClient{Client: r.Client, reader: r.APIReader}, desired, func() error {
 		if err := ensureControlledBy(desired, proxy, schema.GroupResource{Group: "", Resource: "services"}); err != nil {
 			return err
 		}
@@ -157,10 +157,14 @@ func retainedFamilyConflict(proxy *praxisv1alpha1.Proxy, svc *corev1.Service) er
 	}
 	if len(conflicts) == 0 {
 		// Every dropped or added family has a listener that no longer
-		// accepts it or now requires it, except a spec whose listeners
-		// were removed entirely; name the difference anyway so the
-		// condition always explains the conflict.
-		conflicts = append(conflicts, fmt.Sprintf("the spec requests %s while no listener binds them", familyList(desired)))
+		// accepts it or now requires it, except when the family set is
+		// identical in a different order (primary family mismatch) or a
+		// spec's listeners were removed entirely.
+		if len(dropped) == 0 && len(added) == 0 && len(desired) > 0 {
+			conflicts = append(conflicts, fmt.Sprintf("the Service primary IP family is %s, while the proxy requests %s first", svc.Spec.IPFamilies[0], desired[0]))
+		} else {
+			conflicts = append(conflicts, fmt.Sprintf("the spec requests %s while no listener binds them", familyList(desired)))
+		}
 	}
 	return fmt.Errorf("the Service %s/%s retains %s, but the proxy requests %s (%s); Service IP families are immutable, so revert the bindAddress or delete the Service to reallocate",
 		svc.Namespace, svc.Name, familyList(svc.Spec.IPFamilies), familyList(desired), strings.Join(conflicts, "; "))

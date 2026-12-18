@@ -62,10 +62,11 @@ type ProxyReconciler struct {
 	client.Client
 
 	// APIReader reads straight from the API server, bypassing the manager
-	// cache. Referenced Secrets, ConfigMaps and ServiceAccounts are read
-	// through it so lookups do not start typed informers or depend on cache
-	// scoping. This also works in downstream managers that do not use the
-	// ClientOptions supplied by this package.
+	// cache. Referenced Secrets, ConfigMaps, ServiceAccounts, Deployments,
+	// and Services are read through it so lookups do not start typed
+	// informers or depend on label-scoped caches. This also works in
+	// downstream managers that do not use the ClientOptions supplied by
+	// this package.
 	APIReader client.Reader
 
 	Scheme *runtime.Scheme
@@ -160,7 +161,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 	// reach: an IPv6 wildcard needs IPv6 in the pod netns, which an
 	// IPv4-primary network cannot promise. An absent signal (no
 	// default/kubernetes Service) keeps the family-agnostic behavior.
-	primary, err := clusterPrimaryIPFamily(ctx, r.Client)
+	primary, err := clusterPrimaryIPFamily(ctx, r.APIReader)
 	if err != nil {
 		return ctrl.Result{}, "", fmt.Errorf("read cluster primary IP family: %w", err)
 	}
@@ -247,13 +248,32 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		return ctrl.Result{}, outcome, patchErr
 	}
 
+	// Earlier writes may have succeeded. Report the failed stage without
+	// exposing API error details or advancing the last published revision.
+	publicationFailed := func(stage publicationStage, reason string, cause error) error {
+		publication = publicationWriteFailed
+		r.recorder().recordPublicationFailure(stage)
+		apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
+			Type:               praxisv1alpha1.ConditionTypeProgrammed,
+			Status:             metav1.ConditionFalse,
+			Reason:             reason,
+			Message:            fmt.Sprintf("Publication failed at stage %s. The controller will retry.", stage),
+			ObservedGeneration: proxy.Generation,
+		})
+		if err := r.Status().Patch(ctx, &proxy, patch); err != nil {
+			return errors.Join(cause, fmt.Errorf("patch publication failure: %w", err))
+		}
+		observation.blockedCondition = praxisv1alpha1.ConditionTypeProgrammed
+		return cause
+	}
+
 	// A Service's allocated families are immutable, so a bind change
 	// that would change them — dropping a family the Service retains
 	// or adding one it lacks — can never be published while that
 	// Service exists. Reject the change before the ConfigMap and
 	// Deployment are updated, and report it in status rather than
 	// failing after they are already published.
-	conflict, err := r.checkExistingService(ctx, &proxy)
+	conflict, err := r.checkExistingService(ctx, &proxy, publicationFailed)
 	if err != nil {
 		return ctrl.Result{}, "", err
 	}
@@ -285,25 +305,6 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 		return ctrl.Result{}, "", err
 	}
 	cmName := configMapName(&proxy, layoutKey)
-
-	// Earlier writes may have succeeded. Report the failed stage without
-	// exposing API error details or advancing the last published revision.
-	publicationFailed := func(stage publicationStage, reason string, cause error) error {
-		publication = publicationWriteFailed
-		r.recorder().recordPublicationFailure(stage)
-		apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
-			Type:               praxisv1alpha1.ConditionTypeProgrammed,
-			Status:             metav1.ConditionFalse,
-			Reason:             reason,
-			Message:            fmt.Sprintf("Publication failed at stage %s. The controller will retry.", stage),
-			ObservedGeneration: proxy.Generation,
-		})
-		if err := r.Status().Patch(ctx, &proxy, patch); err != nil {
-			return errors.Join(cause, fmt.Errorf("patch publication failure: %w", err))
-		}
-		observation.blockedCondition = praxisv1alpha1.ConditionTypeProgrammed
-		return cause
-	}
 
 	if err := r.reconcileConfigMap(ctx, &proxy, configData, cmName); err != nil {
 		return ctrl.Result{}, "", publicationFailed(stageConfigMap, reasonConfigMapPublicationFailed, fmt.Errorf("reconcile configmap: %w", err))
@@ -431,17 +432,16 @@ func publicationResult(missingTokens, pendingPrune bool) (ctrl.Result, reconcile
 	return ctrl.Result{}, outcomeSucceeded
 }
 
-func (r *ProxyReconciler) checkExistingService(ctx context.Context, proxy *praxisv1alpha1.Proxy) (error, error) {
+func (r *ProxyReconciler) checkExistingService(ctx context.Context, proxy *praxisv1alpha1.Proxy, fail func(publicationStage, string, error) error) (error, error) {
 	var existingSvc corev1.Service
-	if err := r.Get(ctx, client.ObjectKeyFromObject(proxy), &existingSvc); err != nil {
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(proxy), &existingSvc); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("get service: %w", err)
 	}
 	if !metav1.IsControlledBy(&existingSvc, proxy) {
-		r.recorder().recordPublicationFailure(stageService)
-		return nil, fmt.Errorf("reconcile service: %w", ownershipConflict(&existingSvc, proxy, schema.GroupResource{Group: "", Resource: "services"}))
+		return nil, fail(stageService, reasonServicePublicationFailed, fmt.Errorf("reconcile service: %w", ownershipConflict(&existingSvc, proxy, schema.GroupResource{Group: "", Resource: "services"})))
 	}
 	return retainedFamilyConflict(proxy, &existingSvc), nil
 }
