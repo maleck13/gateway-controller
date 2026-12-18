@@ -404,7 +404,6 @@ func filesTokenConfig(gom Gomega, document, namespace string, expectedLayout fil
 		} `json:"filter_chains"`
 	}
 	gom.Expect(yaml.Unmarshal([]byte(document), &config)).To(Succeed())
-	gom.Expect(config.FilterChains).To(HaveLen(2))
 	dirA := "/var/run/praxis/filter-chains/a/files/" + namespace + "/"
 	dirB := "/var/run/praxis/filter-chains/b/files/" + namespace + "/"
 	backend := "/var/run/praxis/service-account-tokens/backend/token"
@@ -417,6 +416,11 @@ func filesTokenConfig(gom Gomega, document, namespace string, expectedLayout fil
 	}
 	chains := map[string]int{}
 	for _, chain := range config.FilterChains {
+		// IPv6-primary clusters need a dedicated readiness chain because this
+		// fixture's listeners bind IPv4. Its health response has no file references.
+		if chain.Name == "readiness" {
+			continue
+		}
 		chains[chain.Name]++
 		gom.Expect(chain.Filters).To(HaveLen(2), chain.Name)
 		gom.Expect(chain.Filters[0].Name).To(Equal("first"), chain.Name)
