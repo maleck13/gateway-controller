@@ -5,13 +5,29 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"time"
 
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
+)
+
+const (
+	reasonValidationError            = "ValidationError"
+	reasonValid                      = "Valid"
+	reasonInvalidDocument            = "InvalidDocument"
+	reasonConfigRenderError          = "ConfigRenderError"
+	reasonConfigMapSizeLimitExceeded = "ConfigMapSizeLimitExceeded"
+	reasonServiceFamilyConflict      = "ServiceFamilyConflict"
+	reasonConfigPublished            = "ConfigPublished"
+	reasonUnresolvedRefs             = "UnresolvedRefs"
+	reasonResolvedRefs               = "ResolvedRefs"
+	reasonRendered                   = "Rendered"
+	reasonNotRendered                = "NotRendered"
+	reasonNoReadyReplicas            = "NoReadyReplicas"
+	reasonDeploymentReady            = "DeploymentReady"
+	reasonRollingOut                 = "RollingOut"
 )
 
 func computeRevision(data ...any) (string, error) {
@@ -26,14 +42,13 @@ func computeRevision(data ...any) (string, error) {
 	return hex.EncodeToString(hash.Sum(nil))[:12], nil
 }
 
-func setCondition(conditions *[]metav1.Condition, condType string, status metav1.ConditionStatus, reason, message string, generation int64) {
-	meta.SetStatusCondition(conditions, metav1.Condition{
-		Type:               condType,
-		Status:             status,
-		ObservedGeneration: generation,
-		LastTransitionTime: metav1.NewTime(time.Now()),
-		Reason:             reason,
-		Message:            message,
+func setPolicyNotRenderedCondition(policy *praxisv1alpha1.Policy) {
+	apimeta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+		Type:               praxisv1alpha1.ConditionTypeProgrammed,
+		Status:             metav1.ConditionFalse,
+		Reason:             reasonNotRendered,
+		Message:            "Policy is not rendered into any published proxy configuration",
+		ObservedGeneration: policy.Generation,
 	})
 }
 

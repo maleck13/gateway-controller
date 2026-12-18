@@ -37,7 +37,7 @@ func (r *ProxyReconciler) reportConfigMapSizeFailure(
 	apimeta.SetStatusCondition(&proxy.Status.Conditions, metav1.Condition{
 		Type:               praxisv1alpha1.ConditionTypeProgrammed,
 		Status:             metav1.ConditionFalse,
-		Reason:             "ConfigMapSizeLimitExceeded",
+		Reason:             reasonConfigMapSizeLimitExceeded,
 		Message:            message,
 		ObservedGeneration: proxy.Generation,
 	})

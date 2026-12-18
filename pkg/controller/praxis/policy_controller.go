@@ -112,7 +112,7 @@ func (r *PolicyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 		apimeta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
 			Type:               praxisv1alpha1.ConditionTypeAccepted,
 			Status:             metav1.ConditionFalse,
-			Reason:             "InvalidDocument",
+			Reason:             reasonInvalidDocument,
 			Message:            err.Error(),
 			ObservedGeneration: policy.Generation,
 		})
@@ -120,7 +120,7 @@ func (r *PolicyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 		apimeta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
 			Type:               praxisv1alpha1.ConditionTypeAccepted,
 			Status:             metav1.ConditionTrue,
-			Reason:             "Valid",
+			Reason:             reasonValid,
 			Message:            "Policy document parses as YAML",
 			ObservedGeneration: policy.Generation,
 		})
@@ -174,13 +174,7 @@ func pruneProgrammedBy(policy *praxisv1alpha1.Policy, referencing []string) {
 	}
 	policy.Status.ProgrammedBy = remaining
 	if len(remaining) == 0 {
-		apimeta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
-			Type:               praxisv1alpha1.ConditionTypeProgrammed,
-			Status:             metav1.ConditionFalse,
-			Reason:             "NotRendered",
-			Message:            "Policy is not rendered into any published proxy configuration",
-			ObservedGeneration: policy.Generation,
-		})
+		setPolicyNotRenderedCondition(policy)
 	}
 }
 
